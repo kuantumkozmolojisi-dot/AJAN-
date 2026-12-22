@@ -21,40 +21,66 @@ function buildJsTsTests(code: string, a1: A1Output): DesignedTestCase[] {
   // 1) Sepet / fiyat / toplam hesaplama tarzı fonksiyonlar için hedefli testler
   const cartFn = sigs.find((s) => /sepet|toplam|cart|total/i.test(s.name) && s.params.length >= 1);
   if (cartFn) {
+    const returnsSummaryObj = /ozet|summary/i.test(cartFn.name) || /genelToplam/.test(code);
     const secondArg = cartFn.params.length >= 2 ? ', ""' : '';
-    tests.push({
-      id: 'T1',
-      name: `${cartFn.name} — temel hesaplama ve sınır taşması kontrolü`,
-      kind: 'reproduction',
-      description: 'Orijinal koddaki off-by-one (`<= .length`) hatasını yeniden üretir ve düzeltmenin doğru toplamı döndürdüğünü doğrular.',
-      code: `const __urunler = [{ ad: "Kalem", fiyat: 100, adet: 2 }, { ad: "Defter", fiyat: 50, adet: 1 }];
+    if (returnsSummaryObj) {
+      tests.push({
+        id: 'T1',
+        name: `${cartFn.name} — özet nesnesi ve sayısal doğruluk testi`,
+        kind: 'normal',
+        description: 'Hesaplanan özet nesnesinin geçerli ve NaN olmayan sayısal alanlar döndürdüğünü doğrular.',
+        code: `const __urunler = [{ ad: "Kalem", fiyat: 100, adet: 2 }, { ad: "Defter", fiyat: 50, adet: 1 }];
+const __ozet = ${cartFn.name}(__urunler${secondArg});
+assert.ok(__ozet && typeof __ozet === "object", "Özet nesnesi dönmeli");
+assert.ok(typeof __ozet.genelToplam === "number" && !Number.isNaN(__ozet.genelToplam), "genelToplam geçerli sayı olmalı");
+assert.strictEqual(__ozet.araToplam, 250, "İndirim kodu boşken araToplam 250 olmalı");`,
+        expectedBehavior: 'araToplam = 250 ve genelToplam geçerli sayı olmalı.',
+      });
+      tests.push({
+        id: 'T2',
+        name: `${cartFn.name} — boş sepet sınır durumu`,
+        kind: 'edge',
+        description: 'Boş sepet verildiğinde tüm toplamlar 0 olmalı.',
+        code: `const __bos = ${cartFn.name}([]${secondArg});
+assert.strictEqual(__bos.araToplam, 0, "Boş sepette araToplam 0 olmalı");
+assert.strictEqual(__bos.genelToplam, 0, "Boş sepette genelToplam 0 olmalı");`,
+        expectedBehavior: 'Boş sepet için araToplam ve genelToplam 0 dönmeli.',
+      });
+    } else {
+      tests.push({
+        id: 'T1',
+        name: `${cartFn.name} — temel hesaplama ve sınır taşması kontrolü`,
+        kind: 'reproduction',
+        description: 'Orijinal koddaki off-by-one (`<= .length`) hatasını yeniden üretir ve düzeltmenin doğru toplamı döndürdüğünü doğrular.',
+        code: `const __urunler = [{ ad: "Kalem", fiyat: 100, adet: 2 }, { ad: "Defter", fiyat: 50, adet: 1 }];
 const __sonuc = ${cartFn.name}(__urunler${secondArg});
 assert.ok(typeof __sonuc === "number" && !Number.isNaN(__sonuc), "Sonuç geçerli bir sayı olmalı");
 assert.strictEqual(__sonuc, 250, "İndirim kodu boşken toplam 250 olmalı (beklenen: 250, gelen: " + __sonuc + ")");`,
-      expectedBehavior: 'Hatasız çalışmalı, NaN veya TypeError üretmemeli ve 250 döndürmeli.',
-    });
+        expectedBehavior: 'Hatasız çalışmalı, NaN veya TypeError üretmemeli ve 250 döndürmeli.',
+      });
 
-    if (cartFn.params.length >= 2) {
-      tests.push({
-        id: 'T2',
-        name: `${cartFn.name} — geçersiz indirim kodu dalı`,
-        kind: 'regression',
-        description: 'Koşulda atama (`=`) hatası nedeniyle yanlış çalışan indirim dalını test eder.',
-        code: `const __u2 = [{ ad: "Kitap", fiyat: 200, adet: 1 }];
+      if (cartFn.params.length >= 2) {
+        tests.push({
+          id: 'T2',
+          name: `${cartFn.name} — geçersiz indirim kodu dalı`,
+          kind: 'regression',
+          description: 'Koşulda atama (`=`) hatası nedeniyle yanlış çalışan indirim dalını test eder.',
+          code: `const __u2 = [{ ad: "Kitap", fiyat: 200, adet: 1 }];
 const __indirimYok = ${cartFn.name}(__u2, "GECERSIZ");
 assert.strictEqual(__indirimYok, 200, "Geçersiz indirim kodu fiyatı değiştirmemeli");`,
-        expectedBehavior: 'Geçersiz indirim kodu girildiğinde toplam 200 olarak kalmalı.',
+          expectedBehavior: 'Geçersiz indirim kodu girildiğinde toplam 200 olarak kalmalı.',
+        });
+      }
+
+      tests.push({
+        id: 'T3',
+        name: `${cartFn.name} — boş dizi sınır durumu`,
+        kind: 'edge',
+        description: 'Boş liste verildiğinde çökmeden 0 dönmeli.',
+        code: `assert.strictEqual(${cartFn.name}([]${secondArg}), 0, "Boş sepet 0 döndürmeli");`,
+        expectedBehavior: 'Boş dizi için 0 döndürmeli.',
       });
     }
-
-    tests.push({
-      id: 'T3',
-      name: `${cartFn.name} — boş dizi sınır durumu`,
-      kind: 'edge',
-      description: 'Boş liste verildiğinde çökmeden 0 dönmeli.',
-      code: `assert.strictEqual(${cartFn.name}([]${secondArg}), 0, "Boş sepet 0 döndürmeli");`,
-      expectedBehavior: 'Boş dizi için 0 döndürmeli.',
-    });
   }
 
   // 2) TypeScript opsiyonel indirimOrani / fiyatHesapla kontrolü

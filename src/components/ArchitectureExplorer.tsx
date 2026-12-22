@@ -8,6 +8,8 @@ import localEngineSource from '../../server/localEngine.ts?raw';
 import localFixerSource from '../../server/localFixer.ts?raw';
 import localTestDesignerSource from '../../server/localTestDesigner.ts?raw';
 import localAuditorSource from '../../server/localAuditor.ts?raw';
+import localBuilderSource from '../../server/localBuilder.ts?raw';
+import localBuilderHtmlSource from '../../server/localBuilderHtml.ts?raw';
 import sandboxSource from '../../server/sandbox.ts?raw';
 import geminiClientSource from '../../server/geminiClient.ts?raw';
 import serverSource from '../../server.ts?raw';
@@ -62,6 +64,20 @@ const SOURCE_FILES: SourceEntry[] = [
     description:
       'Düzeltilmiş kodu A1 AST/tip/SQL motoruyla sıfırdan yeniden denetler, yeni hataları ve başarısız A5 testlerini yakalar.',
     content: localAuditorSource,
+  },
+  {
+    path: 'server/localBuilder.ts',
+    title: 'Yerel Sözle İnşa Motoru (NLP → Kod)',
+    description:
+      'Türkçe/İngilizce doğal dil komutlarından alan, sayısal kural ve özellik çıkarıp çalışan JS/TS/Python/SQL/HTML üretir ve iteratif düzenler.',
+    content: localBuilderSource,
+  },
+  {
+    path: 'server/localBuilderHtml.ts',
+    title: 'Güvenli HTML/CSS/JS Şablon Sentezleyici',
+    description:
+      'eval() ve innerHTML kullanmayan, koyu/açık tema ve CSV/arama destekli tek dosyalı web uygulamaları üretir.',
+    content: localBuilderHtmlSource,
   },
   {
     path: 'server/sandbox.ts',

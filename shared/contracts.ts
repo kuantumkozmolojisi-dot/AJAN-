@@ -315,3 +315,65 @@ export const AGENT_METADATA: Record<AgentId, { name: string; role: string }> = {
   A6: { name: 'Bağımsız Denetçi', role: 'Düzeltmeyi test ve bulgularla karşılaştırıp onay/ret verir' },
   A7: { name: 'Sonuç Sentez', role: 'Bulguları, çelişkileri ve nihai güven düzeyini birleştirir' },
 };
+
+// --- Sözle / Doğal Dille Kod İnşa Sözleşmeleri ---
+export const BuilderTargetLanguageSchema = z.enum([
+  'auto',
+  'HTML',
+  'JavaScript',
+  'TypeScript',
+  'Python',
+  'SQL',
+]);
+export type BuilderTargetLanguage = z.infer<typeof BuilderTargetLanguageSchema>;
+
+export const BuildRequestSchema = z.object({
+  prompt: z.string().min(3, 'Lütfen inşa etmek istediğiniz şeyi birkaç kelimeyle anlatın.').max(6000),
+  targetLanguage: BuilderTargetLanguageSchema.optional().default('auto'),
+  engineMode: AnalysisEngineModeSchema.optional().default('local'),
+  existingCode: z.string().max(60_000).optional(),
+  existingLanguage: z.string().max(40).optional(),
+  verifyWithPipeline: z.boolean().optional().default(true),
+  storeData: z.boolean().optional().default(false),
+});
+export type BuildRequest = z.infer<typeof BuildRequestSchema>;
+
+export const BuildPlanSchema = z.object({
+  archetype: z.string(),
+  title: z.string(),
+  detectedLanguage: z.enum(['HTML', 'JavaScript', 'TypeScript', 'Python', 'SQL']),
+  isModification: z.boolean().default(false),
+  extractedFeatures: z.array(z.string()).default([]),
+  extractedEntities: z.array(z.string()).default([]),
+  extractedNumbers: z.array(z.string()).default([]),
+  steps: z.array(z.string()).default([]),
+  summary: z.string(),
+});
+export type BuildPlan = z.infer<typeof BuildPlanSchema>;
+
+export const BuilderModelOutputSchema = z.object({
+  code: z.string().min(1),
+  language: z.enum(['HTML', 'JavaScript', 'TypeScript', 'Python', 'SQL']),
+  filename: z.string(),
+  summary: z.string(),
+  featuresImplemented: z.array(z.string()).default([]),
+  steps: z.array(z.string()).default([]),
+  usageHint: z.string().default(''),
+});
+
+export interface BuildResult {
+  buildId: string;
+  createdAt: string;
+  durationMs: number;
+  engineUsed: 'local' | 'hybrid';
+  fallbackNotice: string | null;
+  filename: string;
+  language: 'HTML' | 'JavaScript' | 'TypeScript' | 'Python' | 'SQL';
+  code: string;
+  previewable: boolean;
+  plan: BuildPlan;
+  usageHint: string;
+  limitations: string[];
+  verificationReport: FullAnalysisReport | null;
+}
+

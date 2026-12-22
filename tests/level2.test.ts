@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runA1StaticDiscovery } from '../server/astAnalyzer.ts';
+import { buildCodeLocally } from '../server/localBuilder.ts';
 import { runLocalA6Audit } from '../server/localAuditor.ts';
 import { answerQuestionLocally, runLocalA2RootCause } from '../server/localEngine.ts';
 import { executeInIsolatedSandbox, runTestSuiteInSandbox } from '../server/sandbox.ts';
@@ -9,7 +10,7 @@ import { SlidingWindowRateLimiter } from '../server/rateLimit.ts';
 import { runLevel2Pipeline } from '../server/orchestrator.ts';
 import { computeLineDiff } from '../src/engine/diffEngine.ts';
 import { CODE_SAMPLES } from '../src/engine/codeSamples.ts';
-import { AnalyzeRequestSchema, ExecuteRequestSchema } from '../shared/contracts.ts';
+import { AnalyzeRequestSchema, BuildRequestSchema, ExecuteRequestSchema } from '../shared/contracts.ts';
 
 test('1. JavaScript sözdizimi hatasını gerçek Acorn AST ile yakalar', async () => {
   const res = await runA1StaticDiscovery('function bozuk(a, b {\n  return a + b;\n}', 'JavaScript');
@@ -299,4 +300,117 @@ test('16. Yerel soru-cevap motoru API anahtarı olmadan satır ve konu bazlı T�
     a2Output: a2,
   });
   assert.ok(topicAns.includes('API anahtarı kullanılmadı'));
+});
+
+test('17. Yerel inşa motoru sözlü sepet/KDV/indirim/kargo kurallarını JS koduna döküp sandboxta doğrular', async () => {
+  const built = buildCodeLocally({
+    prompt: 'JavaScript ile sepet hesaplama fonksiyonu yaz: %18 KDV, %15 indirim ve 750 TL üzeri ücretsiz kargo olsun.',
+    targetLanguage: 'auto',
+  });
+  assert.equal(built.language, 'JavaScript');
+  assert.ok(built.code.includes('kdvOrani = 18'));
+  assert.ok(built.code.includes('ucretsizKargoEsigi = 750'));
+  assert.ok(built.code.includes('15 / 100'));
+
+  const run = await executeInIsolatedSandbox({ code: built.code, language: 'JavaScript', timeoutMs: 2000 });
+  assert.equal(run.ok, true, run.stderr);
+  assert.ok(run.stdout.includes('genelToplam'));
+});
+
+test('18. Yerel inşa motoru özel Türkçe alanlarla güvenli HTML paneli üretir (eval/XSS yok)', async () => {
+  const built = buildCodeLocally({
+    prompt: 'Kitaplık takip paneli yap; alanları: Kitap Adı, Yazar, Sayfa, Durum. Koyu tema ve CSV indirme olsun.',
+    targetLanguage: 'auto',
+  });
+  assert.equal(built.language, 'HTML');
+  assert.ok(built.code.includes('data-theme="dark"'));
+  assert.ok(built.code.includes('Kitap Adı'));
+  assert.ok(built.code.includes('Yazar'));
+  assert.ok(built.code.includes('csvBtn'));
+  assert.ok(!/\beval\s*\(/.test(built.code));
+
+  const scriptMatch = built.code.match(/<script>([\s\S]*?)<\/script>/i);
+  assert.ok(scriptMatch);
+  const a1 = await runA1StaticDiscovery(scriptMatch[1], 'JavaScript');
+  assert.equal(a1.metrics.hasSyntaxError, false);
+});
+
+test('19. Yerel inşa motoru takip komutlarını mevcut kod üzerinde uygular (koyu tema, KDV %10, CSV)', () => {
+  const initial = buildCodeLocally({
+    prompt: 'Bütçe takip uygulaması yap.',
+    targetLanguage: 'HTML',
+  });
+  assert.ok(initial.code.includes('data-theme="light"'));
+
+  const dark = buildCodeLocally({
+    prompt: 'Buna koyu tema yap',
+    existingCode: initial.code,
+    existingLanguage: 'HTML',
+  });
+  assert.equal(dark.plan.isModification, true);
+  assert.ok(dark.code.includes('data-theme="dark"'));
+
+  const withCsv = buildCodeLocally({
+    prompt: 'Buna arama kutusu ve CSV indirme ekle',
+    existingCode: dark.code,
+    existingLanguage: 'HTML',
+  });
+  assert.ok(withCsv.code.includes('searchInput'));
+  assert.ok(withCsv.code.includes('csvBtn'));
+  assert.ok(withCsv.code.includes('data-theme="dark"'));
+
+  const jsInitial = buildCodeLocally({
+    prompt: 'JavaScript ile sepet hesaplama fonksiyonu yaz: %20 KDV',
+  });
+  const jsUpdated = buildCodeLocally({
+    prompt: 'KDV oranını %10 yap ve indirimi %25 yap',
+    existingCode: jsInitial.code,
+    existingLanguage: 'JavaScript',
+  });
+  assert.ok(jsUpdated.code.includes('kdvOrani = 10'));
+  assert.ok(jsUpdated.code.includes('25 / 100'));
+});
+
+test('20. Yerel inşa motoru TypeScript doğrulayıcıyı hatasız üretir (gerçek tsc --noEmit)', async () => {
+  const built = buildCodeLocally({
+    prompt: 'TypeScript ile e-posta ve en az 12 karakter şifre doğrulama modülü yaz.',
+    targetLanguage: 'auto',
+  });
+  assert.equal(built.language, 'TypeScript');
+  assert.ok(built.code.includes('minUzunluk: number = 12'));
+
+  const a1 = await runA1StaticDiscovery(built.code, 'TypeScript');
+  assert.equal(a1.metrics.hasSyntaxError, false);
+  assert.equal(a1.metrics.hasTypeError, false);
+});
+
+test('21. Yerel inşa motoru Python istatistik modülünü hatasız üretir ve izole Python ortamında çalıştırır', async () => {
+  const built = buildCodeLocally({
+    prompt: 'Python ile ortalama ve medyan hesaplayan istatistik fonksiyonu yaz.',
+    targetLanguage: 'auto',
+  });
+  assert.equal(built.language, 'Python');
+  const a1 = await runA1StaticDiscovery(built.code, 'Python');
+  assert.equal(a1.metrics.hasSyntaxError, false);
+  assert.equal(a1.findings.some((f) => f.ruleId === 'py-mutable-default'), false);
+
+  const run = await executeInIsolatedSandbox({ code: built.code, language: 'Python', timeoutMs: 2000 });
+  assert.equal(run.ok, true, run.stderr);
+  assert.ok(run.stdout.includes('ortalama'));
+});
+
+test('22. Yerel inşa motoru SQL şeması ve GROUP BY uyumlu sorgular üretir; Zod doğrulaması çalışır', async () => {
+  const built = buildCodeLocally({
+    prompt: 'SQL ile siparişler tablosu oluştur; alanları: musteri, email, tutar, tarih.',
+    targetLanguage: 'auto',
+  });
+  assert.equal(built.language, 'SQL');
+  assert.ok(built.code.includes('CREATE TABLE'));
+  assert.ok(built.code.includes('GROUP BY'));
+  assert.ok(built.code.includes('ORDER BY MAX('));
+
+  const a1 = await runA1StaticDiscovery(built.code, 'SQL');
+  assert.equal(a1.findings.some((f) => f.ruleId === 'sql-groupby-missing-column'), false);
+  assert.equal(a1.findings.some((f) => f.ruleId === 'sql-null-equality'), false);
+  assert.equal(BuildRequestSchema.safeParse({ prompt: 'a' }).success, false);
 });

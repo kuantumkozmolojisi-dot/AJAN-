@@ -2,7 +2,7 @@
  * Ön yüz tipleri (shared/contracts.ts ile senkron)
  */
 
-export type ActiveTab = 'analyze' | 'tests' | 'diff' | 'trace' | 'terminal' | 'architecture';
+export type ActiveTab = 'analyze' | 'builder' | 'tests' | 'diff' | 'trace' | 'terminal' | 'architecture';
 
 export interface TerminalLine {
   id: string;

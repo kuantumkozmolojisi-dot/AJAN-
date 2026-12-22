@@ -1254,17 +1254,20 @@ function analyzeSqlCode(
   findings: StaticEvidenceItem[]
 ): { branches: number } {
   let branches = 0;
+  const cleanCode = code
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
+    .replace(/--[^\n]*/g, (m) => ' '.repeat(m.length));
   const lineOf = (needle: string): number => {
-    const idx = code.toUpperCase().indexOf(needle.toUpperCase());
-    return idx >= 0 ? code.slice(0, idx).split('\n').length : 1;
+    const idx = cleanCode.toUpperCase().indexOf(needle.toUpperCase());
+    return idx >= 0 ? cleanCode.slice(0, idx).split('\n').length : 1;
   };
 
-  if (/\bWHERE\b/i.test(code)) branches += 1;
-  if (/\bHAVING\b/i.test(code)) branches += 1;
-  if (/\bJOIN\b/i.test(code)) branches += 1;
+  if (/\bWHERE\b/i.test(cleanCode)) branches += 1;
+  if (/\bHAVING\b/i.test(cleanCode)) branches += 1;
+  if (/\bJOIN\b/i.test(cleanCode)) branches += 1;
 
   // 1) SELECT * uyarısı
-  if (/\bSELECT\s+\*/i.test(code)) {
+  if (/\bSELECT\s+\*/i.test(cleanCode)) {
     const line = lineOf('SELECT');
     findings.push({
       id: `a1-sql-star-${line}`,
@@ -1282,7 +1285,7 @@ function analyzeSqlCode(
   }
 
   // 2) WHERE / HAVING içinde = NULL / != NULL
-  const nullEqMatch = code.match(/(!=|<>|=)\s*NULL\b/i);
+  const nullEqMatch = cleanCode.match(/(!=|<>|=)\s*NULL\b/i);
   if (nullEqMatch) {
     const line = lineOf(nullEqMatch[0]);
     findings.push({
@@ -1301,7 +1304,7 @@ function analyzeSqlCode(
   }
 
   // 3) WHERE içermeyen DELETE / UPDATE
-  if (/\bDELETE\s+FROM\s+\w+/i.test(code) && !/\bWHERE\b/i.test(code)) {
+  if (/\bDELETE\s+FROM\s+\w+/i.test(cleanCode) && !/\bWHERE\b/i.test(cleanCode)) {
     const line = lineOf('DELETE');
     findings.push({
       id: `a1-sql-delete-nowhere-${line}`,
@@ -1318,7 +1321,7 @@ function analyzeSqlCode(
     });
   }
 
-  if (/\bUPDATE\s+\w+\s+SET\b/i.test(code) && !/\bWHERE\b/i.test(code)) {
+  if (/\bUPDATE\s+\w+\s+SET\b/i.test(cleanCode) && !/\bWHERE\b/i.test(cleanCode)) {
     const line = lineOf('UPDATE');
     findings.push({
       id: `a1-sql-update-nowhere-${line}`,
@@ -1336,8 +1339,8 @@ function analyzeSqlCode(
   }
 
   // 4) GROUP BY eksik sütun kontrolü (SELECT ve ORDER BY)
-  const selectMatch = code.match(/\bSELECT\s+([\s\S]+?)\bFROM\b/i);
-  const groupMatch = code.match(/\bGROUP\s+BY\s+([\s\S]+?)(?:\bHAVING\b|\bORDER\s+BY\b|\bLIMIT\b|;|$)/i);
+  const selectMatch = cleanCode.match(/\bSELECT\s+([\s\S]+?)\bFROM\b/i);
+  const groupMatch = cleanCode.match(/\bGROUP\s+BY\s+([\s\S]+?)(?:\bHAVING\b|\bORDER\s+BY\b|\bLIMIT\b|;|$)/i);
 
   if (selectMatch && groupMatch) {
     const aggRe = /\b(SUM|COUNT|AVG|MIN|MAX|GROUP_CONCAT|STRING_AGG|ARRAY_AGG)\s*\(/i;
@@ -1368,7 +1371,7 @@ function analyzeSqlCode(
       }
     }
 
-    const orderMatch = code.match(/\bORDER\s+BY\s+([\s\S]+?)(?:\bLIMIT\b|;|$)/i);
+    const orderMatch = cleanCode.match(/\bORDER\s+BY\s+([\s\S]+?)(?:\bLIMIT\b|;|$)/i);
     if (orderMatch) {
       const orderItems = orderMatch[1].split(',').map((s) => s.trim()).filter(Boolean);
       const aliases = new Set(
@@ -1405,7 +1408,7 @@ function analyzeSqlCode(
   }
 
   // 5) Metin birleştirme (SQLi) kalıbı
-  if (/(\+\s*\w+|\$\{[^}]+\})/.test(code)) {
+  if (/(\+\s*\w+|\$\{[^}]+\})/.test(cleanCode)) {
     const line = lineOf('SELECT');
     findings.push({
       id: `a1-sql-concat-${line}`,

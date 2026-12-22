@@ -26,12 +26,14 @@ import { TracePanel } from './components/TracePanel';
 import { DiffViewer } from './components/DiffViewer';
 import { TerminalPanel } from './components/TerminalPanel';
 import { ArchitectureExplorer } from './components/ArchitectureExplorer';
+import { VoiceBuilderPanel } from './components/VoiceBuilderPanel';
 
 const STORAGE_CODE_KEY = 'kod_denetim_l2_code_v1';
 const STORAGE_HISTORY_KEY = 'kod_denetim_l2_history_v1';
 
 const NAV_ITEMS: Array<{ id: ActiveTab; label: string }> = [
   { id: 'analyze', label: 'Analiz' },
+  { id: 'builder', label: 'İnşa Et' },
   { id: 'tests', label: 'Testler' },
   { id: 'diff', label: 'Farklar' },
   { id: 'trace', label: 'İz' },
@@ -511,6 +513,26 @@ export default function App() {
               </section>
             )}
           </div>
+        )}
+
+        {activeTab === 'builder' && (
+          <VoiceBuilderPanel
+            backendAvailable={backendAvailable}
+            deepAvailable={backendAvailable && deepAvailable}
+            defaultEngineMode={engineMode}
+            onSendToAuditor={(builtCode, builtLang) => {
+              setCode(builtCode);
+              setLanguage(builtLang === 'HTML' ? 'HTML' : builtLang);
+              setReport(null);
+              setLiveTrace([]);
+              setRetryEvents([]);
+              setRetryCount(0);
+              setActiveError(null);
+              setHighlightedLine(null);
+              setAgents(createInitialAgents());
+              setActiveTab('analyze');
+            }}
+          />
         )}
 
         {activeTab === 'tests' && (

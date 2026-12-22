@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -6,16 +7,21 @@ import { fileURLToPath } from 'node:url';
 import {
   AnalyzeRequestSchema,
   AskAgentRequestSchema,
+  BuildRequestSchema,
+  BuilderModelOutputSchema,
   ExecuteRequestSchema,
+  type BuildResult,
   type StreamEvent,
 } from './shared/contracts.ts';
 import { runA1StaticDiscovery } from './server/astAnalyzer.ts';
 import {
   GeminiServiceError,
+  callGeminiStructured,
   callGeminiText,
   getGeminiModelName,
   isGeminiConfigured,
 } from './server/geminiClient.ts';
+import { buildCodeLocally } from './server/localBuilder.ts';
 import { answerQuestionLocally, runLocalA2RootCause } from './server/localEngine.ts';
 import { runLevel2Pipeline } from './server/orchestrator.ts';
 import { SlidingWindowRateLimiter } from './server/rateLimit.ts';
@@ -31,6 +37,7 @@ const PORT = Number(process.env.PORT) || 3000;
 
 // Dakika başına IP bazlı adil kullanım sınırı (kullanıcı kodu loglanmaz).
 const analyzeLimiter = new SlidingWindowRateLimiter(12, 60_000);
+const buildLimiter = new SlidingWindowRateLimiter(20, 60_000);
 const executeLimiter = new SlidingWindowRateLimiter(30, 60_000);
 const askLimiter = new SlidingWindowRateLimiter(20, 60_000);
 
@@ -244,6 +251,203 @@ app.post(
       const status = err instanceof GeminiServiceError ? err.status : 500;
       const message =
         err instanceof Error ? err.message : 'Soru yanıtlanırken hata oluştu.';
+      res.status(status).json({ error: message });
+    }
+  }
+);
+
+const BUILDER_JSON_SCHEMA = {
+  type: 'object',
+  properties: {
+    code: { type: 'string' },
+    language: { type: 'string', enum: ['HTML', 'JavaScript', 'TypeScript', 'Python', 'SQL'] },
+    filename: { type: 'string' },
+    summary: { type: 'string' },
+    featuresImplemented: { type: 'array', items: { type: 'string' } },
+    steps: { type: 'array', items: { type: 'string' } },
+    usageHint: { type: 'string' },
+  },
+  required: ['code', 'language', 'filename', 'summary'],
+};
+
+app.post(
+  '/api/build',
+  (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+  async (req: Request, res: Response) => {
+    const parsed = BuildRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Geçersiz inşa isteği.',
+      });
+      return;
+    }
+
+    const start = Date.now();
+    const buildId = `bld-${crypto.randomUUID().slice(0, 8)}`;
+    const createdAt = new Date().toISOString();
+    const requestedMode = parsed.data.engineMode;
+    const useLocal = requestedMode === 'local' || !isGeminiConfigured();
+    const fallbackNotice =
+      requestedMode === 'hybrid' && !isGeminiConfigured()
+        ? 'GEMINI_API_KEY tanımlı olmadığı için Hibrit yerine gelişmiş Yerel İnşa Motoru (API gerekmez) çalıştırıldı.'
+        : null;
+
+    try {
+      let code: string;
+      let language: BuildResult['language'];
+      let filename: string;
+      let plan: BuildResult['plan'];
+      let usageHint = '';
+      let limitations: string[] = [];
+      let engineUsed: 'local' | 'hybrid' = 'local';
+
+      if (useLocal) {
+        const built = buildCodeLocally({
+          prompt: parsed.data.prompt,
+          targetLanguage: parsed.data.targetLanguage,
+          existingCode: parsed.data.existingCode,
+          existingLanguage: parsed.data.existingLanguage,
+        });
+        code = built.code;
+        language = built.language;
+        filename = built.filename;
+        plan = built.plan;
+        usageHint = built.usageHint;
+        limitations = built.limitations;
+        engineUsed = 'local';
+      } else {
+        const parts = [
+          `Kullanıcı isteği: ${parsed.data.prompt.trim()}`,
+          `İstenen dil: ${parsed.data.targetLanguage}`,
+        ];
+        if (parsed.data.existingCode) {
+          parts.push('', `Mevcut kod (${parsed.data.existingLanguage || 'auto'}):\n\`\`\`\n${parsed.data.existingCode}\n\`\`\``);
+        }
+        const ai = await callGeminiStructured({
+          systemInstruction: `Sen kıdemli bir tam yığın yazılım mimarısın. Kullanıcının Türkçe/İngilizce sözlü veya yazılı tarifini doğrudan çalışan, temiz, güvenli ve eksiksiz koda dönüştür.
+
+Kurallar:
+- HTML uygulamaları tek dosya olsun; harici CDN veya ağ çağrısı kullanma; XSS için innerHTML yerine textContent kullan; eval/new Function kullanma.
+- JavaScript/TypeScript/Python/SQL çıktılarında sözdizimi ve tip hatası bırakma; SQL'de parametreli sorgu ve doğru GROUP BY kullan.
+- Mevcut kod verildiyse onu koruyarak yalnızca istenen değişikliği uygula.
+- Tüm açıklama alanlarını Türkçe yaz.`,
+          input: parts.join('\n'),
+          responseJsonSchema: BUILDER_JSON_SCHEMA,
+          zodSchema: BuilderModelOutputSchema,
+          store: parsed.data.storeData,
+          thinkingLevel: 'low',
+        });
+        code = ai.data.code;
+        language = ai.data.language;
+        filename = ai.data.filename;
+        usageHint = ai.data.usageHint;
+        engineUsed = 'hybrid';
+        plan = {
+          archetype: 'hybrid-custom',
+          title: filename,
+          detectedLanguage: language,
+          isModification: Boolean(parsed.data.existingCode),
+          extractedFeatures: ai.data.featuresImplemented,
+          extractedEntities: [],
+          extractedNumbers: [],
+          steps: ai.data.steps,
+          summary: ai.data.summary,
+        };
+      }
+
+      // Üretilen kodu gerçek Seviye 2 A1–A7 yerel hattıyla doğrula!
+      let verificationReport: BuildResult['verificationReport'] = null;
+      if (parsed.data.verifyWithPipeline) {
+        if (language === 'HTML') {
+          const scriptMatch = code.match(/<script>([\s\S]*?)<\/script>/i);
+          if (scriptMatch && scriptMatch[1].trim()) {
+            const a1Html = await runA1StaticDiscovery(scriptMatch[1].trim(), 'JavaScript');
+            const a2Html = runLocalA2RootCause(scriptMatch[1].trim(), a1Html, 'all');
+            const clean = a2Html.findings.length === 0 && !a1Html.metrics.hasSyntaxError;
+            verificationReport = {
+              runId: `${buildId}-verify`,
+              createdAt,
+              totalDurationMs: Date.now() - start,
+              retryCount: 0,
+              maxRetries: 0,
+              backendMode: 'local_full_pipeline',
+              backendNotice: null,
+              verdict: clean ? 'verified_clean' : 'needs_attention',
+              finalConfidence: clean ? 'medium' : 'low',
+              confidenceReason: clean
+                ? 'Tarayıcı içi JavaScript kodu A1 AST ve A2 kök neden kontrolünden sıfır hatayla geçti (DOM ortamı Node sandbox dışında olduğu için çalışma zamanı önizlemede doğrulanır).'
+                : `Tarayıcı içi JavaScript analizinde ${a2Html.findings.length} bulgu tespit edildi.`,
+              summary: a2Html.summary,
+              metrics: a1Html.metrics,
+              findings: a2Html.findings.map((f) => ({
+                ...f,
+                sources: ['A1', 'A2'],
+                resolvedByFix: null,
+                disputeNote: null,
+              })),
+              conflicts: [],
+              unresolvedIssues: a2Html.findings.map((f) => `${f.id} (Satır ${f.line}): ${f.title}`),
+              dismissedFalsePositives: a2Html.dismissedStaticFindings,
+              causalChains: a2Html.causalChains,
+              fixedCode: '',
+              patchChanges: [],
+              a4Tests: null,
+              execution: {
+                executed: false,
+                status: 'not_run',
+                reason: 'HTML/DOM betikleri Canlı Önizleme iframe ortamında çalışır; sunucu Node.js sandbox DOM içermez.',
+                isolationDetails: [],
+                runtimeName: 'çalıştırılmadı',
+                totalTests: 0,
+                originalPassed: 0,
+                originalFailed: 0,
+                fixedPassed: 0,
+                fixedFailed: 0,
+                results: [],
+              },
+              auditorReview: {
+                approved: clean,
+                verdictSummary: clean
+                  ? 'AST ve güvenlik kontrolünden geçti (innerHTML/eval bulunmadı).'
+                  : `${a2Html.findings.length} statik bulgu incelenmelidir.`,
+                checkedFindings: [],
+                newIssuesIntroduced: [],
+                feedbackForFixer: [],
+                confidence: clean ? 'medium' : 'low',
+              },
+              trace: [],
+              limitations: ['HTML/DOM etkileşimleri izole Canlı Önizleme sekmesinde denenmelidir.'],
+            };
+          }
+        } else {
+          verificationReport = await runLevel2Pipeline({
+            code,
+            languageHint: language,
+            focus: 'all',
+            engineMode: 'local',
+          });
+        }
+      }
+
+      const result: BuildResult = {
+        buildId,
+        createdAt,
+        durationMs: Date.now() - start,
+        engineUsed,
+        fallbackNotice,
+        filename,
+        language,
+        code,
+        previewable: language === 'HTML',
+        plan,
+        usageHint,
+        limitations: fallbackNotice ? [...limitations, fallbackNotice] : limitations,
+        verificationReport,
+      };
+      res.json(result);
+    } catch (err) {
+      const status = err instanceof GeminiServiceError ? err.status : 500;
+      const message = err instanceof Error ? err.message : 'Kod inşa edilirken beklenmeyen hata oluştu.';
       res.status(status).json({ error: message });
     }
   }
