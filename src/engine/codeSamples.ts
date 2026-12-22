@@ -1,8 +1,8 @@
 /**
  * Gerçekçi Hatalı Kod Örnekleri
  *
- * Kullanıcının analiz ajanının yeteneklerini hemen test edebilmesi için
- * farklı dillerde gerçek güvenlik, mantık ve performans hataları içerir.
+ * Seviye 2'deki AST, TypeScript tip denetimi, Python AST, güvenlik ve
+ * izole çalıştırma yeteneklerini test etmek için hazırlanmıştır.
  */
 
 import type { CodeSample } from '../types';
@@ -37,10 +37,30 @@ const sepet = [
 console.log("Toplam:", sepetToplamiHesapla(sepet, ""));`,
   },
   {
+    id: 'ts-type-errors',
+    title: 'TypeScript Tip ve Null Güvenliği Hatası',
+    language: 'TypeScript',
+    summary: 'Gerçek tsc --noEmit tip hataları ve kontrolsüz undefined erişimi içerir.',
+    code: `interface Kullanici {
+  id: number;
+  ad: string;
+  indirimOrani?: number;
+}
+
+function fiyatHesapla(fiyat: number, kullanici: Kullanici): number {
+  const oran: number = kullanici.indirimOrani;
+  const sonuc = fiyat * (1 - oran);
+  return sonuc.toFixed(2);
+}
+
+const u: Kullanici = { id: 1, ad: "Deniz" };
+console.log(fiyatHesapla(200, u));`,
+  },
+  {
     id: 'node-security-audit',
-    title: 'Node.js SQL Enjeksiyonu ve Güvenlik Açığı',
+    title: 'Node.js SQL Enjeksiyonu ve XSS Açığı',
     language: 'JavaScript',
-    summary: 'SQL enjeksiyonu, sabitlenmiş parola ve boş hata yakalama bloğu içerir.',
+    summary: 'SQL enjeksiyonu, sabitlenmiş parola, boş catch ve innerHTML XSS içerir.',
     code: `const DB_PASSWORD = "SuperSecretPassword123!";
 
 async function kullaniciGetir(db, kullaniciAdi, sifre) {
@@ -59,9 +79,9 @@ function htmlProfilOlustur(kullanici) {
   },
   {
     id: 'python-subtle-bugs',
-    title: 'Python Değişken Varsayılan Argüman & Performans',
+    title: 'Python AST & Mantık Hatası',
     language: 'Python',
-    summary: 'Mutable default argument, çıplak except ve O(n²) tekrar kontrolü içerir.',
+    summary: 'Değişken varsayılan argüman, çıplak except ve O(n²) tekrar kontrolü içerir.',
     code: `def siparis_ekle(urun, sepet=[]):
     sepet.append(urun)
     return sepet
@@ -81,30 +101,16 @@ def sayiyi_oku(metin):
         return None`,
   },
   {
-    id: 'ts-async-race',
-    title: 'TypeScript Asenkron ve JSON Hatası',
-    language: 'TypeScript',
-    summary: 'Eksik hata kontrolü, kontrolsüz JSON.parse ve yarış durumu örneği.',
-    code: `interface Kullanici {
-  id: number;
-  ad: string;
-}
-
-const cache: Record<number, Kullanici> = {};
-
-async function kullaniciYukle(id: number): Promise<Kullanici> {
-  const yanit = await fetch("/api/users/" + id);
-  const ham = await yanit.text();
-  const veri = JSON.parse(ham);
-  cache[id] = veri;
-  return veri;
-}
-
-function kullanicilariGuncelle(idListesi: number[]) {
-  idListesi.forEach(async (id) => {
-    const k = await kullaniciYukle(id);
-    console.log(k.ad.toUpperCase());
-  });
-}`,
+    id: 'sql-only-limitation',
+    title: 'SQL (Yerel AST Olmayan Dil Örneği)',
+    language: 'SQL',
+    summary: 'Destek kapsamının dürüstçe raporlandığını ve derin SQL analizini test eder.',
+    code: `SELECT u.id, u.email, SUM(o.total) AS toplam_harcama
+FROM users u
+JOIN orders o ON o.user_id = u.id
+WHERE u.status = 'active'
+GROUP BY u.id
+HAVING toplam_harcama > 1000
+ORDER BY o.created_at DESC;`,
   },
 ];

@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
+import contractsSource from '../../shared/contracts.ts?raw';
+import orchestratorSource from '../../server/orchestrator.ts?raw';
+import astAnalyzerSource from '../../server/astAnalyzer.ts?raw';
+import sandboxSource from '../../server/sandbox.ts?raw';
+import geminiClientSource from '../../server/geminiClient.ts?raw';
 import serverSource from '../../server.ts?raw';
-import staticAnalyzerSource from '../engine/staticAnalyzer.ts?raw';
 import diffEngineSource from '../engine/diffEngine.ts?raw';
-import sandboxSource from '../engine/sandboxRuntime.ts?raw';
-import typesSource from '../types.ts?raw';
 
 interface SourceEntry {
   path: string;
@@ -16,25 +18,46 @@ interface SourceEntry {
 
 const SOURCE_FILES: SourceEntry[] = [
   {
-    path: 'server.ts',
-    title: 'Sunucu & Derin Analiz Ajanı (/api/analyze)',
+    path: 'server/orchestrator.ts',
+    title: '7 Ajanlı Orkestratör (A1 → A7)',
     description:
-      'Yapılandırılmış JSON şeması ve kıdemli mühendis talimatlarıyla Gemini derin kod analizini ve takip sorularını yürütür.',
-    content: serverSource,
+      'Her ajanın veri aktarımını, A6 bağımsız denetimini, en fazla 2 yeniden düzeltme döngüsünü ve SSE olay akışını yönetir.',
+    content: orchestratorSource,
   },
   {
-    path: 'src/engine/staticAnalyzer.ts',
-    title: 'Statik Kod Tarama Motoru',
+    path: 'server/astAnalyzer.ts',
+    title: 'A1 Gerçek AST ve Tip Analiz Motoru',
     description:
-      'Dil tespiti, ayraç/sözdizimi kontrolü, 14 güvenlik/mantık kuralı ve karmaşıklık metriklerini tarayıcıda üretir.',
-    content: staticAnalyzerSource,
+      'JavaScript/JSX için Acorn AST, TypeScript için gerçek tsc --noEmit, Python için python3 ast.parse() ve dürüst dil desteği.',
+    content: astAnalyzerSource,
   },
   {
-    path: 'src/engine/sandboxRuntime.ts',
-    title: 'Canlı Doğrulama Terminali',
+    path: 'server/sandbox.ts',
+    title: 'A5 İzole Sunucu Çalıştırma Ortamı',
     description:
-      'Orijinal ve düzeltilmiş JavaScript kodlarını izole konsol ile çalıştırıp hataları gerçek zamanlı doğrular.',
+      'Node.js --permission ve Python -I -B alt süreçlerinde boş env, bellek ve zaman aşımı sınırlarıyla testleri yürütür.',
     content: sandboxSource,
+  },
+  {
+    path: 'shared/contracts.ts',
+    title: 'Ortak Zod Sözleşmeleri',
+    description:
+      'A1–A7 ajanları, test sonuçları, SSE olayları ve API uç noktaları için çalışma zamanı doğrulamalı veri şemaları.',
+    content: contractsSource,
+  },
+  {
+    path: 'server/geminiClient.ts',
+    title: 'Gemini API İstemcisi',
+    description:
+      'Sunucu tarafında model adı (GEMINI_MODEL), zaman aşımı, sınırlı yeniden deneme ve JSON şema doğrulaması uygular.',
+    content: geminiClientSource,
+  },
+  {
+    path: 'server.ts',
+    title: 'Express API Sunucusu',
+    description:
+      '/api/health, /api/analyze, /api/analyze/stream (SSE), /api/execute ve /api/ask-agent uç noktaları ile hız sınırlama.',
+    content: serverSource,
   },
   {
     path: 'src/engine/diffEngine.ts',
@@ -42,13 +65,6 @@ const SOURCE_FILES: SourceEntry[] = [
     description:
       'Orijinal ve düzeltilmiş kod arasındaki farkları LCS algoritmasıyla satır satır hesaplar.',
     content: diffEngineSource,
-  },
-  {
-    path: 'src/types.ts',
-    title: 'Ortak Veri Sözleşmeleri',
-    description:
-      'Ajanların ürettiği bulgu, metrik, diff ve aşama tiplerini tanımlar.',
-    content: typesSource,
   },
 ];
 
@@ -72,11 +88,10 @@ export function ArchitectureExplorer() {
     <div className="flex flex-col gap-5">
       <div className="border-b border-[#E2E5EA] pb-4">
         <h2 className="font-display text-xl font-semibold tracking-tight text-[#111827]">
-          Ajan Mimarisi ve Kaynak Kodları
+          Seviye 2 Mimari ve Kaynak Kodları
         </h2>
         <p className="mt-1 text-sm text-[#4B5563]">
-          Tüm analiz motorunun gerçek kaynak dosyaları aşağıdadır. GitHub deponuzdan her kuralı ve
-          sistem talimatını doğrudan genişletebilirsiniz.
+          Aşağıdaki dosyalar bu uygulamanın gerçek çalışan kaynak kodlarıdır.
         </p>
       </div>
 

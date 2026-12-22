@@ -1,0 +1,312 @@
+/**
+ * Ortak Seviye 2 Veri Sözleşmeleri (Zod + TypeScript)
+ *
+ * A1'den A7'ye tüm ajanların girdileri, çıktıları, veri aktarım paketleri,
+ * test sonuçları ve SSE akış olayları bu dosyadaki şemalarla doğrulanır.
+ */
+
+import { z } from 'zod';
+
+export const AgentIdSchema = z.enum(['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7']);
+export type AgentId = z.infer<typeof AgentIdSchema>;
+
+export const AgentStatusSchema = z.enum([
+  'pending',
+  'running',
+  'completed',
+  'warning',
+  'failed',
+  'skipped',
+]);
+export type AgentStatus = z.infer<typeof AgentStatusSchema>;
+
+export const SeveritySchema = z.enum(['critical', 'high', 'medium', 'low', 'info']);
+export type AnalysisSeverity = z.infer<typeof SeveritySchema>;
+
+export const CategorySchema = z.enum([
+  'bug',
+  'syntax',
+  'type',
+  'logic',
+  'security',
+  'performance',
+  'maintainability',
+]);
+export type AnalysisCategory = z.infer<typeof CategorySchema>;
+
+export const ConfidenceSchema = z.enum(['high', 'medium', 'low']);
+export type ConfidenceLevel = z.infer<typeof ConfidenceSchema>;
+
+export const AnalysisFocusSchema = z.enum(['all', 'bugs', 'security', 'performance']);
+export type AnalysisFocus = z.infer<typeof AnalysisFocusSchema>;
+
+export const LanguageSupportLevelSchema = z.enum([
+  'full_ast_and_exec',   // JavaScript, TypeScript (transpile/tsc + Acorn AST + Node isolated sandbox)
+  'ast_and_exec',        // Python (python3 ast.parse + isolated subprocess)
+  'syntax_only',         // JSON (gerçek JSON.parse)
+  'heuristic_and_ai',    // SQL, Java, Go, Rust, C/C++, PHP, HTML (derin inceleme + sınırlı statik kural)
+]);
+export type LanguageSupportLevel = z.infer<typeof LanguageSupportLevelSchema>;
+
+export const VerdictSchema = z.enum([
+  'verified_clean',
+  'fixed_and_verified',
+  'needs_attention',
+  'critical_unresolved',
+  'partial_analysis',
+]);
+export type AnalysisVerdict = z.infer<typeof VerdictSchema>;
+
+export const AnalyzeRequestSchema = z.object({
+  code: z.string().min(1, 'Analiz edilecek kod boş olamaz.').max(60_000, 'Kod en fazla 60.000 karakter olabilir.'),
+  language: z.string().trim().max(40).default('auto'),
+  focus: AnalysisFocusSchema.default('all'),
+  storeData: z.boolean().optional().default(false),
+});
+export type AnalyzeRequest = z.infer<typeof AnalyzeRequestSchema>;
+
+export const ExecuteRequestSchema = z.object({
+  code: z.string().min(1, 'Çalıştırılacak kod boş olamaz.').max(40_000, 'Kod en fazla 40.000 karakter olabilir.'),
+  language: z.enum(['JavaScript', 'TypeScript', 'Python']),
+  timeoutMs: z.number().int().min(200).max(5000).optional().default(2000),
+});
+export type ExecuteRequest = z.infer<typeof ExecuteRequestSchema>;
+
+export const AskAgentRequestSchema = z.object({
+  code: z.string().min(1).max(60_000),
+  question: z.string().min(2).max(2000),
+  contextSummary: z.string().max(4000).optional(),
+});
+
+// --- A1: Keşif ve Statik / AST Analiz Çıktısı ---
+export const StaticEvidenceItemSchema = z.object({
+  id: z.string(),
+  ruleId: z.string(),
+  analyzer: z.enum(['acorn_ast', 'tsc_typecheck', 'esbuild_parse', 'python_ast', 'json_parse', 'heuristic_rule']),
+  title: z.string(),
+  severity: SeveritySchema,
+  category: CategorySchema,
+  line: z.number().int().min(1),
+  endLine: z.number().int().min(1).optional(),
+  column: z.number().int().min(1).optional(),
+  snippet: z.string(),
+  evidence: z.string(),
+  confidence: ConfidenceSchema,
+  isDeterministic: z.boolean(),
+});
+export type StaticEvidenceItem = z.infer<typeof StaticEvidenceItemSchema>;
+
+export const CodeMetricsSchema = z.object({
+  totalLines: z.number().int().min(0),
+  nonEmptyLines: z.number().int().min(0),
+  commentLines: z.number().int().min(0),
+  estimatedFunctions: z.number().int().min(0),
+  estimatedBranches: z.number().int().min(0),
+  maxNestingDepth: z.number().int().min(0),
+  detectedLanguage: z.string(),
+  supportLevel: LanguageSupportLevelSchema,
+  supportNote: z.string(),
+  parsersUsed: z.array(z.string()),
+  hasSyntaxError: z.boolean(),
+  hasTypeError: z.boolean(),
+});
+export type CodeMetrics = z.infer<typeof CodeMetricsSchema>;
+
+export const A1OutputSchema = z.object({
+  metrics: CodeMetricsSchema,
+  findings: z.array(StaticEvidenceItemSchema),
+  astSummary: z.string(),
+  limitations: z.array(z.string()),
+});
+export type A1Output = z.infer<typeof A1OutputSchema>;
+
+// --- A2: Kök Neden Araştırma Çıktısı ---
+export const RootCauseFindingSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  severity: SeveritySchema,
+  category: CategorySchema,
+  line: z.number().int().min(1),
+  endLine: z.number().int().min(1).optional(),
+  evidence: z.string(),
+  rootCause: z.string(),
+  impact: z.string(),
+  relatedFindingIds: z.array(z.string()).default([]),
+  confidence: ConfidenceSchema,
+  sourceStaticIds: z.array(z.string()).default([]),
+});
+export type RootCauseFinding = z.infer<typeof RootCauseFindingSchema>;
+
+export const DismissedFalsePositiveSchema = z.object({
+  staticId: z.string(),
+  reason: z.string(),
+});
+
+export const A2OutputSchema = z.object({
+  summary: z.string(),
+  findings: z.array(RootCauseFindingSchema),
+  dismissedStaticFindings: z.array(DismissedFalsePositiveSchema).default([]),
+  causalChains: z.array(z.string()).default([]),
+});
+export type A2Output = z.infer<typeof A2OutputSchema>;
+
+// --- A3: Çözüm Geliştirme Çıktısı ---
+export const PatchChangeSchema = z.object({
+  findingId: z.string(),
+  description: z.string(),
+  lineRange: z.string(),
+  rationale: z.string(),
+});
+
+export const A3OutputSchema = z.object({
+  fixedCode: z.string(),
+  minimalStrategySummary: z.string(),
+  changes: z.array(PatchChangeSchema),
+  preservedIntentNotes: z.string(),
+});
+export type A3Output = z.infer<typeof A3OutputSchema>;
+
+// --- A4: Test Tasarım Çıktısı ---
+export const DesignedTestCaseSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  kind: z.enum(['reproduction', 'normal', 'edge', 'security', 'regression']),
+  description: z.string(),
+  code: z.string(),
+  expectedBehavior: z.string(),
+});
+export type DesignedTestCase = z.infer<typeof DesignedTestCaseSchema>;
+
+export const A4OutputSchema = z.object({
+  runnableLanguage: z.enum(['JavaScript', 'TypeScript', 'Python', 'none']),
+  reasonIfNotRunnable: z.string().default(''),
+  tests: z.array(DesignedTestCaseSchema),
+});
+export type A4Output = z.infer<typeof A4OutputSchema>;
+
+// --- A5: Güvenli Çalıştırma Çıktısı ---
+export const TestExecutionResultSchema = z.object({
+  testId: z.string(),
+  name: z.string(),
+  kind: z.enum(['reproduction', 'normal', 'edge', 'security', 'regression']),
+  originalStatus: z.enum(['passed', 'failed', 'timeout', 'not_run']),
+  originalOutput: z.string(),
+  fixedStatus: z.enum(['passed', 'failed', 'timeout', 'not_run']),
+  fixedOutput: z.string(),
+  durationMs: z.number(),
+});
+export type TestExecutionResult = z.infer<typeof TestExecutionResultSchema>;
+
+export const SandboxExecutionSummarySchema = z.object({
+  executed: z.boolean(),
+  status: z.enum(['executed', 'not_run']),
+  reason: z.string(),
+  isolationDetails: z.array(z.string()),
+  runtimeName: z.string(),
+  totalTests: z.number().int().min(0),
+  originalPassed: z.number().int().min(0),
+  originalFailed: z.number().int().min(0),
+  fixedPassed: z.number().int().min(0),
+  fixedFailed: z.number().int().min(0),
+  results: z.array(TestExecutionResultSchema),
+});
+export type SandboxExecutionSummary = z.infer<typeof SandboxExecutionSummarySchema>;
+
+// --- A6: Bağımsız Denetçi Çıktısı ---
+export const AuditCheckItemSchema = z.object({
+  findingId: z.string(),
+  resolved: z.boolean(),
+  evidence: z.string(),
+});
+
+export const A6OutputSchema = z.object({
+  approved: z.boolean(),
+  verdictSummary: z.string(),
+  checkedFindings: z.array(AuditCheckItemSchema),
+  newIssuesIntroduced: z.array(z.string()).default([]),
+  feedbackForFixer: z.array(z.string()).default([]),
+  confidence: ConfidenceSchema,
+});
+export type A6Output = z.infer<typeof A6OutputSchema>;
+
+// --- Ajan Görev Geçmişi ve Veri Aktarımı ---
+export interface AgentTraceEntry {
+  stepId: string;
+  agentId: AgentId;
+  agentName: string;
+  attempt: number;
+  status: AgentStatus;
+  inputSummary: string;
+  outputSummary: string;
+  handoffPayload: unknown;
+  error: string | null;
+  startedAt: string;
+  durationMs: number;
+}
+
+export interface MergedFinding {
+  id: string;
+  title: string;
+  severity: AnalysisSeverity;
+  category: AnalysisCategory;
+  line: number;
+  endLine?: number;
+  evidence: string;
+  rootCause: string;
+  impact: string;
+  fixSuggestion?: string;
+  confidence: ConfidenceLevel;
+  sources: Array<'A1' | 'A2' | 'A5' | 'A6'>;
+  resolvedByFix: boolean | null;
+  disputeNote: string | null;
+}
+
+export interface FullAnalysisReport {
+  runId: string;
+  createdAt: string;
+  totalDurationMs: number;
+  retryCount: number;
+  maxRetries: number;
+  backendMode: 'full_pipeline' | 'static_only_no_key' | 'static_only_api_error';
+  backendNotice: string | null;
+  verdict: AnalysisVerdict;
+  finalConfidence: ConfidenceLevel;
+  confidenceReason: string;
+  summary: string;
+  metrics: CodeMetrics;
+  findings: MergedFinding[];
+  conflicts: string[];
+  unresolvedIssues: string[];
+  dismissedFalsePositives: Array<{ staticId: string; reason: string }>;
+  causalChains: string[];
+  fixedCode: string;
+  patchChanges: Array<{
+    findingId: string;
+    description: string;
+    lineRange: string;
+    rationale: string;
+  }>;
+  a4Tests: A4Output | null;
+  execution: SandboxExecutionSummary;
+  auditorReview: A6Output | null;
+  trace: AgentTraceEntry[];
+  limitations: string[];
+}
+
+export type StreamEvent =
+  | { type: 'run_started'; runId: string; maxRetries: number; createdAt: string }
+  | { type: 'agent_status'; agentId: AgentId; attempt: number; status: AgentStatus; summary: string; durationMs?: number }
+  | { type: 'agent_trace'; entry: AgentTraceEntry }
+  | { type: 'retry_triggered'; attempt: number; reasons: string[] }
+  | { type: 'report_ready'; report: FullAnalysisReport }
+  | { type: 'run_error'; message: string };
+
+export const AGENT_METADATA: Record<AgentId, { name: string; role: string }> = {
+  A1: { name: 'Keşif ve Statik Analiz', role: 'Dil tespiti, gerçek AST/tip kontrolü ve kanıt çıkarma' },
+  A2: { name: 'Kök Neden Araştırma', role: 'Yanlış pozitif eleme, neden-sonuç zinciri ve güven skoru' },
+  A3: { name: 'Çözüm Geliştirme', role: 'Orijinal amacı koruyan en küçük güvenli yama' },
+  A4: { name: 'Test Tasarım', role: 'Yeniden üretim, sınır, güvenlik ve regresyon testleri' },
+  A5: { name: 'Güvenli Çalıştırma', role: 'İzole sunucu ortamında gerçek test çalıştırma' },
+  A6: { name: 'Bağımsız Denetçi', role: 'Düzeltmeyi test ve bulgularla karşılaştırıp onay/ret verir' },
+  A7: { name: 'Sonuç Sentez', role: 'Bulguları, çelişkileri ve nihai güven düzeyini birleştirir' },
+};

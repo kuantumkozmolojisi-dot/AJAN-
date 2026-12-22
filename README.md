@@ -1,58 +1,51 @@
-# Kod Denetim Ajanı
+# Kod Denetim Ajanı — Seviye 2
 
-Bu depo, yapıştırılan veya yüklenen herhangi bir kodu **4 aşamalı gerçek bir ajan hattından** geçirerek sözdizimi, mantık, güvenlik, performans ve çalışma zamanı hatalarını tespit eden, düzeltilmiş kodu üreten ve doğrulayan bir kod inceleme uygulamasıdır.
+Birbirinden farklı görevlere sahip **7 aşamalı gerçek bir çoklu ajan kod denetim sistemidir** (`A1 → A2 → A3 → A4 → A5 → A6 → A7`). Her ajan doğrulanmış bir veri sözleşmesiyle (`shared/contracts.ts`) çıktı üretir, bir sonraki ajana devreder ve gerektiğinde düzeltmeyi yeniden işler.
 
-## Ajan Mimarisi
+## Ajan Mimarisi (Seviye 2)
 
-1. **A1 — Statik Tarama Ajanı (`src/engine/staticAnalyzer.ts`):**
-   - Dil algılama (JavaScript, TypeScript, Python, SQL, C/C++, Java, Go, Rust, PHP, JSON, HTML)
-   - Parantez/ayraç dengesi ve iç içe geçme derinliği kontrolü
-   - Gerçek JavaScript ve JSON ayrıştırma (parser) doğrulaması
-   - 14 adet güvenlik, mantık ve kalite kuralı (SQL enjeksiyonu, XSS, `eval`, sabitlenmiş anahtar, off-by-one döngü, `if (x = y)`, boş `catch`, Python mutable default vb.)
-2. **A2 — Derin Akıl Yürütme Ajanı (`server.ts` → `/api/analyze`):**
-   - Ön statik sinyalleri doğrular, yanlış alarmları eler
-   - Semantik mantık hatalarını, sınır durumlarını, yarış koşullarını ve güvenlik açıklarını satır numaralarıyla raporlar
-   - Tüm hataları gideren tam ve çalıştırılabilir `fixedCode` çıktısını üretir
-   - Ayrıca `/api/ask-agent` üzerinden analiz edilen kodla ilgili takip sorularını yanıtlar
-3. **A3 — Canlı Doğrulama Ajanı (`src/engine/sandboxRuntime.ts`):**
-   - JavaScript kodlarını izole konsol ile tarayıcı içinde gerçekten çalıştırır
-   - Orijinal kodun ürettiği hatayı ve düzeltilmiş kodun çalışmasını yan yana doğrular
-4. **A4 — Rapor ve Çözüm Sentezi (`src/App.tsx` + `src/engine/diffEngine.ts`):**
-   - Tüm ajanların bulgularını önem sırasına göre birleştirir ve tekrarları eler
-   - LCS algoritmasıyla satır bazlı diff (karşılaştırma) tablosu üretir
+1. **A1 — Keşif ve Statik Analiz (`server/astAnalyzer.ts`):**
+   - **JavaScript / JSX:** Gerçek Acorn AST ayrıştırma ve düğüm yürüyüşü (gerekirse `esbuild` JSX dönüşümü).
+   - **TypeScript / TSX:** Gerçek `tsc --noEmit` tip denetimi + `esbuild` dönüşümü + Acorn AST.
+   - **Python:** Gerçek `python3 -I` `ast.parse()` ve AST kuralları.
+   - **JSON:** Gerçek `JSON.parse()` doğrulaması.
+   - **Diğer diller (SQL, Java, Go, Rust, C/C++, PHP, HTML):** Yerel AST aracı bulunmadığını dürüstçe raporlar.
+2. **A2 — Kök Neden Araştırma (`server/orchestrator.ts`):**
+   - A1 bulgularını doğrular, yanlış pozitifleri eler, neden-sonuç zincirlerini ve güven düzeylerini üretir.
+3. **A3 — Çözüm Geliştirme:**
+   - Orijinal amacı koruyan en küçük güvenli kod yamasını ve değişiklik özetini üretir.
+4. **A4 — Test Tasarım:**
+   - Yeniden üretim, normal, sınır, güvenlik ve regresyon testleri tasarlar.
+5. **A5 — Güvenli Çalıştırma (`server/sandbox.ts`):**
+   - Kullanıcı kodunu tarayıcıda değil, **izole sunucu alt sürecinde** çalıştırır (`env: {}`, Node.js `--permission`, Python `-I -B`, bellek ve zaman aşımı sınırları).
+   - Güvenli ortamı bulunmayan dilleri açıkça **"çalıştırılamadı"** olarak işaretler.
+6. **A6 — Bağımsız Denetçi:**
+   - A3’ün çözümünü A2 bulguları ve A5 gerçek test sonuçlarıyla karşılaştırır. Yetersiz bulursa somut geri bildirimle **en fazla 2 kez yeniden düzeltme döngüsü** (`A3 → A4 → A5 → A6`) başlatır.
+7. **A7 — Sonuç Sentez:**
+   - Bulguları, çelişkileri, çözülemeyen sorunları ve nihai güven düzeyini şeffaf biçimde birleştirir.
 
-## Dosya Yapısı
-
-```text
-server.ts                          # Express sunucu ve /api/analyze, /api/ask-agent uç noktaları
-src/
-├── types.ts                       # Ortak veri tipleri
-├── engine/
-│   ├── staticAnalyzer.ts          # Çok dilli statik tarama ve karmaşıklık motoru
-│   ├── sandboxRuntime.ts          # İzole JavaScript terminal çalıştırıcısı
-│   ├── diffEngine.ts              # LCS satır bazlı diff hesaplayıcı
-│   └── codeSamples.ts             # Gerçekçi hatalı test örnekleri (JS/Node/Python/TS)
-├── components/
-│   ├── AgentPipelineBar.tsx       # 4 aşamalı canlı ajan durum şeridi
-│   ├── CodeEditorPanel.tsx        # Satır numaralı kod editörü ve dosya yükleyici
-│   ├── FindingsPanel.tsx          # Filtrelenebilir rapor ve takip soru formu
-│   ├── DiffViewer.tsx             # Satır bazlı karşılaştırma görünümü
-│   ├── TerminalPanel.tsx          # Orijinal vs düzeltilmiş canlı doğrulama terminali
-│   └── ArchitectureExplorer.tsx   # Gerçek kaynak kod görüntüleyici
-└── App.tsx                        # Ana uygulama kabuğu
-```
-
-## Çalıştırma
+## Komutlar
 
 ```bash
 npm install
-npm run dev
+npm run dev      # Express sunucu + Vite geliştirme ortamı (port 3000)
+npm run lint     # TypeScript tür denetimi (tsc --noEmit)
+npm test         # Seviye 2 otomatik test paketi
+npm run build    # Üretim derlemesi
 ```
 
-`.env.example` dosyasındaki `GEMINI_API_KEY` ortam değişkeni sunucu tarafında tanımlandığında derin analiz (`/api/analyze`) ve soru-cevap (`/api/ask-agent`) özellikleri tam kapasite çalışır.
+## Ortam Değişkenleri
 
-## Güvenlik Notları
+`.env.example` dosyasını inceleyin:
+- `GEMINI_API_KEY`: Yalnızca sunucu tarafında okunur; tarayıcıya aktarılmaz.
+- `GEMINI_MODEL`: Opsiyonel model adı (varsayılan: `gemini-helium`).
 
-- API anahtarı yalnızca sunucu tarafında (`server.ts`) okunur; tarayıcıya gönderilmez.
-- `/api/analyze` ve `/api/ask-agent` uç noktaları girdi boyutu ve tür doğrulaması yapar.
-- Gönderilen kod içindeki yorum ve metinler komut değil, yalnızca analiz verisi olarak işlenir.
+Veri saklama varsayılan olarak kapalıdır (`store: false`).
+
+## API Uç Noktaları
+
+- `GET /api/health` — Sunucu, model ve sandbox yetenekleri
+- `POST /api/analyze` — Tam Seviye 2 JSON analiz raporu
+- `POST /api/analyze/stream` — Gerçek zamanlı SSE olay akışı
+- `POST /api/execute` — İzole sunucu tarafı çalıştırma
+- `POST /api/ask-agent` — Analiz edilen kod hakkında takip soruları

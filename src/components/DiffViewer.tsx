@@ -2,15 +2,24 @@ import { useMemo, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { computeLineDiff } from '../engine/diffEngine';
 
+interface PatchChange {
+  findingId: string;
+  description: string;
+  lineRange: string;
+  rationale: string;
+}
+
 interface DiffViewerProps {
   originalCode: string;
   fixedCode: string;
+  patchChanges?: PatchChange[];
   onApplyFixedCode: () => void;
 }
 
 export function DiffViewer({
   originalCode,
   fixedCode,
+  patchChanges = [],
   onApplyFixedCode,
 }: DiffViewerProps) {
   const [copied, setCopied] = useState(false);
@@ -41,8 +50,8 @@ export function DiffViewer({
           Henüz düzeltilmiş kod üretilmedi
         </h2>
         <p className="mx-auto mt-2 max-w-md text-sm text-[#4B5563]">
-          Analiz sekmesinden kodunuzu gönderip &quot;Analiz Et&quot; düğmesine bastığınızda
-          ajanın önerdiği düzeltmeler satır satır burada karşılaştırılır.
+          Analiz çalıştırıldığında A3 (Çözüm Geliştirme) en küçük güvenli yamayı üretir ve satır
+          bazlı farklar burada gösterilir.
         </p>
       </section>
     );
@@ -92,6 +101,29 @@ export function DiffViewer({
           </button>
         </div>
       </div>
+
+      {patchChanges.length > 0 && (
+        <section className="rounded-xl border border-[#E2E5EA] bg-white">
+          <div className="border-b border-[#E2E5EA] px-5 py-3 text-xs font-semibold text-[#111827]">
+            A3 Değişiklik Özeti ({patchChanges.length})
+          </div>
+          <ul className="divide-y divide-[#F1F5F9]">
+            {patchChanges.map((ch, idx) => (
+              <li key={idx} className="px-5 py-3 text-xs">
+                <div className="flex flex-wrap items-center gap-2 text-[#64748B]">
+                  <span className="font-mono font-semibold text-[#111827]">
+                    {ch.findingId}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono">Satır {ch.lineRange}</span>
+                </div>
+                <p className="mt-1 font-medium text-[#111827]">{ch.description}</p>
+                <p className="mt-0.5 text-[#4B5563]">{ch.rationale}</p>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       <section className="overflow-hidden rounded-xl border border-[#1E293B] bg-[#0F172A]">
         <div className="overflow-x-auto lab-scroll-dark">

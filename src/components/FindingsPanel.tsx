@@ -11,20 +11,16 @@ import {
 import type {
   AnalysisCategory,
   AnalysisSeverity,
-  AnalysisVerdict,
-  CodeIssue,
-} from '../types';
+  ConfidenceLevel,
+  FullAnalysisReport,
+} from '../../shared/contracts';
 
 interface FindingsPanelProps {
-  issues: CodeIssue[];
-  summary: string;
-  verdict: AnalysisVerdict | null;
-  improvements: string[];
-  testIdeas: string[];
-  deepError: string | null;
-  hasFixedCode: boolean;
+  report: FullAnalysisReport | null;
+  activeError: string | null;
   onJumpToLine: (line: number) => void;
   onOpenDiff: () => void;
+  onOpenTests: () => void;
   onApplyFixedCode: () => void;
   codeForAsk: string;
   deepAvailable: boolean;
@@ -49,16 +45,28 @@ const SEVERITY_LABEL: Record<AnalysisSeverity, string> = {
 const CATEGORY_LABEL: Record<AnalysisCategory, string> = {
   bug: 'Hata',
   syntax: 'Sözdizimi',
+  type: 'Tip Hatası',
   logic: 'Mantık',
   security: 'Güvenlik',
   performance: 'Performans',
   maintainability: 'Bakım',
 };
 
-const SOURCE_LABEL = {
-  static: 'Statik Tarama',
-  deep: 'Derin Analiz',
-  runtime: 'Terminal Doğrulama',
+const CONFIDENCE_LABEL: Record<ConfidenceLevel, string> = {
+  high: 'Yüksek güven',
+  medium: 'Orta güven',
+  low: 'Düşük güven',
+};
+
+const VERDICT_META: Record<
+  FullAnalysisReport['verdict'],
+  { label: string; colorClass: string }
+> = {
+  verified_clean: { label: 'Doğrulandı · Temiz', colorClass: 'text-[#15803D]' },
+  fixed_and_verified: { label: 'Düzeltildi ve Doğrulandı', colorClass: 'text-[#15803D]' },
+  needs_attention: { label: 'İnceleme Gerektiriyor', colorClass: 'text-[#B45309]' },
+  critical_unresolved: { label: 'Kritik · Çözülmedi', colorClass: 'text-[#B91C1C]' },
+  partial_analysis: { label: 'Kısmi Analiz', colorClass: 'text-[#B45309]' },
 };
 
 function SeverityIndicator({ severity }: { severity: AnalysisSeverity }) {
@@ -95,40 +103,40 @@ function SeverityIndicator({ severity }: { severity: AnalysisSeverity }) {
 }
 
 export function FindingsPanel({
-  issues,
-  summary,
-  verdict,
-  improvements,
-  testIdeas,
-  deepError,
-  hasFixedCode,
+  report,
+  activeError,
   onJumpToLine,
   onOpenDiff,
+  onOpenTests,
   onApplyFixedCode,
   codeForAsk,
   deepAvailable,
 }: FindingsPanelProps) {
-  const [severityFilter, setSeverityFilter] = useState<'all' | 'critical_high' | 'security' | 'logic_bug'>('all');
+  const [filter, setFilter] = useState<'all' | 'critical_high' | 'security' | 'logic_bug'>('all');
   const [question, setQuestion] = useState('');
   const [askLoading, setAskLoading] = useState(false);
   const [askAnswer, setAskAnswer] = useState<string | null>(null);
   const [askError, setAskError] = useState<string | null>(null);
 
+  const issues = report?.findings ?? [];
   const sortedIssues = [...issues].sort((a, b) => {
     const sevDiff = SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
     if (sevDiff !== 0) return sevDiff;
     return a.line - b.line;
   });
 
-  const filteredIssues = sortedIssues.filter((issue) => {
-    if (severityFilter === 'critical_high') {
-      return issue.severity === 'critical' || issue.severity === 'high';
+  const filteredIssues = sortedIssues.filter((item) => {
+    if (filter === 'critical_high') {
+      return item.severity === 'critical' || item.severity === 'high';
     }
-    if (severityFilter === 'security') {
-      return issue.category === 'security';
-    }
-    if (severityFilter === 'logic_bug') {
-      return issue.category === 'bug' || issue.category === 'logic' || issue.category === 'syntax';
+    if (filter === 'security') return item.category === 'security';
+    if (filter === 'logic_bug') {
+      return (
+        item.category === 'bug' ||
+        item.category === 'logic' ||
+        item.category === 'syntax' ||
+        item.category === 'type'
+      );
     }
     return true;
   });
@@ -146,15 +154,17 @@ export function FindingsPanel({
       const resp = await fetch('/api/ask-agent', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: codeForAsk, question: trimmed }),
+        body: JSON.stringify({
+          code: codeForAsk,
+          question: trimmed,
+          contextSummary: report?.summary,
+        }),
       });
       const data = (await resp.json()) as { answer?: string; error?: string };
-      if (!resp.ok) {
-        throw new Error(data.error || 'Soru yanıtlanamadı.');
-      }
+      if (!resp.ok) throw new Error(data.error || 'Soru yanıtlanamadı.');
       setAskAnswer(data.answer || 'Yanıt alınamadı.');
     } catch (err) {
-      setAskError(err instanceof Error ? err.message : 'Bağlantı hatası.');
+      setAskError(err instanceof Error ? err.message : 'Sunucuya ulaşılamadı.');
     } finally {
       setAskLoading(false);
     }
@@ -162,44 +172,63 @@ export function FindingsPanel({
 
   return (
     <div className="flex flex-col rounded-xl border border-[#E2E5EA] bg-white min-w-0">
-      {/* Özet Başlık */}
       <div className="border-b border-[#E2E5EA] px-5 py-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="font-display text-lg font-semibold text-[#111827]">
-            Denetim Raporu
+            Sentez Raporu (A7)
           </h2>
-          {verdict === 'clean' && (
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#15803D]">
-              <CheckCircle2 className="h-4 w-4" />
-              <span>Temiz</span>
-            </span>
-          )}
-          {verdict === 'needs_attention' && (
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#B45309]">
-              <AlertTriangle className="h-4 w-4" />
-              <span>Düzeltme Öneriliyor</span>
-            </span>
-          )}
-          {verdict === 'critical' && (
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#B91C1C]">
-              <XCircle className="h-4 w-4" />
-              <span>Kritik Hatalar Var</span>
+          {report && (
+            <span className={`inline-flex items-center gap-1.5 text-xs font-semibold ${VERDICT_META[report.verdict].colorClass}`}>
+              {(report.verdict === 'verified_clean' || report.verdict === 'fixed_and_verified') && (
+                <CheckCircle2 className="h-4 w-4" />
+              )}
+              {(report.verdict === 'needs_attention' || report.verdict === 'partial_analysis') && (
+                <AlertTriangle className="h-4 w-4" />
+              )}
+              {report.verdict === 'critical_unresolved' && <XCircle className="h-4 w-4" />}
+              <span>{VERDICT_META[report.verdict].label}</span>
             </span>
           )}
         </div>
 
-        {summary && (
-          <p className="mt-2 text-sm leading-relaxed text-[#374151]">{summary}</p>
+        {report && (
+          <>
+            <p className="mt-2 text-sm leading-relaxed text-[#374151]">
+              {report.summary}
+            </p>
+            <p className="mt-1.5 text-xs text-[#64748B]">
+              Nihai güven: <strong className="text-[#111827]">{CONFIDENCE_LABEL[report.finalConfidence]}</strong>
+              <span className="mx-1.5 text-[#CBD5E1]" aria-hidden="true">·</span>
+              {report.confidenceReason}
+            </p>
+          </>
         )}
 
-        {deepError && (
+        {activeError && (
           <div className="mt-3 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3.5 py-2.5 text-xs text-[#991B1B]">
-            <strong>Derin Analiz Ajanı:</strong> {deepError}
+            <strong>Çalışma Hatası:</strong> {activeError}
           </div>
         )}
 
-        {hasFixedCode && (
-          <div className="mt-4 flex flex-wrap items-center gap-2.5">
+        {report?.backendNotice && (
+          <div className="mt-3 rounded-lg border border-[#FDE68A] bg-[#FFFBEB] px-3.5 py-2.5 text-xs text-[#92400E]">
+            {report.backendNotice}
+          </div>
+        )}
+
+        {report && report.conflicts.length > 0 && (
+          <div className="mt-3 rounded-lg border border-[#FDBA74] bg-[#FFF7ED] px-3.5 py-2.5 text-xs text-[#9A3412]">
+            <div className="font-semibold">Ajanlar Arası Çelişki / Uyarı</div>
+            <ul className="mt-1 list-disc pl-4 space-y-0.5">
+              {report.conflicts.map((c, idx) => (
+                <li key={idx}>{c}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {report && report.fixedCode && (
+          <div className="mt-4 flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={onApplyFixedCode}
@@ -210,33 +239,40 @@ export function FindingsPanel({
             <button
               type="button"
               onClick={onOpenDiff}
-              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-3.5 py-2 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC]"
+              className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC]"
             >
-              <span>Farkları Gör (Diff)</span>
+              <span>Diff</span>
               <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onOpenTests}
+              className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC]"
+            >
+              <span>
+                Testler ({report.execution.executed ? `${report.execution.fixedPassed}/${report.execution.totalTests}` : 'yok'})
+              </span>
             </button>
           </div>
         )}
       </div>
 
-      {/* Filtre Çubuğu */}
+      {/* Filtreler */}
       {issues.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E5EA] px-5 py-2.5">
           <div className="inline-flex items-center gap-1 rounded-lg bg-[#F1F5F9] p-1">
             {[
               { id: 'all', label: `Tümü (${issues.length})` },
               { id: 'critical_high', label: 'Kritik / Yüksek' },
-              { id: 'logic_bug', label: 'Mantık & Hata' },
+              { id: 'logic_bug', label: 'Hata / Tip / Mantık' },
               { id: 'security', label: 'Güvenlik' },
             ].map((tab) => (
               <button
                 key={tab.id}
                 type="button"
-                onClick={() =>
-                  setSeverityFilter(tab.id as typeof severityFilter)
-                }
+                onClick={() => setFilter(tab.id as typeof filter)}
                 className={`whitespace-nowrap shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                  severityFilter === tab.id
+                  filter === tab.id
                     ? 'bg-white text-[#111827] shadow-xs'
                     : 'text-[#475569] hover:text-[#111827]'
                 }`}
@@ -248,30 +284,34 @@ export function FindingsPanel({
         </div>
       )}
 
-      {/* Bulgular Listesi */}
-      <div className="max-h-[540px] overflow-y-auto divide-y divide-[#E2E5EA] lab-scroll">
+      {/* Bulgular listesi */}
+      <div className="max-h-[500px] overflow-y-auto divide-y divide-[#E2E5EA] lab-scroll">
         {filteredIssues.length === 0 ? (
           <div className="px-5 py-10 text-center">
             <p className="text-sm font-medium text-[#111827]">
-              {issues.length === 0
-                ? 'Henüz bulgu yok veya analiz çalıştırılmadı.'
-                : 'Seçilen filtreyle eşleşen bulgu bulunamadı.'}
+              {report
+                ? issues.length === 0
+                  ? 'Doğrulanmış hata bulgusu yok.'
+                  : 'Seçilen filtreye uygun bulgu yok.'
+                : 'Analiz çalıştırılmadı.'}
             </p>
             <p className="mt-1 text-xs text-[#64748B]">
-              Soldaki editöre kod yapıştırıp &quot;Analiz Et&quot; düğmesine bastığınızda tüm
-              hatalar satır numaralarıyla burada listelenir.
+              Soldaki editöre kodunuzu yapıştırıp &quot;Analiz Et&quot; düğmesine bastığınızda 7
+              ajanlı doğrulama hattı sırasıyla çalışır.
             </p>
           </div>
         ) : (
           filteredIssues.map((issue) => (
             <article key={issue.id} className="px-5 py-4 hover:bg-[#FAFBFD]">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#64748B]">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#64748B]">
                   <SeverityIndicator severity={issue.severity} />
                   <span aria-hidden="true">·</span>
                   <span>{CATEGORY_LABEL[issue.category]}</span>
                   <span aria-hidden="true">·</span>
-                  <span>{SOURCE_LABEL[issue.source]}</span>
+                  <span>{CONFIDENCE_LABEL[issue.confidence]}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono">{issue.sources.join('+')}</span>
                 </div>
 
                 <button
@@ -285,64 +325,90 @@ export function FindingsPanel({
               </div>
 
               <h3 className="mt-2 text-sm font-semibold text-[#111827]">
-                {issue.title}
+                {issue.id}: {issue.title}
               </h3>
 
-              <p className="mt-1 text-xs leading-relaxed text-[#374151]">
-                {issue.explanation}
-              </p>
-
-              <div className="mt-2 space-y-1 text-xs leading-relaxed text-[#4B5563]">
+              <div className="mt-1.5 space-y-1 text-xs leading-relaxed text-[#374151]">
+                <p>
+                  <strong className="font-semibold text-[#1F2937]">Kanıt:</strong>{' '}
+                  {issue.evidence}
+                </p>
+                <p>
+                  <strong className="font-semibold text-[#1F2937]">Kök Neden:</strong>{' '}
+                  {issue.rootCause}
+                </p>
                 <p>
                   <strong className="font-semibold text-[#1F2937]">Etki:</strong> {issue.impact}
                 </p>
-                <p>
-                  <strong className="font-semibold text-[#1F2937]">Çözüm:</strong>{' '}
-                  {issue.fixSuggestion}
-                </p>
               </div>
 
-              {issue.fixedSnippet && (
-                <pre className="mt-2.5 overflow-x-auto rounded-lg bg-[#0F172A] p-3 font-mono text-xs leading-relaxed text-[#86EFAC]">
-                  {issue.fixedSnippet}
-                </pre>
+              {issue.resolvedByFix !== null && (
+                <div
+                  className={`mt-2 text-xs font-medium ${
+                    issue.resolvedByFix ? 'text-[#15803D]' : 'text-[#B91C1C]'
+                  }`}
+                >
+                  {issue.resolvedByFix
+                    ? 'A6 Denetimi: Düzeltilmiş kodda giderildi.'
+                    : `A6 Denetimi: Giderilmedi — ${issue.disputeNote ?? ''}`}
+                </div>
+              )}
+              {issue.resolvedByFix === null && issue.disputeNote && (
+                <div className="mt-2 text-xs text-[#B45309]">{issue.disputeNote}</div>
               )}
             </article>
           ))
         )}
       </div>
 
-      {/* Ek Öneriler ve Test Fikirleri */}
-      {(improvements.length > 0 || testIdeas.length > 0) && (
-        <div className="grid grid-cols-1 gap-4 border-t border-[#E2E5EA] bg-[#FAFBFD] px-5 py-4 sm:grid-cols-2">
-          {improvements.length > 0 && (
-            <div>
-              <h4 className="text-xs font-semibold text-[#111827]">İyileştirme Notları</h4>
-              <ul className="mt-1.5 space-y-1 text-xs leading-relaxed text-[#4B5563] list-disc pl-4">
-                {improvements.map((item, idx) => (
-                  <li key={idx}>{item}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-          {testIdeas.length > 0 && (
-            <div>
-              <h4 className="text-xs font-semibold text-[#111827]">Önerilen Kenar Durum Testleri</h4>
-              <ul className="mt-1.5 space-y-1 text-xs leading-relaxed text-[#4B5563] list-disc pl-4">
-                {testIdeas.map((item, idx) => (
-                  <li key={idx}>{item}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </div>
-      )}
+      {/* Neden-Sonuç Zincirleri ve Elenen Yanlış Pozitifler */}
+      {report &&
+        (report.causalChains.length > 0 ||
+          report.dismissedFalsePositives.length > 0 ||
+          report.limitations.length > 0) && (
+          <div className="space-y-3 border-t border-[#E2E5EA] bg-[#FAFBFD] px-5 py-4 text-xs text-[#4B5563]">
+            {report.causalChains.length > 0 && (
+              <div>
+                <h4 className="font-semibold text-[#111827]">Neden-Sonuç İlişkileri</h4>
+                <ul className="mt-1 list-disc pl-4 space-y-0.5">
+                  {report.causalChains.map((item, idx) => (
+                    <li key={idx}>{item}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {report.dismissedFalsePositives.length > 0 && (
+              <div>
+                <h4 className="font-semibold text-[#111827]">
+                  Elenen Yanlış Pozitifler ({report.dismissedFalsePositives.length})
+                </h4>
+                <ul className="mt-1 list-disc pl-4 space-y-0.5">
+                  {report.dismissedFalsePositives.map((d, idx) => (
+                    <li key={idx}>
+                      <span className="font-mono">{d.staticId}</span>: {d.reason}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {report.limitations.length > 0 && (
+              <div>
+                <h4 className="font-semibold text-[#111827]">Kapsam ve Sınırlamalar</h4>
+                <ul className="mt-1 list-disc pl-4 space-y-0.5">
+                  {report.limitations.map((lim, idx) => (
+                    <li key={idx}>{lim}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
 
-      {/* Ajana Doğrudan Soru Sor */}
+      {/* Takip Sorusu */}
       <div className="border-t border-[#E2E5EA] px-5 py-4">
         <form onSubmit={handleAsk} className="flex flex-col gap-2">
           <label htmlFor="ask-agent-input" className="text-xs font-semibold text-[#111827]">
-            Bu kod hakkında ajana soru sor
+            Bu kod ve rapor hakkında soru sor
           </label>
           <div className="flex gap-2">
             <input
@@ -353,8 +419,8 @@ export function FindingsPanel({
               disabled={!deepAvailable || askLoading}
               placeholder={
                 deepAvailable
-                  ? 'Ör. 3. satırdaki döngüyü neden < yapmalıyım?'
-                  : 'Derin analiz sunucusu bağlı değil'
+                  ? 'Ör. A6 neden bu düzeltmeyi reddetti?'
+                  : 'Derin analiz servisi bağlı değil'
               }
               className="flex-1 min-w-0 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs text-[#111827] placeholder:text-[#94A3B8] focus:border-[#1D4ED8] focus:outline-none disabled:bg-[#F1F5F9]"
             />
@@ -368,12 +434,9 @@ export function FindingsPanel({
             </button>
           </div>
         </form>
-
-        {askError && (
-          <p className="mt-2 text-xs text-[#B91C1C]">{askError}</p>
-        )}
+        {askError && <p className="mt-2 text-xs text-[#B91C1C]">{askError}</p>}
         {askAnswer && (
-          <div className="mt-3 rounded-lg bg-[#F8FAFC] border border-[#E2E5EA] p-3 text-xs leading-relaxed text-[#1F2937] whitespace-pre-wrap">
+          <div className="mt-3 rounded-lg border border-[#E2E5EA] bg-[#F8FAFC] p-3 text-xs leading-relaxed text-[#1F2937] whitespace-pre-wrap">
             {askAnswer}
           </div>
         )}
