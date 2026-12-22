@@ -1,5 +1,6 @@
 import { useRef, type ChangeEvent } from 'react';
 import { Upload } from 'lucide-react';
+import type { AnalysisEngineMode } from '../../shared/contracts';
 import type { AnalysisFocus, CodeMetrics } from '../types';
 import { CODE_SAMPLES } from '../engine/codeSamples';
 
@@ -10,6 +11,9 @@ interface CodeEditorPanelProps {
   onChangeLanguage: (next: string) => void;
   focus: AnalysisFocus;
   onChangeFocus: (next: AnalysisFocus) => void;
+  engineMode: AnalysisEngineMode;
+  onChangeEngineMode: (next: AnalysisEngineMode) => void;
+  deepAvailable: boolean;
   highlightedLine: number | null;
   metrics: CodeMetrics;
   onSelectSample: (sampleId: string) => void;
@@ -46,6 +50,9 @@ export function CodeEditorPanel({
   onChangeLanguage,
   focus,
   onChangeFocus,
+  engineMode,
+  onChangeEngineMode,
+  deepAvailable,
   highlightedLine,
   metrics,
   onSelectSample,
@@ -109,6 +116,18 @@ export function CodeEditorPanel({
                 {opt.label}
               </option>
             ))}
+          </select>
+
+          <select
+            aria-label="Analiz motoru"
+            value={engineMode}
+            onChange={(e) => onChangeEngineMode(e.target.value as AnalysisEngineMode)}
+            className="rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111827] focus:border-[#1D4ED8] focus:outline-none"
+          >
+            <option value="local">Yerel Motor (API Gerekmez)</option>
+            <option value="hybrid" disabled={!deepAvailable}>
+              {deepAvailable ? 'Hibrit (Yerel + Gemini)' : 'Hibrit (API anahtarı yok)'}
+            </option>
           </select>
 
           <select

@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type {
   AnalysisCategory,
+  AnalysisEngineMode,
   AnalysisSeverity,
   ConfidenceLevel,
   FullAnalysisReport,
@@ -23,7 +24,8 @@ interface FindingsPanelProps {
   onOpenTests: () => void;
   onApplyFixedCode: () => void;
   codeForAsk: string;
-  deepAvailable: boolean;
+  backendAvailable: boolean;
+  engineMode: AnalysisEngineMode;
 }
 
 const SEVERITY_ORDER: Record<AnalysisSeverity, number> = {
@@ -110,12 +112,14 @@ export function FindingsPanel({
   onOpenTests,
   onApplyFixedCode,
   codeForAsk,
-  deepAvailable,
+  backendAvailable,
+  engineMode,
 }: FindingsPanelProps) {
   const [filter, setFilter] = useState<'all' | 'critical_high' | 'security' | 'logic_bug'>('all');
   const [question, setQuestion] = useState('');
   const [askLoading, setAskLoading] = useState(false);
   const [askAnswer, setAskAnswer] = useState<string | null>(null);
+  const [askMode, setAskMode] = useState<string | null>(null);
   const [askError, setAskError] = useState<string | null>(null);
 
   const issues = report?.findings ?? [];
@@ -149,6 +153,7 @@ export function FindingsPanel({
     setAskLoading(true);
     setAskError(null);
     setAskAnswer(null);
+    setAskMode(null);
 
     try {
       const resp = await fetch('/api/ask-agent', {
@@ -157,12 +162,18 @@ export function FindingsPanel({
         body: JSON.stringify({
           code: codeForAsk,
           question: trimmed,
+          engineMode,
           contextSummary: report?.summary,
         }),
       });
-      const data = (await resp.json()) as { answer?: string; error?: string };
+      const data = (await resp.json()) as {
+        answer?: string;
+        mode?: string;
+        error?: string;
+      };
       if (!resp.ok) throw new Error(data.error || 'Soru yanıtlanamadı.');
       setAskAnswer(data.answer || 'Yanıt alınamadı.');
+      setAskMode(data.mode || null);
     } catch (err) {
       setAskError(err instanceof Error ? err.message : 'Sunucuya ulaşılamadı.');
     } finally {
@@ -200,6 +211,14 @@ export function FindingsPanel({
               Nihai güven: <strong className="text-[#111827]">{CONFIDENCE_LABEL[report.finalConfidence]}</strong>
               <span className="mx-1.5 text-[#CBD5E1]" aria-hidden="true">·</span>
               {report.confidenceReason}
+              <span className="mx-1.5 text-[#CBD5E1]" aria-hidden="true">·</span>
+              <span className="font-mono text-[#475569]">
+                {report.backendMode === 'local_full_pipeline'
+                  ? 'Yerel Motor (API yok)'
+                  : report.backendMode === 'full_pipeline'
+                  ? 'Hibrit (Yerel + Gemini)'
+                  : 'Kısmi Statik'}
+              </span>
             </p>
           </>
         )}
@@ -416,17 +435,17 @@ export function FindingsPanel({
               type="text"
               value={question}
               onChange={(e) => setQuestion(e.target.value)}
-              disabled={!deepAvailable || askLoading}
+              disabled={!backendAvailable || askLoading}
               placeholder={
-                deepAvailable
-                  ? 'Ör. A6 neden bu düzeltmeyi reddetti?'
-                  : 'Derin analiz servisi bağlı değil'
+                backendAvailable
+                  ? 'Ör. Satır 18 neden NaN üretiyor? / SQL açığı nasıl düzeltilir?'
+                  : 'Sunucu bağlantısı yok'
               }
               className="flex-1 min-w-0 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs text-[#111827] placeholder:text-[#94A3B8] focus:border-[#1D4ED8] focus:outline-none disabled:bg-[#F1F5F9]"
             />
             <button
               type="submit"
-              disabled={!deepAvailable || askLoading || !question.trim()}
+              disabled={!backendAvailable || askLoading || !question.trim()}
               className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-3.5 py-2 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
             >
               {askLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
@@ -437,6 +456,11 @@ export function FindingsPanel({
         {askError && <p className="mt-2 text-xs text-[#B91C1C]">{askError}</p>}
         {askAnswer && (
           <div className="mt-3 rounded-lg border border-[#E2E5EA] bg-[#F8FAFC] p-3 text-xs leading-relaxed text-[#1F2937] whitespace-pre-wrap">
+            {askMode && (
+              <div className="mb-1.5 font-mono text-[11px] text-[#64748B]">
+                Kaynak: {askMode === 'local' ? 'Yerel AST/kural motoru (API yok)' : 'Hibrit / Gemini'}
+              </div>
+            )}
             {askAnswer}
           </div>
         )}

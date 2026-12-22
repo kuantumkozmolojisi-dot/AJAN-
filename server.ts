@@ -9,12 +9,14 @@ import {
   ExecuteRequestSchema,
   type StreamEvent,
 } from './shared/contracts.ts';
+import { runA1StaticDiscovery } from './server/astAnalyzer.ts';
 import {
   GeminiServiceError,
   callGeminiText,
   getGeminiModelName,
   isGeminiConfigured,
 } from './server/geminiClient.ts';
+import { answerQuestionLocally, runLocalA2RootCause } from './server/localEngine.ts';
 import { runLevel2Pipeline } from './server/orchestrator.ts';
 import { SlidingWindowRateLimiter } from './server/rateLimit.ts';
 import {
@@ -73,6 +75,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     ok: true,
     level: 2,
+    localEngineAvailable: true,
     deepAnalysisAvailable: isGeminiConfigured(),
     model: getGeminiModelName(),
     sandbox: getSandboxCapabilities(),
@@ -97,6 +100,7 @@ app.post(
         code: parsed.data.code,
         languageHint: parsed.data.language,
         focus: parsed.data.focus,
+        engineMode: parsed.data.engineMode,
         storeData: parsed.data.storeData,
       });
       res.json(report);
@@ -141,6 +145,7 @@ app.post(
         code: parsed.data.code,
         languageHint: parsed.data.language,
         focus: parsed.data.focus,
+        engineMode: parsed.data.engineMode,
         storeData: parsed.data.storeData,
         onEvent: sendEvent,
       });
@@ -189,6 +194,32 @@ app.post(
       return;
     }
 
+    const useLocal = parsed.data.engineMode === 'local' || !isGeminiConfigured();
+    if (useLocal) {
+      const start = Date.now();
+      try {
+        const a1 = await runA1StaticDiscovery(parsed.data.code, 'auto');
+        const a2 = runLocalA2RootCause(parsed.data.code, a1, 'all');
+        const answer = answerQuestionLocally({
+          code: parsed.data.code,
+          question: parsed.data.question,
+          a1Output: a1,
+          a2Output: a2,
+          contextSummary: parsed.data.contextSummary,
+        });
+        res.json({
+          answer,
+          durationMs: Date.now() - start,
+          model: 'yerel-motor',
+          mode: 'local',
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Yerel soru yanıtı üretilemedi.';
+        res.status(500).json({ error: message });
+      }
+      return;
+    }
+
     try {
       const inputParts = [
         'İncelenen kod:',
@@ -208,7 +239,7 @@ app.post(
         store: false,
       });
 
-      res.json({ answer: result.text, durationMs: result.durationMs, model: result.model });
+      res.json({ answer: result.text, durationMs: result.durationMs, model: result.model, mode: 'hybrid' });
     } catch (err) {
       const status = err instanceof GeminiServiceError ? err.status : 500;
       const message =

@@ -1,12 +1,13 @@
 /**
- * A1 — Sunucu Tarafı Gerçek AST, Sözdizimi ve Tip Analiz Ajanı
+ * A1 — Sunucu Tarafı Derin AST, Sözdizimi, Tip ve SQL Analiz Ajanı
  *
- * - JavaScript / JSX: esbuild sözdizimi/JSX dönüşümü + Acorn gerçek AST yürüyüşü
- * - TypeScript / TSX: Gerçek `tsc --noEmit` tip denetimi + Acorn AST taraması
- * - Python: Gerçek `python3 -I` `ast.parse()` ve AST düğüm analizi
+ * Sıfır harici API bağımlılığıyla çalışır:
+ * - JavaScript / JSX: esbuild JSX dönüşümü + Acorn gerçek AST yürüyüşü (20+ derin kural)
+ * - TypeScript / TSX: Gerçek `tsc --noEmit` tip denetimi + esbuild + Acorn AST
+ * - Python: Gerçek `python3 -I` `ast.parse()` ve kapsamlı AST kuralları
+ * - SQL: Yapısal cümle (SELECT / FROM / WHERE / GROUP BY / ORDER BY) ayrıştırıcısı
  * - JSON: Gerçek `JSON.parse()` doğrulaması
- * - Diğer diller (SQL, Java, Go, Rust, C/C++, PHP, HTML):
- *   Yerel AST ayrıştırıcı bulunmadığını dürüstçe raporlar (`heuristic_and_ai`).
+ * - Diğer diller (Java, Go, Rust, C/C++, PHP, HTML): Hedefli güvenlik kuralları + dürüst kapsam notu
  */
 
 import * as acorn from 'acorn';
@@ -21,9 +22,70 @@ import type { A1Output, StaticEvidenceItem } from '../shared/contracts.ts';
 
 const execFileAsync = promisify(execFile);
 
+const VALID_TYPEOF_VALUES = new Set([
+  'undefined',
+  'object',
+  'boolean',
+  'number',
+  'bigint',
+  'string',
+  'symbol',
+  'function',
+]);
+
 function getLineSnippet(lines: string[], lineNo: number): string {
   const idx = Math.max(0, Math.min(lines.length - 1, lineNo - 1));
   return (lines[idx] ?? '').trim().slice(0, 180);
+}
+
+export interface FunctionSignature {
+  name: string;
+  params: string[];
+  isAsync: boolean;
+  line: number;
+}
+
+export function extractFunctionSignatures(code: string, language: string): FunctionSignature[] {
+  const out: FunctionSignature[] = [];
+
+  if (language === 'Python') {
+    const pyRe = /^\s*(async\s+)?def\s+([a-zA-Z_]\w*)\s*\(([^)]*)\)\s*:/gm;
+    let m: RegExpExecArray | null;
+    while ((m = pyRe.exec(code)) !== null) {
+      const line = code.slice(0, m.index).split('\n').length;
+      const params = m[3]
+        .split(',')
+        .map((p) => p.trim().split('=')[0].split(':')[0].trim())
+        .filter((p) => Boolean(p) && p !== 'self' && p !== 'cls');
+      out.push({ name: m[2], params, isAsync: Boolean(m[1]), line });
+    }
+    return out;
+  }
+
+  if (language === 'JavaScript' || language === 'TypeScript') {
+    const fnRe = /(?:^|\n)\s*(?:export\s+)?(async\s+)?function\s+([a-zA-Z_$][\w$]*)\s*\(([^)]*)\)/g;
+    let m: RegExpExecArray | null;
+    while ((m = fnRe.exec(code)) !== null) {
+      const line = code.slice(0, m.index).split('\n').length;
+      const params = m[3]
+        .split(',')
+        .map((p) => p.trim().split('=')[0].split(':')[0].trim())
+        .filter(Boolean);
+      out.push({ name: m[2], params, isAsync: Boolean(m[1]), line });
+    }
+
+    const arrowRe = /(?:^|\n)\s*(?:export\s+)?(?:const|let)\s+([a-zA-Z_$][\w$]*)\s*=\s*(async\s*)?\(([^)]*)\)\s*(?::[^=]+)?=>/g;
+    while ((m = arrowRe.exec(code)) !== null) {
+      const line = code.slice(0, m.index).split('\n').length;
+      const params = m[3]
+        .split(',')
+        .map((p) => p.trim().split('=')[0].split(':')[0].trim())
+        .filter(Boolean);
+      out.push({ name: m[1], params, isAsync: Boolean(m[2]), line });
+    }
+  }
+
+  return out;
 }
 
 export function detectLanguageServer(code: string, hint: string = 'auto'): string {
@@ -48,6 +110,8 @@ export function detectLanguageServer(code: string, hint: string = 'auto'): strin
   if (
     (/\bSELECT\b[\s\S]+\bFROM\b/i.test(code) ||
       /\bINSERT\s+INTO\b/i.test(code) ||
+      /\bUPDATE\s+\w+\s+SET\b/i.test(code) ||
+      /\bDELETE\s+FROM\b/i.test(code) ||
       /\bCREATE\s+TABLE\b/i.test(code)) &&
     !/\b(const|let|var|def|function)\b/.test(code)
   ) {
@@ -100,9 +164,13 @@ function nodeHasStringLiteralWithSql(node: GenericAstNode | null | undefined): b
   }
   if (node.type === 'TemplateLiteral' && Array.isArray(node.quasis)) {
     const joined = node.quasis
-      .map((q) => ((q as { value?: { raw?: string } })?.value?.raw ?? ''))
+      .map((q) => (q as { value?: { raw?: string } })?.value?.raw ?? '')
       .join(' ');
-    return containsSqlKeyword(joined) && Array.isArray(node.expressions) && node.expressions.length > 0;
+    return (
+      containsSqlKeyword(joined) &&
+      Array.isArray(node.expressions) &&
+      node.expressions.length > 0
+    );
   }
   if (node.type === 'BinaryExpression' && node.operator === '+') {
     return (
@@ -186,6 +254,9 @@ function analyzeJsAst(
   let branches = 0;
   let maxDepth = 0;
   const seen = new Set<string>();
+  const declaredVars: Array<{ name: string; line: number; kind: string }> = [];
+  const referencedNames = new Set<string>();
+  const assignedVars = new Set<string>();
 
   const pushUnique = (item: StaticEvidenceItem) => {
     const key = `${item.ruleId}:${item.line}`;
@@ -204,9 +275,105 @@ function analyzeJsAst(
     ArrowFunctionExpression() {
       functions += 1;
     },
-    BlockStatement(_node, _state, ancestors) {
+    Identifier(node, _state, ancestors) {
+      const n = node as unknown as GenericAstNode & { name?: string };
+      if (!n.name) return;
+      const parent = ancestors[ancestors.length - 2] as unknown as GenericAstNode | undefined;
+      if (parent?.type === 'VariableDeclarator' && parent.id === n) return;
+      if (parent?.type === 'FunctionDeclaration' && parent.id === n) return;
+      if (parent?.type === 'MemberExpression' && parent.property === n && !parent.computed) return;
+      if (parent?.type === 'Property' && parent.key === n && !parent.computed) return;
+      referencedNames.add(n.name);
+    },
+    BlockStatement(node, _state, ancestors) {
+      const n = node as unknown as GenericAstNode;
       const depth = ancestors.filter((a) => a.type === 'BlockStatement').length;
       if (depth > maxDepth) maxDepth = depth;
+
+      // Ulaşılamayan kod (return / throw / break / continue sonrası aynı bloktaki satırlar)
+      if (Array.isArray(n.body)) {
+        let terminatedAtLine: number | null = null;
+        for (const stmt of n.body as GenericAstNode[]) {
+          if (terminatedAtLine !== null) {
+            if (stmt.type !== 'FunctionDeclaration') {
+              const line = stmt.loc?.start.line ?? terminatedAtLine + 1;
+              pushUnique({
+                id: `a1-unreachable-${line}`,
+                ruleId: 'unreachable-code',
+                analyzer: 'acorn_ast',
+                title: 'Ulaşılamayan (ölü) kod bloğu',
+                severity: 'medium',
+                category: 'logic',
+                line,
+                snippet: getLineSnippet(originalLines, line),
+                evidence: `${terminatedAtLine}. satırdaki akış sonlandırıcıdan (return/throw/break/continue) sonra bu satır asla çalışmaz.`,
+                confidence: 'high',
+                isDeterministic: true,
+              });
+              break;
+            }
+          }
+          if (
+            stmt.type === 'ReturnStatement' ||
+            stmt.type === 'ThrowStatement' ||
+            stmt.type === 'BreakStatement' ||
+            stmt.type === 'ContinueStatement'
+          ) {
+            terminatedAtLine = stmt.loc?.start.line ?? 1;
+          }
+        }
+      }
+    },
+    ObjectExpression(node) {
+      const n = node as unknown as GenericAstNode;
+      if (!Array.isArray(n.properties)) return;
+      const keys = new Map<string, number>();
+      for (const prop of n.properties as GenericAstNode[]) {
+        if (prop.type !== 'Property' || prop.computed) continue;
+        const keyNode = prop.key as GenericAstNode | undefined;
+        const keyName =
+          keyNode?.type === 'Identifier'
+            ? String(keyNode.name)
+            : keyNode?.type === 'Literal'
+            ? String(keyNode.value)
+            : null;
+        if (!keyName) continue;
+        const line = prop.loc?.start.line ?? 1;
+        if (keys.has(keyName)) {
+          pushUnique({
+            id: `a1-dup-key-${line}`,
+            ruleId: 'duplicate-object-key',
+            analyzer: 'acorn_ast',
+            title: `Nesnede tekrarlanan anahtar (\`${keyName}\`)`,
+            severity: 'high',
+            category: 'bug',
+            line,
+            snippet: getLineSnippet(originalLines, line),
+            evidence: `\`${keyName}\` anahtarı ${keys.get(keyName)}. satırda zaten tanımlanmıştı; sonraki tanım öncekini ezer.`,
+            confidence: 'high',
+            isDeterministic: true,
+          });
+        } else {
+          keys.set(keyName, line);
+        }
+      }
+    },
+    DebuggerStatement(node) {
+      const n = node as unknown as GenericAstNode;
+      const line = n.loc?.start.line ?? 1;
+      pushUnique({
+        id: `a1-debugger-${line}`,
+        ruleId: 'debugger-statement',
+        analyzer: 'acorn_ast',
+        title: 'Üretim kodunda bırakılmış `debugger;` ifadesi',
+        severity: 'low',
+        category: 'maintainability',
+        line,
+        snippet: getLineSnippet(originalLines, line),
+        evidence: '`debugger;` tarayıcı geliştirici araçları açıkken yürütmeyi durdurur.',
+        confidence: 'high',
+        isDeterministic: true,
+      });
     },
     IfStatement(node) {
       branches += 1;
@@ -225,6 +392,23 @@ function analyzeJsAst(
           column: (test.loc?.start.column ?? 0) + 1,
           snippet: getLineSnippet(originalLines, line),
           evidence: 'AST üzerinde `if (...)` test düğümü doğrudan `AssignmentExpression` olarak bulundu.',
+          confidence: 'high',
+          isDeterministic: true,
+        });
+      }
+      const cons = n.consequent as GenericAstNode | undefined;
+      if (cons?.type === 'BlockStatement' && Array.isArray(cons.body) && cons.body.length === 0) {
+        const line = n.loc?.start.line ?? 1;
+        pushUnique({
+          id: `a1-empty-if-${line}`,
+          ruleId: 'empty-if-block',
+          analyzer: 'acorn_ast',
+          title: 'Boş `if` bloğu',
+          severity: 'low',
+          category: 'maintainability',
+          line,
+          snippet: getLineSnippet(originalLines, line),
+          evidence: '`if` gövdesi boş olduğu için koşul hiçbir işlem yapmıyor.',
           confidence: 'high',
           isDeterministic: true,
         });
@@ -312,40 +496,96 @@ function analyzeJsAst(
     },
     BinaryExpression(node) {
       const n = node as unknown as GenericAstNode;
+      const left = n.left as GenericAstNode | undefined;
+      const right = n.right as GenericAstNode | undefined;
       const line = n.loc?.start.line ?? 1;
-      if (n.operator === '==' || n.operator === '!=') {
+
+      // NaN karşılaştırması (her zaman false!)
+      if (
+        (n.operator === '===' || n.operator === '==' || n.operator === '!==' || n.operator === '!=') &&
+        ((left?.type === 'Identifier' && left.name === 'NaN') ||
+          (right?.type === 'Identifier' && right.name === 'NaN'))
+      ) {
         pushUnique({
-          id: `a1-loose-eq-${line}`,
-          ruleId: 'loose-equality',
+          id: `a1-nan-cmp-${line}`,
+          ruleId: 'nan-equality-check',
           analyzer: 'acorn_ast',
-          title: `Tip dönüşümlü gevşek karşılaştırma (\`${n.operator}\`)`,
-          severity: 'medium',
+          title: 'Geçersiz `NaN` karşılaştırması',
+          severity: 'high',
           category: 'bug',
           line,
           snippet: getLineSnippet(originalLines, line),
-          evidence: `AST üzerinde \`BinaryExpression\` operatörü \`${n.operator}\`; \`${n.operator}=\` önerilir.`,
-          confidence: 'medium',
+          evidence: 'JavaScript’te `x === NaN` her zaman `false` döner; `Number.isNaN(x)` kullanılmalıdır.',
+          confidence: 'high',
           isDeterministic: true,
         });
-      }
-      if (n.operator === '/') {
-        const right = n.right as GenericAstNode | undefined;
-        if (right?.type === 'Literal' && right.value === 0) {
+      } else if (n.operator === '==' || n.operator === '!=') {
+        const isNullCheck =
+          (left?.type === 'Literal' && left.value === null) ||
+          (right?.type === 'Literal' && right.value === null);
+        // `== null` bilinçli null+undefined kontrolüdür; yanlış pozitif üretme!
+        if (!isNullCheck) {
           pushUnique({
-            id: `a1-div-zero-${line}`,
-            ruleId: 'division-by-zero',
+            id: `a1-loose-eq-${line}`,
+            ruleId: 'loose-equality',
             analyzer: 'acorn_ast',
-            title: 'Sabit sıfıra bölme',
-            severity: 'high',
+            title: `Tip dönüşümlü gevşek karşılaştırma (\`${n.operator}\`)`,
+            severity: 'medium',
             category: 'bug',
             line,
             snippet: getLineSnippet(originalLines, line),
-            evidence: 'Bölme işleminin sağ operandı doğrudan `0` literal değeri.',
-            confidence: 'high',
+            evidence: `AST üzerinde \`BinaryExpression\` operatörü \`${n.operator}\`; \`${n.operator}=\` önerilir.`,
+            confidence: 'medium',
             isDeterministic: true,
           });
         }
       }
+
+      // typeof yazım hatası kontrolü
+      if (n.operator === '===' || n.operator === '==' || n.operator === '!==' || n.operator === '!=') {
+        const checkTypeofSide = (a?: GenericAstNode, b?: GenericAstNode) => {
+          if (
+            a?.type === 'UnaryExpression' &&
+            a.operator === 'typeof' &&
+            b?.type === 'Literal' &&
+            typeof b.value === 'string' &&
+            !VALID_TYPEOF_VALUES.has(b.value)
+          ) {
+            pushUnique({
+              id: `a1-typeof-typo-${line}`,
+              ruleId: 'typeof-typo',
+              analyzer: 'acorn_ast',
+              title: `Hatalı \`typeof\` karşılaştırma değeri ("${b.value}")`,
+              severity: 'high',
+              category: 'bug',
+              line,
+              snippet: getLineSnippet(originalLines, line),
+              evidence: `\`typeof\` yalnızca string, number, boolean, undefined, object, function, symbol veya bigint döndürür.`,
+              confidence: 'high',
+              isDeterministic: true,
+            });
+          }
+        };
+        checkTypeofSide(left, right);
+        checkTypeofSide(right, left);
+      }
+
+      if (n.operator === '/' && right?.type === 'Literal' && right.value === 0) {
+        pushUnique({
+          id: `a1-div-zero-${line}`,
+          ruleId: 'division-by-zero',
+          analyzer: 'acorn_ast',
+          title: 'Sabit sıfıra bölme',
+          severity: 'high',
+          category: 'bug',
+          line,
+          snippet: getLineSnippet(originalLines, line),
+          evidence: 'Bölme işleminin sağ operandı doğrudan `0` literal değeri.',
+          confidence: 'high',
+          isDeterministic: true,
+        });
+      }
+
       if (n.operator === '+' && nodeHasStringLiteralWithSql(n)) {
         pushUnique({
           id: `a1-sql-concat-${line}`,
@@ -384,10 +624,31 @@ function analyzeJsAst(
     AssignmentExpression(node) {
       const n = node as unknown as GenericAstNode;
       const left = n.left as GenericAstNode | undefined;
+      const right = n.right as GenericAstNode | undefined;
+      const line = n.loc?.start.line ?? 1;
+
+      if (left?.type === 'Identifier' && typeof left.name === 'string') {
+        assignedVars.add(left.name);
+        if (n.operator === '=' && right?.type === 'Identifier' && right.name === left.name) {
+          pushUnique({
+            id: `a1-self-assign-${line}`,
+            ruleId: 'self-assignment',
+            analyzer: 'acorn_ast',
+            title: `Anlamsız kendi kendine atama (\`${left.name} = ${left.name}\`)`,
+            severity: 'medium',
+            category: 'logic',
+            line,
+            snippet: getLineSnippet(originalLines, line),
+            evidence: 'Değişken kendisine atanıyor; büyük olasılıkla isim hatası var.',
+            confidence: 'high',
+            isDeterministic: true,
+          });
+        }
+      }
+
       if (left?.type === 'MemberExpression') {
         const propName = (left.property as GenericAstNode | undefined)?.name;
         if (propName === 'innerHTML' || propName === 'outerHTML') {
-          const line = n.loc?.start.line ?? 1;
           pushUnique({
             id: `a1-xss-dom-${line}`,
             ruleId: 'xss-innerhtml',
@@ -428,6 +689,28 @@ function analyzeJsAst(
       if (callee?.type === 'MemberExpression') {
         const objName = (callee.object as GenericAstNode | undefined)?.name;
         const propName = (callee.property as GenericAstNode | undefined)?.name;
+
+        if (propName === 'forEach' && Array.isArray(n.arguments) && n.arguments.length > 0) {
+          const cb = n.arguments[0] as GenericAstNode;
+          if (
+            (cb.type === 'ArrowFunctionExpression' || cb.type === 'FunctionExpression') &&
+            cb.async === true
+          ) {
+            pushUnique({
+              id: `a1-async-foreach-${line}`,
+              ruleId: 'async-foreach',
+              analyzer: 'acorn_ast',
+              title: '`forEach` içinde `async` fonksiyon (beklenmeyen yarış durumu)',
+              severity: 'high',
+              category: 'logic',
+              line,
+              snippet: getLineSnippet(originalLines, line),
+              evidence: '`Array.prototype.forEach` dönen Promise’leri beklemez; hatalar yakalanmaz ve sıra korunmaz.',
+              confidence: 'high',
+              isDeterministic: true,
+            });
+          }
+        }
 
         if (objName === 'document' && propName === 'write') {
           pushUnique({
@@ -502,6 +785,18 @@ function analyzeJsAst(
           isDeterministic: true,
         });
       }
+      if (Array.isArray(n.declarations)) {
+        for (const decl of n.declarations as GenericAstNode[]) {
+          const id = decl.id as GenericAstNode | undefined;
+          if (id?.type === 'Identifier' && typeof id.name === 'string') {
+            declaredVars.push({
+              name: id.name,
+              line: decl.loc?.start.line ?? 1,
+              kind: String(n.kind ?? 'let'),
+            });
+          }
+        }
+      }
     },
     VariableDeclarator(node) {
       const n = node as unknown as GenericAstNode;
@@ -532,6 +827,26 @@ function analyzeJsAst(
       }
     },
   });
+
+  // Kullanılmayan değişken kontrolü (tek başına örnek fonksiyonlar hariç alt çizgiyle başlayanları atla)
+  for (const v of declaredVars) {
+    if (v.name.startsWith('_')) continue;
+    if (!referencedNames.has(v.name) && !assignedVars.has(v.name)) {
+      pushUnique({
+        id: `a1-unused-var-${v.line}`,
+        ruleId: 'unused-variable',
+        analyzer: 'acorn_ast',
+        title: `Tanımlanıp kullanılmayan değişken (\`${v.name}\`)`,
+        severity: 'low',
+        category: 'maintainability',
+        line: v.line,
+        snippet: getLineSnippet(originalLines, v.line),
+        evidence: `\`${v.name}\` değişkeni bildirildi ancak AST üzerinde hiçbir yerde okunmadı.`,
+        confidence: 'medium',
+        isDeterministic: true,
+      });
+    }
+  }
 
   if (maxDepth >= 5) {
     findings.push({
@@ -663,23 +978,68 @@ def check_depth(node, d=0):
 
 check_depth(tree, 0)
 
+imported = {}
+used_names = set()
+for node in ast.walk(tree):
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        used_names.add(node.id)
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            imported[alias.asname or alias.name.split(".")[0]] = int(node.lineno)
+    elif isinstance(node, ast.ImportFrom):
+        for alias in node.names:
+            if alias.name != "*":
+                imported[alias.asname or alias.name] = int(node.lineno)
+
+for name, lineno in imported.items():
+    if name not in used_names:
+        result["issues"].append({
+            "ruleId": "py-unused-import",
+            "title": f"Kullanılmayan import ({name})",
+            "severity": "low",
+            "category": "maintainability",
+            "line": lineno,
+            "evidence": f"'{name}' içe aktarıldı ancak kodda hiç kullanılmadı.",
+            "confidence": "medium"
+        })
+
 for node in ast.walk(tree):
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         result["functions"] += 1
         for default in node.args.defaults + [x for x in node.args.kw_defaults if x is not None]:
-            if isinstance(default, (ast.List, ast.Dict, ast.Set)):
+            is_mut = isinstance(default, (ast.List, ast.Dict, ast.Set)) or (
+                isinstance(default, ast.Call) and isinstance(default.func, ast.Name) and default.func.id in ("list", "dict", "set")
+            )
+            if is_mut:
                 result["issues"].append({
                     "ruleId": "py-mutable-default",
                     "title": "Değişken (mutable) varsayılan argüman",
                     "severity": "high",
                     "category": "bug",
                     "line": int(node.lineno),
-                    "evidence": f"{node.name}() fonksiyonunda varsayılan argüman list/dict/set olarak tanımlanmış; çağrılar arasında paylaşılır.",
+                    "evidence": f"{node.name}() fonksiyonunda varsayılan argüman mutable (list/dict/set); çağrılar arasında veri sızdırır.",
                     "confidence": "high"
                 })
                 break
     elif isinstance(node, (ast.If, ast.For, ast.While, ast.ExceptHandler, ast.IfExp)):
         result["branches"] += 1
+
+    # İç içe döngüde liste araması (O(n^2) performans)
+    if isinstance(node, ast.For):
+        for child in node.body:
+            if isinstance(child, ast.For):
+                for sub in ast.walk(child):
+                    if isinstance(sub, ast.Compare) and any(isinstance(op, (ast.In, ast.NotIn)) for op in sub.ops):
+                        result["issues"].append({
+                            "ruleId": "py-nested-loop-perf",
+                            "title": "İç içe döngüde O(n²) tekrar/üyelik kontrolü",
+                            "severity": "medium",
+                            "category": "performance",
+                            "line": int(sub.lineno),
+                            "evidence": "İç içe for döngüsü içinde 'in'/'not in' araması büyük listelerde çok yavaşlar (set kullanılması önerilir).",
+                            "confidence": "medium"
+                        })
+                        break
 
     if isinstance(node, ast.ExceptHandler) and node.type is None:
         result["issues"].append({
@@ -688,7 +1048,7 @@ for node in ast.walk(tree):
             "severity": "medium",
             "category": "bug",
             "line": int(node.lineno),
-            "evidence": "Tür belirtilmeden kullanılan except:, KeyboardInterrupt dahil tüm istisnaları yutar.",
+            "evidence": "Tür belirtilmeden kullanılan except:, KeyboardInterrupt dahil tüm sistem istisnalarını yutar.",
             "confidence": "high"
         })
 
@@ -703,16 +1063,65 @@ for node in ast.walk(tree):
             "confidence": "high"
         })
 
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("eval", "exec"):
-        result["issues"].append({
-            "ruleId": "py-unsafe-exec",
-            "title": f"Güvensiz {node.func.id}() çağrısı",
-            "severity": "critical",
-            "category": "security",
-            "line": int(node.lineno),
-            "evidence": f"AST üzerinde doğrudan {node.func.id}() çağrısı tespit edildi.",
-            "confidence": "high"
-        })
+    if isinstance(node, ast.Compare):
+        for op, comp in zip(node.ops, node.comparators):
+            if isinstance(op, (ast.Is, ast.IsNot)) and isinstance(comp, ast.Constant) and isinstance(comp.value, (str, int, float)) and not isinstance(comp.value, bool):
+                result["issues"].append({
+                    "ruleId": "py-is-literal",
+                    "title": "Literal değerle 'is' karşılaştırması",
+                    "severity": "high",
+                    "category": "bug",
+                    "line": int(node.lineno),
+                    "evidence": "Metin/sayı karşılaştırmasında 'is' kimlik kontrolü yapar; değer eşitliği için '==' kullanılmalıdır.",
+                    "confidence": "high"
+                })
+
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Name) and node.func.id in ("eval", "exec"):
+            result["issues"].append({
+                "ruleId": "py-unsafe-exec",
+                "title": f"Güvensiz {node.func.id}() çağrısı",
+                "severity": "critical",
+                "category": "security",
+                "line": int(node.lineno),
+                "evidence": f"AST üzerinde doğrudan {node.func.id}() çağrısı tespit edildi.",
+                "confidence": "high"
+            })
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "system" and isinstance(node.func.value, ast.Name) and node.func.value.id == "os":
+            result["issues"].append({
+                "ruleId": "py-command-injection",
+                "title": "Komut enjeksiyon riski (os.system)",
+                "severity": "critical",
+                "category": "security",
+                "line": int(node.lineno),
+                "evidence": "os.system() kabuk üzerinden çalışır; subprocess.run([...], shell=False) kullanılmalıdır.",
+                "confidence": "high"
+            })
+        if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess":
+            for kw in node.keywords:
+                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    result["issues"].append({
+                        "ruleId": "py-command-injection",
+                        "title": "Güvensiz subprocess(..., shell=True)",
+                        "severity": "critical",
+                        "category": "security",
+                        "line": int(node.lineno),
+                        "evidence": "shell=True kullanıcı girdisiyle birleşirse komut enjeksiyonuna yol açar.",
+                        "confidence": "high"
+                    })
+        if isinstance(node.func, ast.Name) and node.func.id == "range" and len(node.args) == 1:
+            arg = node.args[0]
+            if isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Add) and isinstance(arg.right, ast.Constant) and arg.right.value == 1:
+                if isinstance(arg.left, ast.Call) and isinstance(arg.left.func, ast.Name) and arg.left.func.id == "len":
+                    result["issues"].append({
+                        "ruleId": "py-range-len-off-by-one",
+                        "title": "range(len(...) + 1) sınır taşması",
+                        "severity": "high",
+                        "category": "logic",
+                        "line": int(node.lineno),
+                        "evidence": "Dizi indeksleri len - 1'e kadardır; '+ 1' son turda IndexError üretir.",
+                        "confidence": "high"
+                    })
 
     if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
         if isinstance(node.right, ast.Constant) and node.right.value == 0:
@@ -738,6 +1147,19 @@ for node in ast.walk(tree):
                 "evidence": "SQL anahtar kelimeleri içeren f-string içine doğrudan değişken gömülüyor.",
                 "confidence": "high"
             })
+
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        if isinstance(node.left, ast.Constant) and isinstance(node.left.value, str):
+            if re.search(r"\\b(SELECT|INSERT|UPDATE|DELETE)\\b", node.left.value, re.I) and re.search(r"\\b(FROM|INTO|SET|WHERE)\\b", node.left.value, re.I):
+                result["issues"].append({
+                    "ruleId": "py-sql-concat",
+                    "title": "Metin birleştirme ile SQL sorgusu (SQL enjeksiyon riski)",
+                    "severity": "critical",
+                    "category": "security",
+                    "line": int(node.lineno),
+                    "evidence": "SQL sorgusu '+' ile değişkenlerle birleştiriliyor; parametreli sorgu kullanılmalıdır.",
+                    "confidence": "high"
+                })
 
     if isinstance(node, ast.Assign):
         for target in node.targets:
@@ -823,6 +1245,186 @@ print(json.dumps(result))
   }
 }
 
+/**
+ * Gerçek SQL Cümle Ayrıştırıcısı (SELECT / GROUP BY / ORDER BY / WHERE / NULL).
+ */
+function analyzeSqlCode(
+  code: string,
+  lines: string[],
+  findings: StaticEvidenceItem[]
+): { branches: number } {
+  let branches = 0;
+  const lineOf = (needle: string): number => {
+    const idx = code.toUpperCase().indexOf(needle.toUpperCase());
+    return idx >= 0 ? code.slice(0, idx).split('\n').length : 1;
+  };
+
+  if (/\bWHERE\b/i.test(code)) branches += 1;
+  if (/\bHAVING\b/i.test(code)) branches += 1;
+  if (/\bJOIN\b/i.test(code)) branches += 1;
+
+  // 1) SELECT * uyarısı
+  if (/\bSELECT\s+\*/i.test(code)) {
+    const line = lineOf('SELECT');
+    findings.push({
+      id: `a1-sql-star-${line}`,
+      ruleId: 'sql-select-star',
+      analyzer: 'heuristic_rule',
+      title: '`SELECT *` kullanımı',
+      severity: 'low',
+      category: 'performance',
+      line,
+      snippet: getLineSnippet(lines, line),
+      evidence: 'Tüm sütunları çekmek ağ/bellek maliyetini artırır ve şema değişikliklerinde kırılma riski taşır.',
+      confidence: 'high',
+      isDeterministic: true,
+    });
+  }
+
+  // 2) WHERE / HAVING içinde = NULL / != NULL
+  const nullEqMatch = code.match(/(!=|<>|=)\s*NULL\b/i);
+  if (nullEqMatch) {
+    const line = lineOf(nullEqMatch[0]);
+    findings.push({
+      id: `a1-sql-null-eq-${line}`,
+      ruleId: 'sql-null-equality',
+      analyzer: 'heuristic_rule',
+      title: 'SQL içinde `= NULL` veya `!= NULL` karşılaştırması',
+      severity: 'high',
+      category: 'logic',
+      line,
+      snippet: getLineSnippet(lines, line),
+      evidence: 'SQL üç değerli mantığında NULL ile `=` / `!=` her zaman UNKNOWN döner; `IS NULL` / `IS NOT NULL` kullanılmalıdır.',
+      confidence: 'high',
+      isDeterministic: true,
+    });
+  }
+
+  // 3) WHERE içermeyen DELETE / UPDATE
+  if (/\bDELETE\s+FROM\s+\w+/i.test(code) && !/\bWHERE\b/i.test(code)) {
+    const line = lineOf('DELETE');
+    findings.push({
+      id: `a1-sql-delete-nowhere-${line}`,
+      ruleId: 'sql-delete-without-where',
+      analyzer: 'heuristic_rule',
+      title: '`WHERE` koşulu olmayan `DELETE` sorgusu',
+      severity: 'critical',
+      category: 'security',
+      line,
+      snippet: getLineSnippet(lines, line),
+      evidence: 'Koşulsuz `DELETE` tablodaki TÜM satırları kalıcı olarak siler.',
+      confidence: 'high',
+      isDeterministic: true,
+    });
+  }
+
+  if (/\bUPDATE\s+\w+\s+SET\b/i.test(code) && !/\bWHERE\b/i.test(code)) {
+    const line = lineOf('UPDATE');
+    findings.push({
+      id: `a1-sql-update-nowhere-${line}`,
+      ruleId: 'sql-update-without-where',
+      analyzer: 'heuristic_rule',
+      title: '`WHERE` koşulu olmayan `UPDATE` sorgusu',
+      severity: 'critical',
+      category: 'logic',
+      line,
+      snippet: getLineSnippet(lines, line),
+      evidence: 'Koşulsuz `UPDATE` tablodaki TÜM satırları değiştirir.',
+      confidence: 'high',
+      isDeterministic: true,
+    });
+  }
+
+  // 4) GROUP BY eksik sütun kontrolü (SELECT ve ORDER BY)
+  const selectMatch = code.match(/\bSELECT\s+([\s\S]+?)\bFROM\b/i);
+  const groupMatch = code.match(/\bGROUP\s+BY\s+([\s\S]+?)(?:\bHAVING\b|\bORDER\s+BY\b|\bLIMIT\b|;|$)/i);
+
+  if (selectMatch && groupMatch) {
+    const aggRe = /\b(SUM|COUNT|AVG|MIN|MAX|GROUP_CONCAT|STRING_AGG|ARRAY_AGG)\s*\(/i;
+    const groupedCols = groupMatch[1]
+      .split(',')
+      .map((c) => c.trim().toLowerCase())
+      .filter(Boolean);
+
+    const selectItems = selectMatch[1].split(',').map((s) => s.trim()).filter(Boolean);
+    for (const item of selectItems) {
+      if (aggRe.test(item)) continue;
+      const colExpr = item.replace(/\s+AS\s+\w+$/i, '').trim().toLowerCase();
+      if (/^[a-z_][\w.]*$/i.test(colExpr) && !groupedCols.includes(colExpr)) {
+        const line = lineOf(item);
+        findings.push({
+          id: `a1-sql-groupby-miss-${colExpr}`,
+          ruleId: 'sql-groupby-missing-column',
+          analyzer: 'heuristic_rule',
+          title: `\`GROUP BY\` eksik sütun: \`${colExpr}\``,
+          severity: 'high',
+          category: 'logic',
+          line,
+          snippet: getLineSnippet(lines, line),
+          evidence: `\`${colExpr}\` sütunu SELECT listesinde aggregate olmadan yer alıyor ancak GROUP BY (${groupedCols.join(', ')}) içinde yok.`,
+          confidence: 'high',
+          isDeterministic: true,
+        });
+      }
+    }
+
+    const orderMatch = code.match(/\bORDER\s+BY\s+([\s\S]+?)(?:\bLIMIT\b|;|$)/i);
+    if (orderMatch) {
+      const orderItems = orderMatch[1].split(',').map((s) => s.trim()).filter(Boolean);
+      const aliases = new Set(
+        selectItems
+          .map((s) => s.match(/\bAS\s+(\w+)$/i)?.[1]?.toLowerCase())
+          .filter((x): x is string => Boolean(x))
+      );
+
+      for (const ord of orderItems) {
+        if (aggRe.test(ord)) continue;
+        const cleanOrd = ord.replace(/\s+(ASC|DESC)\b/i, '').trim().toLowerCase();
+        if (
+          /^[a-z_][\w.]*$/i.test(cleanOrd) &&
+          !groupedCols.includes(cleanOrd) &&
+          !aliases.has(cleanOrd)
+        ) {
+          const line = lineOf('ORDER BY');
+          findings.push({
+            id: `a1-sql-orderby-nongrouped-${cleanOrd}`,
+            ruleId: 'sql-orderby-non-grouped',
+            analyzer: 'heuristic_rule',
+            title: `\`ORDER BY\` gruplanmamış sütun: \`${cleanOrd}\``,
+            severity: 'high',
+            category: 'logic',
+            line,
+            snippet: getLineSnippet(lines, line),
+            evidence: `GROUP BY kullanıldığında \`ORDER BY ${cleanOrd}\` çoğu SQL motorunda (PostgreSQL / MySQL ONLY_FULL_GROUP_BY) hata verir.`,
+            confidence: 'high',
+            isDeterministic: true,
+          });
+        }
+      }
+    }
+  }
+
+  // 5) Metin birleştirme (SQLi) kalıbı
+  if (/(\+\s*\w+|\$\{[^}]+\})/.test(code)) {
+    const line = lineOf('SELECT');
+    findings.push({
+      id: `a1-sql-concat-${line}`,
+      ruleId: 'sql-injection-concat',
+      analyzer: 'heuristic_rule',
+      title: 'SQL sorgusunda dinamik metin birleştirme',
+      severity: 'critical',
+      category: 'security',
+      line,
+      snippet: getLineSnippet(lines, line),
+      evidence: 'Sorgu içinde `+` veya `${...}` birleştirmesi tespit edildi; parametreli sorgu kullanılmalıdır.',
+      confidence: 'medium',
+      isDeterministic: false,
+    });
+  }
+
+  return { branches };
+}
+
 function runHeuristicFallback(
   code: string,
   lines: string[],
@@ -837,9 +1439,25 @@ function runHeuristicFallback(
     evidence: string;
   }> = [
     {
+      ruleId: 'heur-c-buffer',
+      pattern: /\b(gets|strcpy|strcat|sprintf)\s*\(/,
+      title: 'Güvensiz bellek kopyalama fonksiyonu (buffer overflow riski)',
+      severity: 'critical',
+      category: 'security',
+      evidence: 'Boyut sınırı olmayan C fonksiyonu arabellek taşmasına yol açabilir (`fgets`/`snprintf`/`strncpy` önerilir).',
+    },
+    {
+      ruleId: 'heur-php-sqli',
+      pattern: /\$_(GET|POST|REQUEST)\b.*(SELECT|INSERT|UPDATE|DELETE)|(SELECT|INSERT|UPDATE|DELETE).*\$_(GET|POST|REQUEST)\b/i,
+      title: 'PHP doğrulanmamış girdiyle SQL sorgusu (SQL enjeksiyon riski)',
+      severity: 'critical',
+      category: 'security',
+      evidence: 'Kullanıcı isteği doğrudan SQL sorgusuna bağlanıyor; PDO prepared statement kullanın.',
+    },
+    {
       ruleId: 'heur-sql-concat',
       pattern: /(SELECT|INSERT|UPDATE|DELETE)[^;\n]*(\+\s*\w+|\$\{[^}]+\})/i,
-      title: 'Olası SQL enjeksiyonu (sezgisel kontrol)',
+      title: 'Olası SQL enjeksiyonu',
       severity: 'high',
       category: 'security',
       evidence: 'SQL sorgu kalıbı dinamik metin birleştirmeyle yan yana bulundu.',
@@ -847,7 +1465,7 @@ function runHeuristicFallback(
     {
       ruleId: 'heur-xss-html',
       pattern: /\b(innerHTML|outerHTML|document\.write)\b|dangerouslySetInnerHTML/,
-      title: 'Olası XSS yüzeyi (sezgisel kontrol)',
+      title: 'Olası XSS yüzeyi',
       severity: 'medium',
       category: 'security',
       evidence: 'Ham HTML yazma API’si metin taramasında görüldü.',
@@ -855,7 +1473,7 @@ function runHeuristicFallback(
     {
       ruleId: 'heur-hardcoded-secret',
       pattern: /(password|secret|api[_-]?key|token)\s*[:=]\s*["'][^"']{6,}["']/i,
-      title: 'Olası sabitlenmiş gizli bilgi (sezgisel kontrol)',
+      title: 'Olası sabitlenmiş gizli bilgi',
       severity: 'medium',
       category: 'security',
       evidence: 'Hassas isim taşıyan değişkene sabit dizge atanmış görünüyor.',
@@ -879,8 +1497,8 @@ function runHeuristicFallback(
             rule.ruleId === 'heur-hardcoded-secret'
               ? '[GİZLENDİ]'
               : getLineSnippet(lines, idx + 1),
-          evidence: `${rule.evidence} (Bu dilde yerel AST ayrıştırıcı olmadığı için kesinlik düşük/orta kabul edilir.)`,
-          confidence: 'low',
+          evidence: rule.evidence,
+          confidence: 'medium',
           isDeterministic: false,
         });
       }
@@ -913,7 +1531,7 @@ export async function runA1StaticDiscovery(
 
   if (detectedLanguage === 'JavaScript') {
     supportLevel = 'full_ast_and_exec';
-    supportNote = 'Gerçek Acorn AST ayrıştırıcısı ve izole Node.js test ortamı destekleniyor.';
+    supportNote = 'Gerçek Acorn AST ayrıştırıcısı (20+ kural) ve izole Node.js test ortamı destekleniyor.';
     let codeForAst = code;
 
     if (hasLikelyJsx(code)) {
@@ -990,7 +1608,7 @@ export async function runA1StaticDiscovery(
     }
   } else if (detectedLanguage === 'Python') {
     supportLevel = 'ast_and_exec';
-    supportNote = 'Gerçek Python 3 ast.parse() AST analizi ve izole Python test ortamı destekleniyor.';
+    supportNote = 'Gerçek Python 3 ast.parse() AST analizi (13 kural) ve izole Python test ortamı destekleniyor.';
     const pyRes = await runPythonAstAnalysis(code, lines, findings);
     if (pyRes.ran) {
       parsersUsed.push('python_ast');
@@ -1000,11 +1618,19 @@ export async function runA1StaticDiscovery(
       hasSyntaxError = pyRes.hasSyntaxError;
     } else {
       supportLevel = 'heuristic_and_ai';
-      supportNote = 'Bu ortamda python3 AST ayrıştırıcısı çalıştırılamadı; yalnızca derin inceleme ve sezgisel tarama yapıldı.';
+      supportNote = 'python3 AST ayrıştırıcısı çalıştırılamadı; sınırlı sezgisel kurallar uygulandı.';
       limitations.push('python3 ast.parse çalıştırılamadı.');
       runHeuristicFallback(code, lines, findings);
       parsersUsed.push('heuristic_rule');
     }
+  } else if (detectedLanguage === 'SQL') {
+    supportLevel = 'heuristic_and_ai';
+    supportNote = 'Yapısal SQL cümle analizi (GROUP BY, ORDER BY, NULL, WHERE ve SQLi) çalışıyor; tam veritabanı motoru yürütmesi yapılmaz.';
+    limitations.push('SQL için yerel derleyici/AST aracı bulunmuyor; yapısal cümle kuralları uygulandı.');
+    limitations.push('SQL için izole veritabanı çalıştırma ortamı bulunmadığından A5 aşaması "çalıştırılamadı" olarak işaretlenecektir.');
+    parsersUsed.push('sql_clause_checker');
+    const sqlRes = analyzeSqlCode(code, lines, findings);
+    estimatedBranches = sqlRes.branches;
   } else if (detectedLanguage === 'JSON') {
     supportLevel = 'syntax_only';
     supportNote = 'Gerçek JSON.parse() sözdizimi doğrulaması yapılıyor; çalıştırılabilir kod değildir.';
@@ -1033,7 +1659,7 @@ export async function runA1StaticDiscovery(
     limitations.push('JSON veri formatıdır; A5 güvenli çalıştırma aşaması uygulanmaz.');
   } else {
     supportLevel = 'heuristic_and_ai';
-    supportNote = `${detectedLanguage} için bu sunucuda yerel AST ayrıştırıcı veya çalıştırıcı kurulu değildir. Sonuçlar sınırlı sezgisel kurallar ve A2 derin incelemesine dayanır.`;
+    supportNote = `${detectedLanguage} için bu sunucuda yerel AST ayrıştırıcı veya çalıştırıcı kurulu değildir. Sınırlı hedefli güvenlik ve sözdizimi kuralları uygulandı.`;
     limitations.push(`${detectedLanguage} için yerel derleyici/AST aracı bulunmuyor; tam statik doğrulama yapılmadı.`);
     limitations.push(`${detectedLanguage} için güvenli test çalıştırma desteklenmediğinden A5 aşaması "çalıştırılamadı" olarak işaretlenecektir.`);
     runHeuristicFallback(code, lines, findings);
@@ -1056,7 +1682,7 @@ export async function runA1StaticDiscovery(
       hasTypeError,
     },
     findings,
-    astSummary: `${detectedLanguage} · Araçlar: ${parsersUsed.join(', ') || 'yok'} · ${findings.length} deterministik/sezgisel bulgu.`,
+    astSummary: `${detectedLanguage} · Araçlar: ${parsersUsed.join(', ') || 'yok'} · ${findings.length} bulgu.`,
     limitations,
   };
 }

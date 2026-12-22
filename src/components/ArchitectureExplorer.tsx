@@ -4,6 +4,10 @@ import { Check, Copy } from 'lucide-react';
 import contractsSource from '../../shared/contracts.ts?raw';
 import orchestratorSource from '../../server/orchestrator.ts?raw';
 import astAnalyzerSource from '../../server/astAnalyzer.ts?raw';
+import localEngineSource from '../../server/localEngine.ts?raw';
+import localFixerSource from '../../server/localFixer.ts?raw';
+import localTestDesignerSource from '../../server/localTestDesigner.ts?raw';
+import localAuditorSource from '../../server/localAuditor.ts?raw';
 import sandboxSource from '../../server/sandbox.ts?raw';
 import geminiClientSource from '../../server/geminiClient.ts?raw';
 import serverSource from '../../server.ts?raw';
@@ -26,10 +30,38 @@ const SOURCE_FILES: SourceEntry[] = [
   },
   {
     path: 'server/astAnalyzer.ts',
-    title: 'A1 Gerçek AST ve Tip Analiz Motoru',
+    title: 'A1 Gerçek AST, Tip ve SQL Motoru',
     description:
-      'JavaScript/JSX için Acorn AST, TypeScript için gerçek tsc --noEmit, Python için python3 ast.parse() ve dürüst dil desteği.',
+      'JavaScript/JSX için Acorn AST (20+ kural), TypeScript için gerçek tsc --noEmit, Python için python3 ast.parse() ve yapısal SQL analizi.',
     content: astAnalyzerSource,
+  },
+  {
+    path: 'server/localEngine.ts',
+    title: 'Yerel A2 Kök Neden ve Q&A Motoru',
+    description:
+      'Harici API kullanmadan A1 bulgularını kök neden, etki, yanlış pozitif elemesi ve neden-sonuç zinciriyle zenginleştirir; soruları yerelde yanıtlar.',
+    content: localEngineSource,
+  },
+  {
+    path: 'server/localFixer.ts',
+    title: 'Yerel A3 Deterministik Yama Motoru',
+    description:
+      'JavaScript, TypeScript, Python ve SQL için orijinal amacı koruyan en küçük güvenli yamaları üretir.',
+    content: localFixerSource,
+  },
+  {
+    path: 'server/localTestDesigner.ts',
+    title: 'Yerel A4 Test Tasarım Ajanı',
+    description:
+      'Fonksiyon imzalarından JS/TS/Python için gerçekten çalıştırılabilir regresyon, sınır ve güvenlik testleri sentezler.',
+    content: localTestDesignerSource,
+  },
+  {
+    path: 'server/localAuditor.ts',
+    title: 'Yerel A6 Bağımsız Denetçi',
+    description:
+      'Düzeltilmiş kodu A1 AST/tip/SQL motoruyla sıfırdan yeniden denetler, yeni hataları ve başarısız A5 testlerini yakalar.',
+    content: localAuditorSource,
   },
   {
     path: 'server/sandbox.ts',

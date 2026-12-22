@@ -22,6 +22,7 @@ import {
   type A6Output,
   type AgentId,
   type AgentTraceEntry,
+  type AnalysisEngineMode,
   type AnalysisFocus,
   type AnalysisVerdict,
   type ConfidenceLevel,
@@ -36,6 +37,10 @@ import {
   callGeminiStructured,
   isGeminiConfigured,
 } from './geminiClient.ts';
+import { runLocalA6Audit } from './localAuditor.ts';
+import { runLocalA2RootCause } from './localEngine.ts';
+import { runLocalA3Fix } from './localFixer.ts';
+import { runLocalA4DesignTests } from './localTestDesigner.ts';
 import { runTestSuiteInSandbox } from './sandbox.ts';
 
 const MAX_RETRIES = 2;
@@ -183,6 +188,7 @@ export async function runLevel2Pipeline(params: {
   code: string;
   languageHint: string;
   focus: AnalysisFocus;
+  engineMode?: AnalysisEngineMode;
   storeData?: boolean;
   onEvent?: (event: StreamEvent) => void;
 }): Promise<FullAnalysisReport> {
@@ -275,59 +281,337 @@ export async function runLevel2Pipeline(params: {
     throw err;
   }
 
-  // Gemini API anahtarı yoksa dürüstçe statik-sadece modda bitir; sahte AI yanıtı üretme!
-  if (!isGeminiConfigured()) {
-    const notice =
-      'GEMINI_API_KEY tanımlı olmadığı için A2 (Kök Neden), A3 (Çözüm), A4 (Test Tasarımı) ve A6 (Bağımsız Denetçi) çalıştırılamadı. Yalnızca gerçek A1 statik/AST sonuçları raporlandı.';
-    (['A2', 'A3', 'A4', 'A5', 'A6'] as AgentId[]).forEach((id) => {
-      setStatus(id, 1, 'skipped', 'API anahtarı bulunmadığından atlandı.');
-      recordTrace({
-        stepId: `${runId}-${id.toLowerCase()}-skip`,
-        agentId: id,
-        agentName: AGENT_METADATA[id].name,
-        attempt: 1,
-        status: 'skipped',
-        inputSummary: 'Önceki aşama çıktısı',
-        outputSummary: 'GEMINI_API_KEY tanımlı olmadığı için atlandı.',
-        handoffPayload: null,
-        error: null,
-        startedAt: nowIso(),
-        durationMs: 0,
-      });
+  const requestedMode: AnalysisEngineMode = params.engineMode ?? 'local';
+  const useLocalEngine = requestedMode === 'local' || !isGeminiConfigured();
+  const hybridFallbackNotice =
+    requestedMode === 'hybrid' && !isGeminiConfigured()
+      ? 'GEMINI_API_KEY tanımlı olmadığı için Hibrit mod yerine tam Yerel Çoklu Ajan Motoru (A1–A7, sıfır API) çalıştırıldı.'
+      : null;
+
+  if (useLocalEngine) {
+    // =========================================================================
+    // YEREL A2: KÖK NEDEN ARAŞTIRMA AJANI (Sıfır API)
+    // =========================================================================
+    const a2Start = Date.now();
+    const a2StartedAt = nowIso();
+    setStatus('A2', 1, 'running', 'Yerel kök neden kuralları ve yanlış pozitif elemesi çalıştırılıyor...');
+    const a2Local = runLocalA2RootCause(params.code, a1Output, params.focus);
+    const a2Dur = Date.now() - a2Start;
+    setStatus(
+      'A2',
+      1,
+      'completed',
+      `${a2Local.findings.length} kök neden · ${a2Local.dismissedStaticFindings.length} yanlış pozitif elendi (yerel)`,
+      a2Dur
+    );
+    recordTrace({
+      stepId: `${runId}-a2`,
+      agentId: 'A2',
+      agentName: AGENT_METADATA.A2.name,
+      attempt: 1,
+      status: 'completed',
+      inputSummary: `A1'den ${a1Output.findings.length} bulgu + odak: ${params.focus}`,
+      outputSummary: `${a2Local.findings.length} kök neden doğrulandı, ${a2Local.causalChains.length} neden-sonuç zinciri kuruldu.`,
+      handoffPayload: a2Local,
+      error: null,
+      startedAt: a2StartedAt,
+      durationMs: a2Dur,
     });
 
+    // =========================================================================
+    // YEREL A3 → A4 → A5 → A6 (Maks 2 Retry)
+    // =========================================================================
+    let localA3: A3Output | null = null;
+    let localA4: A4Output | null = null;
+    let localA5: SandboxExecutionSummary = {
+      executed: false,
+      status: 'not_run',
+      reason: 'Henüz çalıştırılmadı.',
+      isolationDetails: [],
+      runtimeName: 'desteklenmiyor',
+      totalTests: 0,
+      originalPassed: 0,
+      originalFailed: 0,
+      fixedPassed: 0,
+      fixedFailed: 0,
+      results: [],
+    };
+    let localA6: A6Output | null = null;
+    let localFeedback: string[] = [];
+    let localRetryCount = 0;
+
+    const canExecLocal =
+      a1Output.metrics.detectedLanguage === 'JavaScript' ||
+      a1Output.metrics.detectedLanguage === 'TypeScript' ||
+      a1Output.metrics.detectedLanguage === 'Python';
+
+    for (let attempt = 1; attempt <= MAX_RETRIES + 1; attempt++) {
+      // A3: Deterministik Minimal Düzeltme
+      const a3Start = Date.now();
+      const a3StartedAt = nowIso();
+      setStatus(
+        'A3',
+        attempt,
+        'running',
+        attempt === 1
+          ? 'Deterministik minimal yama uygulanıyor...'
+          : `Denetçi geri bildirimiyle konservatif yeniden düzeltme (${attempt}. deneme)...`
+      );
+      const currentA3 = runLocalA3Fix({
+        code: params.code,
+        a1Output,
+        a2Output: a2Local,
+        attempt,
+        feedback: localFeedback,
+      });
+      localA3 = currentA3;
+      const a3Dur = Date.now() - a3Start;
+      setStatus('A3', attempt, 'completed', `${currentA3.changes.length} değişiklik uygulandı (${attempt}. deneme)`, a3Dur);
+      recordTrace({
+        stepId: `${runId}-a3-${attempt}`,
+        agentId: 'A3',
+        agentName: AGENT_METADATA.A3.name,
+        attempt,
+        status: 'completed',
+        inputSummary: `${a2Local.findings.length} bulgu${localFeedback.length > 0 ? ` + ${localFeedback.length} geri bildirim` : ''}`,
+        outputSummary: currentA3.minimalStrategySummary,
+        handoffPayload: {
+          changes: currentA3.changes,
+          minimalStrategySummary: currentA3.minimalStrategySummary,
+          fixedLineCount: currentA3.fixedCode.split('\n').length,
+        },
+        error: null,
+        startedAt: a3StartedAt,
+        durationMs: a3Dur,
+      });
+
+      // A4: Test Tasarımı
+      const a4Start = Date.now();
+      const a4StartedAt = nowIso();
+      setStatus('A4', attempt, 'running', 'Fonksiyon imzalarından çalıştırılabilir testler sentezleniyor...');
+      const currentA4 = runLocalA4DesignTests(params.code, a1Output, a2Local);
+      localA4 = currentA4;
+      const a4Dur = Date.now() - a4Start;
+      setStatus('A4', attempt, 'completed', `${currentA4.tests.length} test tasarlandı (${currentA4.runnableLanguage})`, a4Dur);
+      recordTrace({
+        stepId: `${runId}-a4-${attempt}`,
+        agentId: 'A4',
+        agentName: AGENT_METADATA.A4.name,
+        attempt,
+        status: 'completed',
+        inputSummary: `A2 (${a2Local.findings.length} bulgu) + A3 yaması`,
+        outputSummary: currentA4.reasonIfNotRunnable || `${currentA4.tests.length} test hazırlandı (${currentA4.runnableLanguage}).`,
+        handoffPayload: currentA4,
+        error: null,
+        startedAt: a4StartedAt,
+        durationMs: a4Dur,
+      });
+
+      // A5: Güvenli İzole Çalıştırma
+      const a5Start = Date.now();
+      const a5StartedAt = nowIso();
+      setStatus('A5', attempt, 'running', 'İzole sunucu ortamında testler çalıştırılıyor...');
+      if (currentA4.runnableLanguage === 'none' || !canExecLocal || currentA4.tests.length === 0) {
+        const reason =
+          currentA4.reasonIfNotRunnable ||
+          `${a1Output.metrics.detectedLanguage} dili için izole test çalıştırıcısı bulunmuyor; testler çalıştırılmadı.`;
+        localA5 = {
+          executed: false,
+          status: 'not_run',
+          reason,
+          isolationDetails: [],
+          runtimeName: 'çalıştırılmadı',
+          totalTests: currentA4.tests.length,
+          originalPassed: 0,
+          originalFailed: 0,
+          fixedPassed: 0,
+          fixedFailed: 0,
+          results: [],
+        };
+        const a5Dur = Date.now() - a5Start;
+        setStatus('A5', attempt, 'skipped', reason, a5Dur);
+        recordTrace({
+          stepId: `${runId}-a5-${attempt}`,
+          agentId: 'A5',
+          agentName: AGENT_METADATA.A5.name,
+          attempt,
+          status: 'skipped',
+          inputSummary: `${currentA4.tests.length} test`,
+          outputSummary: reason,
+          handoffPayload: localA5,
+          error: null,
+          startedAt: a5StartedAt,
+          durationMs: a5Dur,
+        });
+      } else {
+        localA5 = await runTestSuiteInSandbox({
+          language: a1Output.metrics.detectedLanguage,
+          originalCode: params.code,
+          fixedCode: currentA3.fixedCode,
+          tests: currentA4.tests,
+          timeoutMs: 2000,
+        });
+        const a5Dur = Date.now() - a5Start;
+        const a5Status = !localA5.executed ? 'skipped' : localA5.fixedFailed > 0 ? 'warning' : 'completed';
+        setStatus('A5', attempt, a5Status, localA5.reason, a5Dur);
+        recordTrace({
+          stepId: `${runId}-a5-${attempt}`,
+          agentId: 'A5',
+          agentName: AGENT_METADATA.A5.name,
+          attempt,
+          status: a5Status,
+          inputSummary: `${currentA4.tests.length} test · ${a1Output.metrics.detectedLanguage}`,
+          outputSummary: localA5.reason,
+          handoffPayload: localA5,
+          error: null,
+          startedAt: a5StartedAt,
+          durationMs: a5Dur,
+        });
+      }
+
+      // A6: Bağımsız AST + Test Denetçisi
+      const a6Start = Date.now();
+      const a6StartedAt = nowIso();
+      setStatus('A6', attempt, 'running', 'Düzeltilmiş kod A1 AST/tip/SQL motoruyla sıfırdan yeniden denetleniyor...');
+      localA6 = await runLocalA6Audit({
+        originalCode: params.code,
+        fixedCode: currentA3.fixedCode,
+        languageHint: params.languageHint,
+        a1Original: a1Output,
+        a2Output: a2Local,
+        a5Output: localA5,
+      });
+      const a6Dur = Date.now() - a6Start;
+      const a6Status = localA6.approved ? 'completed' : 'warning';
+      setStatus('A6', attempt, a6Status, localA6.verdictSummary, a6Dur);
+      recordTrace({
+        stepId: `${runId}-a6-${attempt}`,
+        agentId: 'A6',
+        agentName: AGENT_METADATA.A6.name,
+        attempt,
+        status: a6Status,
+        inputSummary: `A2 bulguları + A3 yaması + A5 (${localA5.fixedPassed}/${localA5.totalTests} geçti)`,
+        outputSummary: `${localA6.approved ? 'ONAYLANDI' : 'REDDEDİLDİ'} — ${localA6.verdictSummary}`,
+        handoffPayload: localA6,
+        error: null,
+        startedAt: a6StartedAt,
+        durationMs: a6Dur,
+      });
+
+      if (localA6.approved) break;
+
+      // Eğer yama değişmediyse aynı sonucu tekrarlamamak için döngüyü sonlandır
+      const hasRetryableFeedback = localA6.feedbackForFixer.length > 0 || localA6.newIssuesIntroduced.length > 0;
+      if (attempt <= MAX_RETRIES && hasRetryableFeedback && currentA3.fixedCode !== params.code) {
+        const nextFeedback = [
+          ...localA6.feedbackForFixer,
+          ...localA6.newIssuesIntroduced.map((n) => `Yeni sorun: ${n}`),
+        ].slice(0, 8);
+        // Aynı geri bildirim tekrar ediyorsa sonsuz benzer deneme yerine dur
+        if (nextFeedback.join('|') === localFeedback.join('|')) break;
+        localFeedback = nextFeedback;
+        localRetryCount += 1;
+        emit({ type: 'retry_triggered', attempt: attempt + 1, reasons: localFeedback });
+      } else {
+        break;
+      }
+    }
+
+    // A7: Sonuç Sentezi (Yerel)
     const a7Start = Date.now();
-    const findings: MergedFinding[] = a1Output.findings.map((f) => ({
-      id: f.id,
-      title: f.title,
-      severity: f.severity,
-      category: f.category,
-      line: f.line,
-      endLine: f.endLine,
-      evidence: `${f.evidence} (${f.snippet})`,
-      rootCause: f.isDeterministic
-        ? 'Deterministik ayrıştırıcı/AST kuralı tarafından doğrulandı.'
-        : 'Sezgisel kural eşleşmesi; kök neden analizi yapılmadı.',
-      impact: 'Derin analiz çalıştırılmadığı için çalışma zamanı etkisi doğrulanamadı.',
-      confidence: f.isDeterministic ? f.confidence : 'low',
-      sources: ['A1'],
-      resolvedByFix: null,
-      disputeNote: null,
-    }));
+    const a7StartedAt = nowIso();
+    setStatus('A7', 1, 'running', 'Yerel ajan çıktıları ve doğrulama sonuçları birleştiriliyor...');
+
+    const mergedLocal: MergedFinding[] = a2Local.findings.map((f) => {
+      const check = localA6?.checkedFindings.find((c) => c.findingId === f.id);
+      const sources: MergedFinding['sources'] = ['A1', 'A2'];
+      if (check) sources.push('A6');
+      return {
+        id: f.id,
+        title: f.title,
+        severity: f.severity,
+        category: f.category,
+        line: f.line,
+        endLine: f.endLine,
+        evidence: f.evidence,
+        rootCause: f.rootCause,
+        impact: f.impact,
+        confidence: f.confidence,
+        sources,
+        resolvedByFix: check ? check.resolved : null,
+        disputeNote: check && !check.resolved ? `A6 henüz giderilmediğini doğruladı: ${check.evidence}` : null,
+      };
+    });
+
+    const unresolvedLocal: string[] = [];
+    for (const mf of mergedLocal) {
+      if (mf.resolvedByFix === false) {
+        unresolvedLocal.push(`${mf.id} (Satır ${mf.line}): ${mf.title}`);
+      }
+    }
+    if (localA6?.newIssuesIntroduced.length) {
+      localA6.newIssuesIntroduced.forEach((ni) => unresolvedLocal.push(`Yeni sorun: ${ni}`));
+    }
+
+    const allLocalTestsPassed =
+      localA5.executed && localA5.totalTests > 0 && localA5.fixedFailed === 0;
+    let localVerdict: AnalysisVerdict = 'needs_attention';
+    let localConfidence: ConfidenceLevel = 'medium';
+    let localConfReason = '';
+
+    if (mergedLocal.length === 0 && (!localA6 || localA6.approved)) {
+      localVerdict = 'verified_clean';
+      localConfidence = allLocalTestsPassed ? 'high' : 'medium';
+      localConfReason = allLocalTestsPassed
+        ? 'Deterministik kurallar sorun bulmadı ve izole testler geçti.'
+        : 'Deterministik kurallar sorun bulmadı; izole test çalıştırılamadı.';
+    } else if (localA6?.approved && allLocalTestsPassed && unresolvedLocal.length === 0) {
+      localVerdict = 'fixed_and_verified';
+      localConfidence = 'high';
+      localConfReason = 'Düzeltme A6 yeniden AST denetiminden ve tüm A5 izole testlerinden başarıyla geçti.';
+    } else if (
+      (localA5.executed && localA5.fixedFailed > 0) ||
+      localA6?.newIssuesIntroduced.length ||
+      mergedLocal.some((m) => m.resolvedByFix === false && m.severity === 'critical')
+    ) {
+      localVerdict = 'critical_unresolved';
+      localConfidence = localA5.executed ? 'high' : 'medium';
+      localConfReason = 'Otomatik yamayla tamamen giderilemeyen kritik bulgu veya başarısız test mevcut.';
+    } else if (localA6?.approved && !localA5.executed) {
+      localVerdict = 'fixed_and_verified';
+      localConfidence = 'medium';
+      localConfReason = 'Düzeltme A6 statik yeniden denetiminden geçti; bu dilde izole test çalıştırıcısı olmadığı için güven orta düzeyde tutuldu.';
+    } else {
+      localVerdict = 'needs_attention';
+      localConfidence = localA5.executed ? 'medium' : 'low';
+      localConfReason = 'Bazı bulgular manuel inceleme veya karar gerektiriyor.';
+    }
+
+    const localLimitations = [
+      ...limitations,
+      'Yerel Çoklu Ajan Motoru (sıfır API): deterministik AST, tip kontrolü, kural tabanlı kök neden, otomatik minimal yama ve izole test kullanır; açık uçlu iş mantığı niyetini çıkaramaz.',
+    ];
+    if (hybridFallbackNotice) localLimitations.push(hybridFallbackNotice);
 
     const a7Dur = Date.now() - a7Start;
-    setStatus('A7', 1, 'warning', `Kısmi rapor: ${findings.length} A1 bulgusu birleştirildi.`, a7Dur);
+    setStatus(
+      'A7',
+      1,
+      unresolvedLocal.length > 0 ? 'warning' : 'completed',
+      `Yerel sentez · güven: ${localConfidence}`,
+      a7Dur
+    );
     recordTrace({
       stepId: `${runId}-a7`,
       agentId: 'A7',
       agentName: AGENT_METADATA.A7.name,
       attempt: 1,
-      status: 'warning',
-      inputSummary: `A1: ${findings.length} bulgu (diğer ajanlar atlandı)`,
-      outputSummary: 'Kısmi statik rapor oluşturuldu.',
-      handoffPayload: { findingCount: findings.length, mode: 'static_only_no_key' },
+      status: unresolvedLocal.length > 0 ? 'warning' : 'completed',
+      inputSummary: `Yerel A1..A6 çıktıları · ${localRetryCount} yeniden deneme`,
+      outputSummary: `${mergedLocal.length} bulgu · ${unresolvedLocal.length} çözülemeyen`,
+      handoffPayload: { verdict: localVerdict, finalConfidence: localConfidence, unresolvedIssues: unresolvedLocal },
       error: null,
-      startedAt: nowIso(),
+      startedAt: a7StartedAt,
       durationMs: a7Dur,
     });
 
@@ -335,39 +619,27 @@ export async function runLevel2Pipeline(params: {
       runId,
       createdAt,
       totalDurationMs: Date.now() - pipelineStart,
-      retryCount: 0,
+      retryCount: localRetryCount,
       maxRetries: MAX_RETRIES,
-      backendMode: 'static_only_no_key',
-      backendNotice: notice,
-      verdict: 'partial_analysis',
-      finalConfidence: 'low',
-      confidenceReason: 'Derin kök neden, düzeltme ve bağımsız test doğrulaması yapılmadı.',
-      summary: `Yalnızca A1 statik/AST analizi tamamlandı (${a1Output.metrics.detectedLanguage}). ${findings.length} bulgu tespit edildi.`,
+      backendMode: 'local_full_pipeline',
+      backendNotice: hybridFallbackNotice,
+      verdict: localVerdict,
+      finalConfidence: localConfidence,
+      confidenceReason: localConfReason,
+      summary: a2Local.summary,
       metrics: a1Output.metrics,
-      findings,
-      conflicts: [],
-      unresolvedIssues: findings.map((f) => `Satır ${f.line}: ${f.title}`),
-      dismissedFalsePositives: [],
-      causalChains: [],
-      fixedCode: '',
-      patchChanges: [],
-      a4Tests: null,
-      execution: {
-        executed: false,
-        status: 'not_run',
-        reason: 'A4 test tasarımı API anahtarı eksik olduğu için atlandı.',
-        isolationDetails: [],
-        runtimeName: 'çalıştırılmadı',
-        totalTests: 0,
-        originalPassed: 0,
-        originalFailed: 0,
-        fixedPassed: 0,
-        fixedFailed: 0,
-        results: [],
-      },
-      auditorReview: null,
+      findings: mergedLocal,
+      conflicts,
+      unresolvedIssues: unresolvedLocal,
+      dismissedFalsePositives: a2Local.dismissedStaticFindings,
+      causalChains: a2Local.causalChains,
+      fixedCode: localA3?.fixedCode ?? '',
+      patchChanges: localA3?.changes ?? [],
+      a4Tests: localA4,
+      execution: localA5,
+      auditorReview: localA6,
       trace,
-      limitations: [...limitations, notice],
+      limitations: localLimitations,
     };
   }
 

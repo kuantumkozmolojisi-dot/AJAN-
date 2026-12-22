@@ -57,10 +57,14 @@ export const VerdictSchema = z.enum([
 ]);
 export type AnalysisVerdict = z.infer<typeof VerdictSchema>;
 
+export const AnalysisEngineModeSchema = z.enum(['local', 'hybrid']);
+export type AnalysisEngineMode = z.infer<typeof AnalysisEngineModeSchema>;
+
 export const AnalyzeRequestSchema = z.object({
   code: z.string().min(1, 'Analiz edilecek kod boş olamaz.').max(60_000, 'Kod en fazla 60.000 karakter olabilir.'),
   language: z.string().trim().max(40).default('auto'),
   focus: AnalysisFocusSchema.default('all'),
+  engineMode: AnalysisEngineModeSchema.optional().default('local'),
   storeData: z.boolean().optional().default(false),
 });
 export type AnalyzeRequest = z.infer<typeof AnalyzeRequestSchema>;
@@ -75,6 +79,7 @@ export type ExecuteRequest = z.infer<typeof ExecuteRequestSchema>;
 export const AskAgentRequestSchema = z.object({
   code: z.string().min(1).max(60_000),
   question: z.string().min(2).max(2000),
+  engineMode: AnalysisEngineModeSchema.optional().default('local'),
   contextSummary: z.string().max(4000).optional(),
 });
 
@@ -267,7 +272,7 @@ export interface FullAnalysisReport {
   totalDurationMs: number;
   retryCount: number;
   maxRetries: number;
-  backendMode: 'full_pipeline' | 'static_only_no_key' | 'static_only_api_error';
+  backendMode: 'local_full_pipeline' | 'full_pipeline' | 'static_only_no_key' | 'static_only_api_error';
   backendNotice: string | null;
   verdict: AnalysisVerdict;
   finalConfidence: ConfidenceLevel;

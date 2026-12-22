@@ -3,6 +3,7 @@ import { Loader2, SearchCode } from 'lucide-react';
 import type {
   AgentId,
   AgentTraceEntry,
+  AnalysisEngineMode,
   FullAnalysisReport,
   StreamEvent,
 } from '../shared/contracts';
@@ -70,6 +71,7 @@ export default function App() {
   });
   const [language, setLanguage] = useState<string>('auto');
   const [focus, setFocus] = useState<AnalysisFocus>('all');
+  const [engineMode, setEngineMode] = useState<AnalysisEngineMode>('local');
   const [storeDataOptIn, setStoreDataOptIn] = useState<boolean>(false);
   const [highlightedLine, setHighlightedLine] = useState<number | null>(null);
 
@@ -230,7 +232,8 @@ export default function App() {
           code,
           language,
           focus,
-          storeData: storeDataOptIn,
+          engineMode,
+          storeData: engineMode === 'hybrid' ? storeDataOptIn : false,
         }),
       });
 
@@ -419,6 +422,9 @@ export default function App() {
                   onChangeLanguage={setLanguage}
                   focus={focus}
                   onChangeFocus={setFocus}
+                  engineMode={engineMode}
+                  onChangeEngineMode={setEngineMode}
+                  deepAvailable={backendAvailable && deepAvailable}
                   highlightedLine={highlightedLine}
                   metrics={previewMetrics}
                   onSelectSample={handleSelectSample}
@@ -427,18 +433,27 @@ export default function App() {
                 />
 
                 <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-[#64748B]">
-                  <label className="inline-flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={storeDataOptIn}
-                      onChange={(e) => setStoreDataOptIn(e.target.checked)}
-                      className="h-3.5 w-3.5 accent-[#1D4ED8]"
-                    />
-                    <span>Model tarafında geçici saklamaya izin ver (varsayılan: kapalı)</span>
-                  </label>
+                  {engineMode === 'hybrid' && deepAvailable ? (
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={storeDataOptIn}
+                        onChange={(e) => setStoreDataOptIn(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-[#1D4ED8]"
+                      />
+                      <span>Model tarafında geçici saklamaya izin ver (varsayılan: kapalı)</span>
+                    </label>
+                  ) : (
+                    <span>
+                      Tüm A1–A7 ajanları ve izole testler harici API anahtarı olmadan yerelde çalışır.
+                    </span>
+                  )}
                   <span className="font-mono">
-                    {healthModel ? `Model: ${healthModel}` : ''}
-                    {backendAvailable && !deepAvailable ? ' · Yalnızca A1 (API anahtarı yok)' : ''}
+                    {engineMode === 'local'
+                      ? 'Motor: Yerel (API gerekmez)'
+                      : deepAvailable
+                      ? `Motor: Hibrit · ${healthModel || 'Gemini'}`
+                      : 'Motor: Yerel yedek'}
                   </span>
                 </div>
               </div>
@@ -454,7 +469,8 @@ export default function App() {
                 onOpenTests={() => setActiveTab('tests')}
                 onApplyFixedCode={handleApplyFixedCode}
                 codeForAsk={code}
-                deepAvailable={backendAvailable && deepAvailable}
+                backendAvailable={backendAvailable}
+                engineMode={engineMode}
               />
             </div>
 
