@@ -66,28 +66,44 @@ interface BuildHistoryItem {
 
 const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
   {
-    label: 'Bütçe Takipçisi (Web)',
-    prompt: 'Gelir gider bütçe takip uygulaması yap, arama kutusu ve CSV indirme olsun.',
+    label: 'Kanban Panosu (Web)',
+    prompt: 'Koyu temalı 3 sütunlu Kanban görev panosu yap, arama ve JSON indirme olsun.',
   },
   {
-    label: 'Özel Kitaplık Paneli (Web)',
-    prompt: 'Kitaplık takip paneli yap; alanları: Kitap Adı, Yazar, Sayfa, Durum. Koyu tema olsun.',
+    label: 'Bilgi Testi / Quiz (Web)',
+    prompt: 'İlerleme çubuklu ve açıklamalı quiz bilgi testi uygulaması yap.',
+  },
+  {
+    label: 'Birim Dönüştürücü (Web)',
+    prompt: 'Uzunluk, ağırlık, sıcaklık ve örnek kur birim dönüştürücü uygulaması yap.',
+  },
+  {
+    label: 'Doğrulamalı Form (Web)',
+    prompt: 'E-posta, telefon ve şifre gücü göstergeli doğrulamalı kayıt formu yap.',
+  },
+  {
+    label: 'Kitaplık Paneli (CRUD)',
+    prompt: 'Kitaplık takip paneli yap; alanları: Kitap Adı, Yazar, Sayfa, Durum. Koyu tema ve CSV olsun.',
+  },
+  {
+    label: 'Güvenli Parola / Auth (JS)',
+    prompt: 'Node.js ile scrypt ve rastgele tuz kullanarak parola hash ve token üretme modülü yaz.',
+  },
+  {
+    label: 'CSV ↔ JSON Dönüştürücü',
+    prompt: 'TypeScript ile CSV ve JSON dönüştürücü fonksiyonları yaz.',
+  },
+  {
+    label: 'Veri Gruplama Pipeline',
+    prompt: 'JavaScript ile anahtara göre gruplama, tekilleştirme ve sayfalama pipeline modülü yaz.',
+  },
+  {
+    label: 'İlişkili SQL Şeması',
+    prompt: 'SQL ile müşteri ve sipariş tablolarını Foreign Key ve JOIN ile oluştur.',
   },
   {
     label: 'Sepet + KDV + İndirim (JS)',
     prompt: 'JavaScript ile sepet hesaplama fonksiyonu yaz: %20 KDV, %15 indirim ve 750 TL üzeri ücretsiz kargo olsun.',
-  },
-  {
-    label: 'Pomodoro Zamanlayıcı (Web)',
-    prompt: '45 dakikalık pomodoro zamanlayıcı uygulaması yap.',
-  },
-  {
-    label: 'SQL Tablo ve Rapor',
-    prompt: 'SQL ile müşteri tablosu oluştur; alanları: ad, e-posta, tutar, tarih.',
-  },
-  {
-    label: 'Python Doğrulayıcı',
-    prompt: 'Python ile e-posta ve en az 10 karakter şifre doğrulama modülü yaz.',
   },
 ];
 
@@ -96,8 +112,11 @@ const FOLLOWUP_SUGGESTIONS = [
   'Açık tema yap',
   'Buna arama kutusu ekle',
   'CSV indirme ekle',
+  'JSON indirme ekle',
   'KDV oranını %10 yap',
-  'İndirimi %25 yap',
+  'Şifre min 12 karakter yap',
+  "TypeScript'e çevir",
+  "Python'a çevir",
 ];
 
 function getSpeechCtor(): (new () => SpeechRecognitionLike) | null {

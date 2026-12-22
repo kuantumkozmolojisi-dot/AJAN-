@@ -275,6 +275,10 @@ export async function executeInIsolatedSandbox(params: {
           const trTest = await esbuildTransform(params.testCode, { loader: 'ts', target: 'es2022', format: 'cjs' });
           jsTest = trTest.code;
         }
+      } else if (/^\s*(?:import|export)\b/m.test(params.code)) {
+        const loader = hasLikelyJsx(params.code) ? 'jsx' : 'js';
+        const trUser = await esbuildTransform(params.code, { loader, target: 'es2022', format: 'cjs' });
+        jsUser = trUser.code;
       }
 
       const harnessPath = path.join(tempDir, 'runner.cjs');

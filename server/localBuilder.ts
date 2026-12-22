@@ -14,8 +14,12 @@ import type { BuildPlan, BuilderTargetLanguage } from '../shared/contracts.ts';
 import {
   buildBudgetAppHtml,
   buildCalculatorAppHtml,
+  buildConverterAppHtml,
   buildCustomCrudAppHtml,
+  buildFormAppHtml,
+  buildKanbanAppHtml,
   buildNotesAppHtml,
+  buildQuizAppHtml,
   buildTimerAppHtml,
   buildTodoAppHtml,
 } from './localBuilderHtml.ts';
@@ -71,8 +75,9 @@ function toCamel(raw: string): string {
 function detectIsModification(prompt: string, existingCode?: string): boolean {
   if (!existingCode || existingCode.trim().length < 20) return false;
   const q = prompt.toLocaleLowerCase('tr-TR');
-  return /\b(buna|mevcut|üzerine|ekle|ekleyelim|değiştir|degistir|güncelle|guncelle|yapalım|çevir|cevir|kaldır|kaldir|daha|olsun)\b/.test(q) &&
-    !/^(yeni|sıfırdan|sifirdan|baştan|bastan)\b/.test(q.trim());
+  const modPattern = /(?:^|[\s.,;:!?'’])(buna|bunu|mevcut|üzerine|uzerine|ekle|ekleyelim|değiştir|degistir|güncelle|guncelle|yapalım|yapalim|çevir|cevir|dönüştür|donustur|kaldır|kaldir|daha|olsun)(?=$|[\s.,;:!?'’])/;
+  const resetPattern = /^(yeni|sıfırdan|sifirdan|baştan|bastan)(?=$|\s)/;
+  return modPattern.test(q) && !resetPattern.test(q.trim());
 }
 
 function extractEntities(prompt: string): string[] {
@@ -112,12 +117,20 @@ function extractTitle(prompt: string, archetype: string): string {
     'timer-app': 'Zamanlayıcı / Pomodoro',
     'calculator-app': 'Hesap Makinesi',
     'notes-app': 'Hızlı Not Defteri',
+    'kanban-app': 'Kanban Görev Panosu',
+    'quiz-app': 'İnteraktif Bilgi Testi',
+    'converter-app': 'Birim ve Kur Dönüştürücü',
+    'form-app': 'Doğrulamalı Başvuru Formu',
     'custom-crud-app': 'Kayıt ve Takip Paneli',
     'cart-pricing': 'Sepet ve Fiyat Hesaplayıcı',
     'validator': 'Girdi Doğrulama Modülü',
     'stats-utils': 'İstatistik ve Veri Analizi',
     'text-utils': 'Metin İşleme Araçları',
     'async-utils': 'Asenkron Yardımcı Modül',
+    'data-pipeline': 'Veri Gruplama ve Pipeline Modülü',
+    'date-utils': 'Tarih ve İş Günü Yardımcıları',
+    'auth-utils': 'Güvenli Parola ve Oturum Modülü',
+    'csv-json': 'CSV ve JSON Dönüştürücü',
     'express-api': 'REST API Sunucu Modülü',
     'crud-manager': 'Kayıt Yönetimi Sınıfı',
     'sql-schema': 'Veritabanı Şema ve Sorguları',
@@ -155,11 +168,13 @@ export function parsePromptIntent(
   if (/sil|silme|delete|kaldır|kaldir/i.test(q)) features.add('delete');
   if (/düzenle|duzenle|güncelle|guncelle|edit/i.test(q)) features.add('edit');
   if (/csv|excel|dışa aktar|disa aktar|indir|export/i.test(q)) features.add('exportCsv');
+  if (/json\s*(indir|ekle|dışa aktar|export)/i.test(q)) features.add('exportJson');
   if (/kaydet|sakla|kalıcı|kalici|localstorage|hafıza|hafiza/i.test(q)) features.add('storage');
   if (/doğrula|dogrula|kontrol|validasyon|validation|şifre|sifre|e-posta|email/i.test(q)) features.add('validation');
   if (/istatistik|özet|ozet|ortalama|toplam|grafik|stats/i.test(q)) features.add('stats');
   if (/hız|hiz|rate|limit|retry|tekrar dene|timeout|cache|debounce/i.test(q)) features.add('resilience');
   if (/sırala|sirala|sort/i.test(q)) features.add('sort');
+  if (/ilişki|iliski|foreign|join|iki tablo|2 tablo|müşteri.*sipariş|musteri.*siparis|ürün.*kategori|urun.*kategori|yazar.*kitap/i.test(q)) features.add('relational');
 
   const darkTheme = /koyu tema|dark mode|dark tema|karanlık|karanlik|gece modu/i.test(q);
   if (darkTheme) features.add('darkTheme');
@@ -207,6 +222,12 @@ export function parsePromptIntent(
   let language: BuiltLanguage;
   if (targetLanguage !== 'auto') {
     language = targetLanguage;
+  } else if (isModification && /\btypescript['’]?[ey]\s*(çevir|cevir|dönüştür|donustur|yap)/i.test(q)) {
+    language = 'TypeScript';
+  } else if (isModification && /\bpython['’]?[ae]\s*(çevir|cevir|dönüştür|donustur|yap)/i.test(q)) {
+    language = 'Python';
+  } else if (isModification && /\bjavascript['’]?[ey]\s*(çevir|cevir|dönüştür|donustur|yap)/i.test(q)) {
+    language = 'JavaScript';
   } else if (isModification && existingLanguage && ['HTML', 'JavaScript', 'TypeScript', 'Python', 'SQL'].includes(existingLanguage)) {
     language = existingLanguage as BuiltLanguage;
   } else if (/\bsql\b|postgres|mysql|sqlite|veritabanı|veritabani|tablo oluştur|tablo olustur|join\b|select\b/i.test(q)) {
@@ -216,8 +237,8 @@ export function parsePromptIntent(
   } else if (/\btypescript\b|\bts\b|interface\b|tip güvenli|tip guvenli/i.test(q)) {
     language = 'TypeScript';
   } else if (
-    /\bhtml\b|\bweb\b|arayüz|arayuz|ekran|sayfa|uygulama|panel|buton|form|hesap makinesi|pomodoro|zamanlayıcı|zamanlayici|kronometre|bütçe|butce|gelir|gider|not defteri|yapılacak|yapilacak|todo|görev|gorev/i.test(q) &&
-    !/\b(api|express|endpoint|sunucu|backend|sınıf|sinif|algoritma|fonksiyon)\b/i.test(q)
+    /\bhtml\b|\bweb\b|arayüz|arayuz|ekran|sayfa|uygulama|panel|buton|form|hesap makinesi|pomodoro|zamanlayıcı|zamanlayici|kronometre|bütçe|butce|gelir|gider|not defteri|yapılacak|yapilacak|todo|görev|gorev|kanban|quiz|sınav|sinav|test uygulama|dönüştürücü|donusturucu|birim çevirici|kur çevirici/i.test(q) &&
+    !/\b(api|express|endpoint|sunucu|backend|sınıf|sinif|algoritma|fonksiyon|csv.*json|json.*csv|hash|scrypt|pbkdf2)\b/i.test(q)
   ) {
     language = 'HTML';
   } else {
@@ -229,16 +250,24 @@ export function parsePromptIntent(
   if (language === 'SQL') {
     archetype = 'sql-schema';
   } else if (language === 'HTML') {
-    if (/todo|görev|gorev|yapılacak|yapilacak/i.test(q)) archetype = 'todo-app';
+    if (/kanban|pano|sütun|sutun/i.test(q)) archetype = 'kanban-app';
+    else if (/quiz|sınav|sinav|bilgi test|çoktan seçmeli|soru cevap/i.test(q)) archetype = 'quiz-app';
+    else if (/dönüştürücü|donusturucu|çevirici|cevirici|birim|sıcaklık|sicaklik|kur hesapla/i.test(q)) archetype = 'converter-app';
+    else if (/kayıt form|kayit form|başvuru form|basvuru form|iletişim form|iletisim form|doğrulamalı form|dogrulamali form/i.test(q)) archetype = 'form-app';
+    else if (/todo|görev|gorev|yapılacak|yapilacak/i.test(q)) archetype = 'todo-app';
     else if (/bütçe|butce|gelir|gider|harcama|masraf/i.test(q)) archetype = 'budget-tracker';
     else if (/pomodoro|zamanlayıcı|zamanlayici|kronometre|sayaç|sayac|geri sayım/i.test(q)) archetype = 'timer-app';
     else if (/hesap makinesi|calculator/i.test(q)) archetype = 'calculator-app';
     else if (/not defteri|notlar|not uygulama/i.test(q)) archetype = 'notes-app';
     else archetype = 'custom-crud-app';
   } else {
-    if (/sepet|kdv|fiyat|indirim|kargo|fatura|faiz/i.test(q)) archetype = 'cart-pricing';
+    if (/parola\s*hash|şifre\s*hash|auth|scrypt|pbkdf2|kimlik doğrulama|token üret|token uret/i.test(q)) archetype = 'auth-utils';
+    else if (/\bcsv\b.*\bjson\b|\bjson\b.*\bcsv\b|\bcsv\b\s*(dönüştür|donustur|ayrıştır|ayristir|parse)/i.test(q)) archetype = 'csv-json';
+    else if (/pipeline|grupla|group\s*by|tekilleştir|tekillestir|sayfala|pagination|unique/i.test(q)) archetype = 'data-pipeline';
+    else if (/tarih|iş günü|is gunu|yaş hesapla|yas hesapla|gün fark|gun fark|hafta sonu|date/i.test(q)) archetype = 'date-utils';
+    else if (/sepet|kdv|fiyat|indirim|kargo|fatura|faiz/i.test(q)) archetype = 'cart-pricing';
     else if (/doğrula|dogrula|validat|e-posta|email|şifre|sifre|parola|tc\s*kimlik|iban|telefon/i.test(q)) archetype = 'validator';
-    else if (/istatistik|ortalama|medyan|standart sapma|grupla|özet|ozet/i.test(q)) archetype = 'stats-utils';
+    else if (/istatistik|ortalama|medyan|standart sapma|özet|ozet/i.test(q)) archetype = 'stats-utils';
     else if (/metin|kelime|slug|palindrom|ters|maskele|string/i.test(q)) archetype = 'text-utils';
     else if (/retry|timeout|debounce|throttle|rate.?limit|cache|lru|asenkron|async/i.test(q)) archetype = 'async-utils';
     else if (/express|rest\s*api|endpoint|sunucu|route|backend/i.test(q) && language !== 'Python') archetype = 'express-api';
@@ -575,6 +604,225 @@ export default app;`;
     return { code, usageHint: 'Girdi doğrulamalı REST API uç noktaları (GET, POST, DELETE).' };
   }
 
+  if (intent.archetype === 'data-pipeline') {
+    const code = `${isTs ? 'export ' : ''}function anahtaraGoreGrupla${isTs ? '<T extends Record<string, unknown>>' : ''}(
+  liste${isTs ? ': T[]' : ''},
+  anahtar${isTs ? ': keyof T' : ''}
+)${isTs ? ': Record<string, T[]>' : ''} {
+  const gruplar${isTs ? ': Record<string, T[]>' : ''} = {};
+  for (const oge of liste) {
+    const grupAdi = String(oge[anahtar] ?? "diger");
+    if (!Object.prototype.hasOwnProperty.call(gruplar, grupAdi)) {
+      gruplar[grupAdi] = [];
+    }
+    gruplar[grupAdi].push(oge);
+  }
+  return gruplar;
+}
+
+${isTs ? 'export ' : ''}function tekillestir${isTs ? '<T extends Record<string, unknown>>' : ''}(
+  liste${isTs ? ': T[]' : ''},
+  anahtar${isTs ? ': keyof T' : ''}
+)${isTs ? ': T[]' : ''} {
+  const gorulen = new Set${isTs ? '<string>' : ''}();
+  const sonuc${isTs ? ': T[]' : ''} = [];
+  for (const oge of liste) {
+    const deger = String(oge[anahtar] ?? "");
+    if (!gorulen.has(deger)) {
+      gorulen.add(deger);
+      sonuc.push(oge);
+    }
+  }
+  return sonuc;
+}
+
+${isTs ? 'export ' : ''}function sayfala${isTs ? '<T>' : ''}(
+  liste${isTs ? ': T[]' : ''},
+  sayfa${isTs ? ': number' : ''} = 1,
+  sayfaBoyutu${isTs ? ': number' : ''} = 10
+) {
+  const guvenliBoyut = Math.max(1, Math.floor(sayfaBoyutu));
+  const toplamSayfa = Math.max(1, Math.ceil(liste.length / guvenliBoyut));
+  const gecerliSayfa = Math.min(Math.max(1, Math.floor(sayfa)), toplamSayfa);
+  const baslangic = (gecerliSayfa - 1) * guvenliBoyut;
+  return {
+    items: liste.slice(baslangic, baslangic + guvenliBoyut),
+    sayfa: gecerliSayfa,
+    sayfaBoyutu: guvenliBoyut,
+    toplamKayit: liste.length,
+    toplamSayfa,
+  };
+}
+
+const ornekVeri = [
+  { id: 1, kategori: "Kitap", tutar: 120 },
+  { id: 2, kategori: "Elektronik", tutar: 950 },
+  { id: 3, kategori: "Kitap", tutar: 85 },
+];
+console.log(anahtaraGoreGrupla(ornekVeri, "kategori"));
+console.log(sayfala(tekillestir(ornekVeri, "kategori"), 1, 10));`;
+    return {
+      code,
+      usageHint: 'O(n) Set tabanlı tekilleştirme, güvenli gruplama (prototype-pollution korumalı) ve sayfalama pipeline modülü.',
+    };
+  }
+
+  if (intent.archetype === 'date-utils') {
+    const code = `${isTs ? 'export ' : ''}function gunFarkiHesapla(baslangic${isTs ? ': string | Date' : ''}, bitis${isTs ? ': string | Date' : ''})${isTs ? ': number' : ''} {
+  const d1 = new Date(baslangic);
+  const d2 = new Date(bitis);
+  if (Number.isNaN(d1.getTime()) || Number.isNaN(d2.getTime())) {
+    throw new RangeError("Geçersiz tarih değeri.");
+  }
+  const utc1 = Date.UTC(d1.getUTCFullYear(), d1.getUTCMonth(), d1.getUTCDate());
+  const utc2 = Date.UTC(d2.getUTCFullYear(), d2.getUTCMonth(), d2.getUTCDate());
+  return Math.round((utc2 - utc1) / 86400000);
+}
+
+${isTs ? 'export ' : ''}function isGunuEkle(baslangic${isTs ? ': string | Date' : ''}, gunSayisi${isTs ? ': number' : ''})${isTs ? ': string' : ''} {
+  const tarih = new Date(baslangic);
+  if (Number.isNaN(tarih.getTime())) {
+    throw new RangeError("Geçersiz tarih değeri.");
+  }
+  let kalan = Math.max(0, Math.floor(gunSayisi));
+  while (kalan > 0) {
+    tarih.setUTCDate(tarih.getUTCDate() + 1);
+    const gun = tarih.getUTCDay();
+    if (gun !== 0 && gun !== 6) {
+      kalan -= 1;
+    }
+  }
+  return tarih.toISOString().slice(0, 10);
+}
+
+${isTs ? 'export ' : ''}function yasHesapla(dogumTarihi${isTs ? ': string | Date' : ''}, referans${isTs ? ': Date' : ''} = new Date())${isTs ? ': number' : ''} {
+  const dogum = new Date(dogumTarihi);
+  if (Number.isNaN(dogum.getTime())) {
+    throw new RangeError("Geçersiz doğum tarihi.");
+  }
+  let yas = referans.getUTCFullYear() - dogum.getUTCFullYear();
+  const ayFarki = referans.getUTCMonth() - dogum.getUTCMonth();
+  if (ayFarki < 0 || (ayFarki === 0 && referans.getUTCDate() < dogum.getUTCDate())) {
+    yas -= 1;
+  }
+  return Math.max(0, yas);
+}
+
+console.log({
+  gunFarki: gunFarkiHesapla("2026-01-01", "2026-01-15"),
+  besIsGunuSonra: isGunuEkle("2026-01-02", 5),
+  yas: yasHesapla("1995-05-10"),
+});`;
+    return {
+      code,
+      usageHint: 'UTC tabanlı yaz-saati (DST) hatalarından arındırılmış gün farkı, iş günü ekleme ve yaş hesaplama yardımcıları.',
+    };
+  }
+
+  if (intent.archetype === 'auth-utils') {
+    const code = `import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+
+${isTs ? 'export ' : ''}function guvenliTokenUret(byteUzunluk${isTs ? ': number' : ''} = 32)${isTs ? ': string' : ''} {
+  return randomBytes(byteUzunluk).toString("base64url");
+}
+
+${isTs ? 'export ' : ''}function parolaOzetle(parola${isTs ? ': string' : ''})${isTs ? ': string' : ''} {
+  if (typeof parola !== "string" || parola.length < ${intent.minPasswordLength}) {
+    throw new Error("Parola en az ${intent.minPasswordLength} karakter olmalıdır.");
+  }
+  const salt = randomBytes(16).toString("hex");
+  const hash = scryptSync(parola, salt, 64).toString("hex");
+  return salt + ":" + hash;
+}
+
+${isTs ? 'export ' : ''}function parolaDogrula(parola${isTs ? ': string' : ''}, kayitliOzet${isTs ? ': string' : ''})${isTs ? ': boolean' : ''} {
+  const parcalar = String(kayitliOzet ?? "").split(":");
+  if (parcalar.length !== 2) return false;
+  const [salt, beklenenHex] = parcalar;
+  if (!salt || !beklenenHex) return false;
+  const hesaplanan = scryptSync(String(parola ?? ""), salt, 64);
+  const beklenen = Buffer.from(beklenenHex, "hex");
+  if (hesaplanan.length !== beklenen.length) return false;
+  return timingSafeEqual(hesaplanan, beklenen);
+}
+
+const ornekOzet = parolaOzetle("GucluOrnek!2026");
+console.log({
+  dogrulamaBasarili: parolaDogrula("GucluOrnek!2026", ornekOzet),
+  yanlisParola: parolaDogrula("YanlisParola1", ornekOzet),
+  tokenUzunlugu: guvenliTokenUret().length,
+});`;
+    return {
+      code,
+      usageHint: 'Node.js crypto.scryptSync, rastgele salt ve timingSafeEqual ile zamanlama saldırısına dayanıklı parola/token modülü.',
+    };
+  }
+
+  if (intent.archetype === 'csv-json') {
+    const code = `${isTs ? 'export ' : ''}function csvSatirAyristir(satir${isTs ? ': string' : ''})${isTs ? ': string[]' : ''} {
+  const alanlar${isTs ? ': string[]' : ''} = [];
+  let mevcut = "";
+  let tirnakIcinde = false;
+
+  for (let i = 0; i < satir.length; i++) {
+    const ch = satir[i];
+    if (ch === '"') {
+      if (tirnakIcinde && satir[i + 1] === '"') {
+        mevcut += '"';
+        i += 1;
+      } else {
+        tirnakIcinde = !tirnakIcinde;
+      }
+    } else if (ch === "," && !tirnakIcinde) {
+      alanlar.push(mevcut);
+      mevcut = "";
+    } else {
+      mevcut += ch;
+    }
+  }
+  alanlar.push(mevcut);
+  return alanlar;
+}
+
+${isTs ? 'export ' : ''}function csvToJson(csvMetni${isTs ? ': string' : ''})${isTs ? ': Record<string, string>[]' : ''} {
+  const satirlar = String(csvMetni ?? "").split(/\\r?\\n/).filter((s) => s.trim().length > 0);
+  if (satirlar.length < 2) return [];
+  const basliklar = csvSatirAyristir(satirlar[0]);
+  return satirlar.slice(1).map((satir) => {
+    const degerler = csvSatirAyristir(satir);
+    const kayit${isTs ? ': Record<string, string>' : ''} = {};
+    for (let i = 0; i < basliklar.length; i++) {
+      const anahtar = basliklar[i].trim();
+      if (anahtar === "__proto__" || anahtar === "constructor" || anahtar === "prototype") continue;
+      kayit[anahtar] = (degerler[i] ?? "").trim();
+    }
+    return kayit;
+  });
+}
+
+${isTs ? 'export ' : ''}function guvenliCsvHucre(deger${isTs ? ': unknown' : ''})${isTs ? ': string' : ''} {
+  const metin = String(deger ?? "");
+  const korumali = /^[=+\\-@]/.test(metin) ? "'" + metin : metin;
+  return '"' + korumali.replace(/"/g, '""') + '"';
+}
+
+${isTs ? 'export ' : ''}function jsonToCsv(kayitlar${isTs ? ': Record<string, unknown>[]' : ''})${isTs ? ': string' : ''} {
+  if (!Array.isArray(kayitlar) || kayitlar.length === 0) return "";
+  const basliklar = Object.keys(kayitlar[0]);
+  const ust = basliklar.map((b) => guvenliCsvHucre(b)).join(",");
+  const govde = kayitlar.map((k) => basliklar.map((b) => guvenliCsvHucre(k[b])).join(","));
+  return [ust, ...govde].join("\\n");
+}
+
+const ornek = csvToJson('ad,sehir\\n"Ali, Veli",Istanbul\\nAyse,Ankara');
+console.log(ornek);
+console.log(jsonToCsv(ornek));`;
+    return {
+      code,
+      usageHint: 'Tırnaklı alanları doğru çözen, prototype-pollution ve CSV formül enjeksiyonuna karşı korumalı CSV↔JSON dönüştürücü.',
+    };
+  }
+
   // Varsayılan: CRUD Yönetici Sınıfı
   const fields = intent.entities.length > 0 ? intent.entities : ['Ad', 'Kategori'];
   const keys = fields.map(toCamel);
@@ -714,6 +962,161 @@ if __name__ == "__main__":
     };
   }
 
+  if (intent.archetype === 'auth-utils') {
+    return {
+      code: `import hashlib
+import hmac
+import secrets
+
+
+def guvenli_token_uret(byte_uzunluk: int = 32) -> str:
+    return secrets.token_urlsafe(byte_uzunluk)
+
+
+def parola_ozetle(parola: str) -> str:
+    if len(parola) < ${intent.minPasswordLength}:
+        raise ValueError("Parola en az ${intent.minPasswordLength} karakter olmalıdır.")
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", parola.encode("utf-8"), salt, 200_000)
+    return f"{salt.hex()}:{digest.hex()}"
+
+
+def parola_dogrula(parola: str, kayitli_ozet: str) -> bool:
+    try:
+        salt_hex, beklenen_hex = kayitli_ozet.split(":", 1)
+        salt = bytes.fromhex(salt_hex)
+        hesaplanan = hashlib.pbkdf2_hmac("sha256", parola.encode("utf-8"), salt, 200_000)
+        return hmac.compare_digest(hesaplanan.hex(), beklenen_hex)
+    except ValueError:
+        return False
+
+
+if __name__ == "__main__":
+    ozet = parola_ozetle("GucluOrnek!2026")
+    print({"dogru": parola_dogrula("GucluOrnek!2026", ozet), "yanlis": parola_dogrula("Hatali123", ozet)})`,
+      usageHint: 'PBKDF2-HMAC-SHA256, secrets.token_bytes ve sabit zamanlı compare_digest ile güvenli Python parola/token modülü.',
+    };
+  }
+
+  if (intent.archetype === 'data-pipeline') {
+    return {
+      code: `from collections import defaultdict
+from typing import Dict, List, TypeVar
+
+T = TypeVar("T")
+
+
+def anahtara_gore_grupla(liste: List[Dict[str, object]], anahtar: str) -> Dict[str, List[Dict[str, object]]]:
+    gruplar: Dict[str, List[Dict[str, object]]] = defaultdict(list)
+    for oge in liste:
+        gruplar[str(oge.get(anahtar, "diger"))].append(oge)
+    return dict(gruplar)
+
+
+def tekillestir(liste: List[Dict[str, object]], anahtar: str) -> List[Dict[str, object]]:
+    gorulen = set()
+    sonuc: List[Dict[str, object]] = []
+    for oge in liste:
+        deger = str(oge.get(anahtar, ""))
+        if deger not in gorulen:
+            gorulen.add(deger)
+            sonuc.append(oge)
+    return sonuc
+
+
+def sayfala(liste: List[T], sayfa: int = 1, sayfa_boyutu: int = 10) -> Dict[str, object]:
+    boyut = max(1, sayfa_boyutu)
+    toplam_sayfa = max(1, (len(liste) + boyut - 1) // boyut)
+    gecerli = min(max(1, sayfa), toplam_sayfa)
+    bas = (gecerli - 1) * boyut
+    return {
+        "items": liste[bas : bas + boyut],
+        "sayfa": gecerli,
+        "toplam_kayit": len(liste),
+        "toplam_sayfa": toplam_sayfa,
+    }
+
+
+if __name__ == "__main__":
+    ornek = [
+        {"id": 1, "kategori": "Kitap", "tutar": 120},
+        {"id": 2, "kategori": "Elektronik", "tutar": 950},
+        {"id": 3, "kategori": "Kitap", "tutar": 85},
+    ]
+    print(anahtara_gore_grupla(ornek, "kategori"))
+    print(sayfala(tekillestir(ornek, "kategori"), 1, 10))`,
+      usageHint: 'O(n) set tabanlı tekilleştirme, gruplama ve sayfalama yardımcı modülü (Python).',
+    };
+  }
+
+  if (intent.archetype === 'date-utils') {
+    return {
+      code: `from datetime import date, timedelta
+
+
+def gun_farki(baslangic_iso: str, bitis_iso: str) -> int:
+    d1 = date.fromisoformat(baslangic_iso)
+    d2 = date.fromisoformat(bitis_iso)
+    return (d2 - d1).days
+
+
+def is_gunu_ekle(baslangic_iso: str, gun_sayisi: int) -> str:
+    tarih = date.fromisoformat(baslangic_iso)
+    kalan = max(0, gun_sayisi)
+    while kalan > 0:
+        tarih += timedelta(days=1)
+        if tarih.weekday() < 5:
+            kalan -= 1
+    return tarih.isoformat()
+
+
+if __name__ == "__main__":
+    print({"gun_farki": gun_farki("2026-01-01", "2026-01-15"), "is_gunu": is_gunu_ekle("2026-01-02", 5)})`,
+      usageHint: 'ISO-8601 tarih farkı ve hafta sonunu atlayan iş günü hesaplama modülü (Python).',
+    };
+  }
+
+  if (intent.archetype === 'csv-json') {
+    return {
+      code: `import csv
+import io
+import json
+from typing import Dict, List
+
+
+def csv_to_json(csv_metni: str) -> str:
+    okuyucu = csv.DictReader(io.StringIO(csv_metni))
+    return json.dumps(list(okuyucu), ensure_ascii=False, indent=2)
+
+
+def guvenli_hucre(deger: object) -> str:
+    metin = str(deger if deger is not None else "")
+    if metin and metin[0] in ("=", "+", "-", "@"):
+        return "'" + metin
+    return metin
+
+
+def json_to_csv(kayitlar: List[Dict[str, object]]) -> str:
+    if not kayitlar:
+        return ""
+    alanlar = list(kayitlar[0].keys())
+    tampon = io.StringIO()
+    yazici = csv.DictWriter(tampon, fieldnames=alanlar)
+    yazici.writeheader()
+    for k in kayitlar:
+        yazici.writerow({a: guvenli_hucre(k.get(a, "")) for a in alanlar})
+    return tampon.getvalue()
+
+
+if __name__ == "__main__":
+    ornek_csv = "ad,sehir\\nAli,Istanbul\\nAyse,Ankara\\n"
+    json_cikti = csv_to_json(ornek_csv)
+    print(json_cikti)
+    print(json_to_csv(json.loads(json_cikti)))`,
+      usageHint: 'Standart csv ve json modülleriyle CSV formül enjeksiyonu korumalı dönüştürücü (Python).',
+    };
+  }
+
   const fields = intent.entities.length > 0 ? intent.entities.map((e) => toSafeIdentifier(e)) : ['ad', 'kategori'];
   const paramsSig = fields.map((f) => `${f}: str`).join(', ');
   const sampleCall = fields.map((f, i) => `${f}=${i === 0 ? '"Ornek 1"' : '"Genel"'}`).join(', ');
@@ -759,6 +1162,49 @@ if __name__ == "__main__":
 }
 
 function buildSqlCode(intent: ParsedIntent): { code: string; usageHint: string } {
+  const isRelational = intent.features.has('relational');
+  if (isRelational) {
+    const code = `-- İki tablolu ilişkisel (Foreign Key + JOIN + GROUP BY + HAVING) şema ve sorgular
+CREATE TABLE musteriler (
+  id BIGSERIAL PRIMARY KEY,
+  ad VARCHAR(160) NOT NULL,
+  email VARCHAR(180) NOT NULL UNIQUE,
+  sehir VARCHAR(100) NOT NULL,
+  olusturulma_tarihi TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE siparisler (
+  id BIGSERIAL PRIMARY KEY,
+  musteri_id BIGINT NOT NULL REFERENCES musteriler(id) ON DELETE RESTRICT,
+  tutar NUMERIC(12, 2) NOT NULL CHECK (tutar >= 0),
+  durum VARCHAR(30) NOT NULL DEFAULT 'hazirlaniyor',
+  siparis_tarihi TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_siparisler_musteri_id ON siparisler (musteri_id);
+CREATE INDEX idx_siparisler_durum ON siparisler (durum);
+
+-- Müşteri bazında toplam harcama ve sipariş adedi (LEFT JOIN + COALESCE + GROUP BY + HAVING)
+SELECT
+  m.id,
+  m.ad,
+  m.sehir,
+  COUNT(s.id) AS siparis_sayisi,
+  COALESCE(SUM(s.tutar), 0) AS toplam_harcama,
+  MAX(s.siparis_tarihi) AS son_siparis
+FROM musteriler m
+LEFT JOIN siparisler s ON s.musteri_id = m.id
+GROUP BY m.id, m.ad, m.sehir
+HAVING COALESCE(SUM(s.tutar), 0) >= 0
+ORDER BY MAX(s.siparis_tarihi) DESC
+LIMIT 50;`;
+
+    return {
+      code,
+      usageHint: 'Foreign Key, INDEX, LEFT JOIN, COALESCE, GROUP BY ve HAVING kurallarına tam uyumlu ilişkisel SQL şeması.',
+    };
+  }
+
   const fields = intent.entities.length > 0 ? intent.entities : ['ad', 'email', 'tutar'];
   const tableName = toSafeIdentifier(intent.title.replace(/Paneli|Şema ve Sorguları|Uygulaması/gi, '').trim(), 'kayitlar');
   const colDefs = fields.map((f) => {
@@ -883,6 +1329,35 @@ function modifyCodeLocally(
     changes.push(`Sayfa başlığı "${newTitle}" olarak güncellendi.`);
   }
 
+  // 7) Şifre minimum uzunluğunu güncelle
+  const pwLenMatch = q.match(/(?:şifre|sifre|parola)?[^0-9]{0,16}(?:min(?:imum)?|en az)\s*(\d{1,2})\s*(?:karakter|hane)?/i);
+  if (pwLenMatch) {
+    const newMin = Math.max(4, Math.min(64, Number(pwLenMatch[1])));
+    const next = code
+      .replace(/(minUzunluk(?::\s*number)?\s*=\s*)\d{1,2}/g, `$1${newMin}`)
+      .replace(/(min_uzunluk(?::\s*int)?\s*=\s*)\d{1,2}/g, `$1${newMin}`)
+      .replace(/if \(pw\.length >= \d{1,2}\)/g, `if (pw.length >= ${newMin})`)
+      .replace(/\(min \d{1,2} karakter\)/g, `(min ${newMin} karakter)`)
+      .replace(/en az \d{1,2} karakter/gi, `en az ${newMin} karakter`);
+    if (next !== code) {
+      code = next;
+      changes.push(`Minimum şifre uzunluğu ${newMin} karakter olarak güncellendi.`);
+    }
+  }
+
+  // 8) Sayfa boyutu güncelleme (data-pipeline)
+  const pageMatch = q.match(/sayfa\s*boyutu\s*(\d{1,3})|sayfalama\s*(\d{1,3})/i);
+  if (pageMatch) {
+    const newSize = Math.max(1, Math.min(500, Number(pageMatch[1] || pageMatch[2])));
+    const next = code
+      .replace(/(sayfaBoyutu(?::\s*number)?\s*=\s*)\d{1,3}/, `$1${newSize}`)
+      .replace(/(sayfa_boyutu(?::\s*int)?\s*=\s*)\d{1,3}/, `$1${newSize}`);
+    if (next !== code) {
+      code = next;
+      changes.push(`Sayfa boyutu ${newSize} olarak güncellendi.`);
+    }
+  }
+
   return { code, changes };
 }
 
@@ -939,15 +1414,38 @@ export function buildCodeLocally(params: {
       };
     }
 
-    // HTML üzerinde ek özellik (arama, CSV) istendiyse yeniden inşa edip yeni özelliği dahil et!
-    if (intent.language === 'HTML' && (intent.features.has('search') || intent.features.has('exportCsv'))) {
+    // HTML üzerinde ek özellik (arama, CSV, JSON) istendiyse yeniden inşa edip yeni özelliği dahil et!
+    if (
+      intent.language === 'HTML' &&
+      (intent.features.has('search') || intent.features.has('exportCsv') || intent.features.has('exportJson'))
+    ) {
       intent.darkTheme = intent.darkTheme || /data-theme="dark"/.test(params.existingCode);
       const titleFromPrev = params.existingCode.match(/<h1>([^<]+)<\/h1>/)?.[1];
       if (titleFromPrev) intent.title = titleFromPrev;
-      if (/todoList/.test(params.existingCode)) intent.archetype = 'todo-app';
+      if (/kanbanForm/.test(params.existingCode)) intent.archetype = 'kanban-app';
+      else if (/quizBody/.test(params.existingCode)) intent.archetype = 'quiz-app';
+      else if (/convertTemp/.test(params.existingCode)) intent.archetype = 'converter-app';
+      else if (/valForm/.test(params.existingCode)) intent.archetype = 'form-app';
+      else if (/todoList/.test(params.existingCode)) intent.archetype = 'todo-app';
       else if (/budgetForm/.test(params.existingCode)) intent.archetype = 'budget-tracker';
       else if (/noteForm/.test(params.existingCode)) intent.archetype = 'notes-app';
       else if (/crudForm/.test(params.existingCode)) intent.archetype = 'custom-crud-app';
+      intent.isModification = true;
+    }
+
+    // Dil dönüştürme isteği: mevcut koddan arketipi koruyup yeni dilde üret
+    if (
+      params.existingLanguage &&
+      params.existingLanguage !== intent.language &&
+      ['JavaScript', 'TypeScript', 'Python'].includes(intent.language)
+    ) {
+      if (/sepetOzetiHesapla|sepet_ozeti_hesapla/.test(params.existingCode)) intent.archetype = 'cart-pricing';
+      else if (/parolaOzetle|parola_ozetle/.test(params.existingCode)) intent.archetype = 'auth-utils';
+      else if (/anahtaraGoreGrupla|anahtara_gore_grupla/.test(params.existingCode)) intent.archetype = 'data-pipeline';
+      else if (/csvToJson|csv_to_json/.test(params.existingCode)) intent.archetype = 'csv-json';
+      else if (/gunFarkiHesapla|gun_farki/.test(params.existingCode)) intent.archetype = 'date-utils';
+      else if (/epostaGecerliMi|eposta_gecerli_mi/.test(params.existingCode)) intent.archetype = 'validator';
+      else if (/istatistikHesapla|istatistik_ozeti/.test(params.existingCode)) intent.archetype = 'stats-utils';
       intent.isModification = true;
     }
   }
@@ -966,6 +1464,22 @@ export function buildCodeLocally(params: {
       discountRate: intent.discountRate,
     };
     switch (intent.archetype) {
+      case 'kanban-app':
+        code = buildKanbanAppHtml(htmlOpts);
+        usageHint = '3 sütunlu Kanban panosunda kart ekleyip sütunlar arası taşıyabilir, arayabilir ve JSON indirebilirsiniz.';
+        break;
+      case 'quiz-app':
+        code = buildQuizAppHtml(htmlOpts);
+        usageHint = 'İlerleme çubuklu ve açıklamalı test uygulamasını Canlı Önizleme sekmesinde hemen çözebilirsiniz.';
+        break;
+      case 'converter-app':
+        code = buildConverterAppHtml(htmlOpts);
+        usageHint = 'Sıcaklık, uzunluk, ağırlık ve örnek kur dönüştürmelerini anlık yapabilirsiniz.';
+        break;
+      case 'form-app':
+        code = buildFormAppHtml(htmlOpts);
+        usageHint = 'Anlık e-posta, telefon ve şifre gücü göstergeli doğrulama formu hazır.';
+        break;
       case 'todo-app':
         code = buildTodoAppHtml(htmlOpts);
         usageHint = 'Canlı Önizleme sekmesinde görev ekleyip tamamlayabilir, filtreleyebilir ve indirebilirsiniz.';
@@ -988,7 +1502,7 @@ export function buildCodeLocally(params: {
         break;
       default:
         code = buildCustomCrudAppHtml(htmlOpts);
-        usageHint = `Tarif ettiğiniz alanlarla (${(intent.entities.length ? intent.entities : ['Ad', 'Kategori', 'Not']).join(', ')}) özel kayıt paneli oluşturuldu.`;
+        usageHint = `Tarif ettiğiniz alanlarla (${(intent.entities.length ? intent.entities : ['Ad', 'Kategori', 'Not']).join(', ')}) düzenleme, sıralama ve dışa aktarım destekli takip paneli oluşturuldu.`;
         break;
     }
   } else if (intent.language === 'JavaScript' || intent.language === 'TypeScript') {

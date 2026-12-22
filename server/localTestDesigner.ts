@@ -158,7 +158,40 @@ assert.ok(__el.textContent.includes("<script>"), "Metin textContent içinde kaç
     }
   }
 
-  // 5) Genel smoke / sözdizimi + çalışma testi (her zaman en az 1 gerçek test olsun)
+  // 5) Negatif dizi indeksi regresyon testi
+  if (rules.has('negative-array-index')) {
+    const lastFn = sigs.find((s) => /son|last|tail|bitis/i.test(s.name) && s.params.length >= 1);
+    if (lastFn) {
+      tests.push({
+        id: `T${tests.length + 1}`,
+        name: `${lastFn.name} — negatif indeks (.at) regresyon testi`,
+        kind: 'reproduction',
+        description: 'Son elemanın undefined yerine doğru değer döndüğünü doğrular.',
+        code: `assert.strictEqual(${lastFn.name}([10, 20, 30]), 30, "Son eleman 30 olmalı");
+assert.strictEqual(${lastFn.name}([]), undefined, "Boş dizi undefined dönmeli");`,
+        expectedBehavior: '[10, 20, 30] için 30, boş dizi için undefined dönmeli.',
+      });
+    }
+  }
+
+  // 6) Zayıf özet (md5/sha1) regresyon testi
+  if (rules.has('weak-crypto-hash')) {
+    const hashFn = sigs.find((s) => /hash|ozet|digest|imza/i.test(s.name) && s.params.length >= 1);
+    if (hashFn) {
+      tests.push({
+        id: `T${tests.length + 1}`,
+        name: `${hashFn.name} — SHA-256 özet uzunluğu güvenlik testi`,
+        kind: 'security',
+        description: 'Dönen özetin MD5/SHA-1 (32/40 hex) değil SHA-256 (64 hex karakter) olduğunu doğrular.',
+        code: `const __ozet = ${hashFn.name}("deneme");
+assert.strictEqual(typeof __ozet, "string", "Özet string olmalı");
+assert.strictEqual(__ozet.length, 64, "SHA-256 hex çıktısı 64 karakter olmalı (gelen: " + __ozet.length + ")");`,
+        expectedBehavior: '64 karakterlik SHA-256 hex özeti döndürmeli.',
+      });
+    }
+  }
+
+  // 7) Genel smoke / sözdizimi + çalışma testi (her zaman en az 1 gerçek test olsun)
   if (tests.length === 0) {
     tests.push({
       id: 'T1',

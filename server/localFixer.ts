@@ -332,6 +332,33 @@ function fixJsTsCode(
         }
         break;
       }
+      case 'negative-array-index': {
+        const next = orig.replace(/([a-zA-Z_$][\w$.]*)\[\s*(-\d+)\s*\]/g, '$1.at($2)');
+        if (next !== orig) {
+          trackedLines[idx] = next;
+          record(idx, f.id, 'Negatif indeks `arr[-n]` güvenli `arr.at(-n)` metoduna çevrildi.', 'JavaScript\'te `arr[-1]` her zaman `undefined` döndürür.');
+        }
+        break;
+      }
+      case 'parseint-missing-radix': {
+        const next = orig.replace(/\bparseInt\(\s*([^,)]+)\s*\)/g, 'parseInt($1, 10)');
+        if (next !== orig) {
+          trackedLines[idx] = next;
+          record(idx, f.id, '`parseInt(...)` çağrısına onluk taban (`10`) eklendi.', 'Öngörülebilir sayısal ayrıştırma sağlar.');
+        }
+        break;
+      }
+      case 'weak-crypto-hash': {
+        const next = orig.replace(
+          /(createHash\s*\(\s*["'])(md5|sha1)(["']\s*\))/gi,
+          '$1sha256$3'
+        );
+        if (next !== orig) {
+          trackedLines[idx] = next;
+          record(idx, f.id, 'Zayıf özet algoritması (`md5`/`sha1`) `sha256` ile değiştirildi.', 'Çakışma saldırılarına karşı daha güçlü özet algoritması sağlar.');
+        }
+        break;
+      }
       default:
         break;
     }
@@ -468,6 +495,19 @@ function fixPythonCode(
             f.id,
             `Sabit parola/anahtar \`os.environ.get("${envKey}", "")\` ile değiştirildi.`,
             'Gizli verilerin kaynak koda yazılmasını engeller.'
+          );
+        }
+        break;
+      }
+      case 'py-weak-hash': {
+        const next = orig.replace(/\bhashlib\.(md5|sha1)\s*\(/g, 'hashlib.sha256(');
+        if (next !== orig) {
+          lines[idx] = next;
+          record(
+            idx,
+            f.id,
+            '`hashlib.md5`/`sha1` çağrısı `hashlib.sha256` ile değiştirildi.',
+            'Çakışma saldırılarına karşı güvenli özet algoritması kullanılmasını sağlar.'
           );
         }
         break;

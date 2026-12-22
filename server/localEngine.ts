@@ -174,6 +174,71 @@ const RULE_KNOWLEDGE: Record<string, RuleKnowledge> = {
     impact: 'Okunabilirliği, test edilebilirliği ve hata ayıklama hızını belirgin şekilde düşürür.',
     fixHint: 'Erken dönüş (guard clause / early return) veya yardımcı fonksiyonlarla yapıyı düzleştirin.',
   },
+  'prototype-pollution': {
+    rootCause: '`__proto__` veya `constructor.prototype` üzerinde doğrudan yazma işlemi yapılıyor.',
+    impact: 'Uygulamadaki tüm JavaScript nesnelerinin prototip zinciri kirlenebilir; yetki aşımı veya hizmet reddi (DoS) doğar.',
+    fixHint: 'Prototip anahtarlarını (`__proto__`, `constructor`, `prototype`) engelleyin veya anahtar-değer eşlemesi için `Map` / `Object.create(null)` kullanın.',
+  },
+  'command-injection-exec': {
+    rootCause: 'Dinamik metin/şablon ifadesi doğrudan işletim sistemi kabuğunu açan `exec`/`execSync` çağrısına veriliyor.',
+    impact: 'Saldırgan `; rm -rf` veya `&& cat /etc/passwd` gibi karakterlerle uzaktan keyfi komut çalıştırabilir (RCE).',
+    fixHint: 'Kabuk kullanmayan `execFile(cmd, [arg1, arg2])` veya `spawn(cmd, args, { shell: false })` yapısını kullanın.',
+  },
+  'path-traversal': {
+    rootCause: 'İstekten gelen (`req.query` / `req.params` / `req.body`) doğrulanmamış dosya yolu doğrudan `fs` işlemine aktarılıyor.',
+    impact: 'Saldırgan `../../etc/passwd` gibi yollarla izin verilen klasör dışındaki hassas dosyaları okuyabilir veya silebilir.',
+    fixHint: '`path.basename()` ve `path.resolve()` sonrası yolun izin verilen kök dizinle (`resolved.startsWith(baseDir + path.sep)`) başladığını doğrulayın.',
+  },
+  'weak-crypto-hash': {
+    rootCause: 'Kriptografik olarak kırılmış `md5` veya `sha1` özet algoritması kullanılıyor.',
+    impact: 'Çakışma (collision) saldırılarıyla sahte özetler üretilebilir; parola saklamada gökkuşağı tablosu ve kaba kuvvet saldırılarına açıktır.',
+    fixHint: 'Veri bütünlüğü için `sha256`, parola saklama için `crypto.scryptSync` + rastgele tuz (salt) veya `argon2` kullanın.',
+  },
+  'math-random-security': {
+    rootCause: 'Token, parola, OTP veya oturum anahtarı gibi güvenlik bağlamında kriptografik olmayan `Math.random()` kullanılmış.',
+    impact: 'Sözde rastgele üreteç çıktısı tahmin edilebilir olduğu için oturum veya doğrulama kodları ele geçirilebilir.',
+    fixHint: 'Güvenlik amaçlı rastgelelik için `crypto.randomBytes()` veya `crypto.randomUUID()` kullanın.',
+  },
+  'redos-risk': {
+    rootCause: 'Düzenli ifade içinde iç içe niceleyiciler (ör. `(a+)+`, `(.*)*`) bulunuyor.',
+    impact: 'Özel hazırlanmış uzun bir girdi düzenli ifade motorunu felç edip tek iş parçacıklı Node.js sürecini kilitleyebilir (ReDoS).',
+    fixHint: 'İç içe niceleyicileri düzleştirin, girdi uzunluğunu sınırlayın veya düz string metotlarını tercih edin.',
+  },
+  'array-sort-lexicographic': {
+    rootCause: '`Array.prototype.sort()` argümansız çağrıldığında elemanları UTF-16 metin olarak sıralar.',
+    impact: 'Sayı dizilerinde `[10, 2, 1]` sırası `[1, 10, 2]` olur ve ciddi sıralama/medyan hatalarına yol açar.',
+    fixHint: 'Sayılar için `.sort((a, b) => a - b)`, metinler için `.sort((a, b) => a.localeCompare(b, "tr"))` geçin.',
+  },
+  'negative-array-index': {
+    rootCause: 'JavaScript dizilerinde `arr[-1]` Python\'daki gibi sondan eleman getirmez; `-1` adlı bir özellik arar.',
+    impact: 'Her zaman `undefined` döner ve takip eden işlemlerde `NaN` veya `TypeError` üretir.',
+    fixHint: 'Sondan indeksleme için modern `.at(-1)` metodunu veya `arr[arr.length - 1]` ifadesini kullanın.',
+  },
+  'parseint-missing-radix': {
+    rootCause: '`parseInt()` çağrısında ikinci argüman (taban/radix) açıkça belirtilmemiş.',
+    impact: 'Kodun niyetini belirsizleştirir ve eski/özel önekli dizilerde (`0x...` vb.) beklenmedik taban yorumlamasına yol açabilir.',
+    fixHint: 'Onluk taban için `parseInt(deger, 10)` veya katı sayı dönüşümü için `Number(deger)` kullanın.',
+  },
+  'constant-condition': {
+    rootCause: '`if (true)` veya `if (false)` gibi sonucu çalışma zamanında hiç değişmeyen sabit bir koşul kullanılmış.',
+    impact: 'Diğer dal ulaşılamayan ölü koda dönüşür ve genellikle unutulmuş bir hata ayıklama (debug) bayrağını gösterir.',
+    fixHint: 'Sabit testi gerçek bir koşul ifadesiyle değiştirin veya ulaşılamayan dalı kaldırın.',
+  },
+  'duplicate-switch-case': {
+    rootCause: 'Aynı `switch` bloğu içinde birebir aynı `case` değeri birden fazla kez yazılmış.',
+    impact: 'İkinci `case` dalına yürütme hiçbir zaman ulaşamaz ve iş mantığı sessizce devre dışı kalır.',
+    fixHint: 'Tekrarlanan `case` değerini kaldırın veya doğru değerle güncelleyin.',
+  },
+  'missing-break-switch': {
+    rootCause: 'Dolu bir `case` bloğu `break`, `return` veya `throw` ile sonlandırılmamış.',
+    impact: 'JavaScript fall-through davranışı nedeniyle yürütme bir sonraki `case` dalına sızarak istenmeyen sonuçlar üretir.',
+    fixHint: 'Her `case` dalının sonuna açıkça `break;` (veya `return`) ekleyin.',
+  },
+  'nested-array-lookup-perf': {
+    rootCause: 'Döngü içinde doğrusal dizi araması (`.includes()` / `.indexOf()` / `.find()`) yapılıyor.',
+    impact: 'Toplam zaman karmaşıklığı O(n²) olur; büyük veri kümelerinde (10.000+ eleman) uygulama belirgin şekilde yavaşlar veya donar.',
+    fixHint: 'Döngü öncesinde arama listesini `new Set(liste)` veya `new Map(...)` yapısına çevirerek O(1) arama elde edin.',
+  },
   // Python kuralları
   'py-mutable-default': {
     rootCause: 'Python varsayılan argümanları (`sepet=[]`, `veri={}`) fonksiyon tanımlandığında YALNIZCA BİR KEZ oluşturulur ve tüm çağrılar arasında paylaşılır.',
@@ -239,6 +304,26 @@ const RULE_KNOWLEDGE: Record<string, RuleKnowledge> = {
     rootCause: 'İçe aktarılan modül kod içinde hiç kullanılmıyor.',
     impact: 'Başlangıç yükünü artırır ve kodun bağımlılık haritasını kirletir.',
     fixHint: 'Kullanılmayan `import` satırını kaldırın.',
+  },
+  'py-weak-hash': {
+    rootCause: 'Python `hashlib.md5` veya `hashlib.sha1` gibi kriptografik olarak kırılmış bir özet fonksiyonu çağrılıyor.',
+    impact: 'Çakışma ve kaba kuvvet saldırılarına açıktır; parola saklamak için uygun değildir.',
+    fixHint: 'Özet için `hashlib.sha256`, parola için `hashlib.pbkdf2_hmac` / `scrypt` kullanın.',
+  },
+  'py-pickle-unsafe': {
+    rootCause: 'Güvensiz deserializasyon (`pickle.load(s)` veya `SafeLoader` olmayan `yaml.load`) kullanılmış.',
+    impact: 'Güvenilmeyen veri okunurken saldırgan tarafından rastgele Python kodu çalıştırılabilir (RCE).',
+    fixHint: 'Veri aktarımı için `json.loads()` veya YAML için `yaml.safe_load()` kullanın.',
+  },
+  'py-assert-security': {
+    rootCause: 'Yetki, parola veya rol kontrolü `assert` ifadesine bırakılmış.',
+    impact: 'Python `-O` (optimize) bayrağıyla çalıştırıldığında tüm `assert` kontrolleri atlanır ve güvenlik bariyeri tamamen kalkar.',
+    fixHint: '`assert` yerine açık `if not ...: raise PermissionError(...)` kullanın.',
+  },
+  'py-open-without-with': {
+    rootCause: '`open()` çağrısı bağlam yöneticisi (`with`) olmadan yapılmış.',
+    impact: 'Dosya okuma/yazma sırasında istisna çıkarsa `close()` çalışmaz ve dosya tanıtıcısı (resource leak) açık kalır.',
+    fixHint: '`with open(yol, "r", encoding="utf-8") as f:` yapısını kullanın.',
   },
   // SQL kuralları
   'sql-select-star': {
@@ -436,6 +521,38 @@ function buildCausalChains(findings: RootCauseFinding[]): string[] {
   if (sqlGroupBy.length > 0 && sqlOrderBy.length > 0) {
     chains.push(
       `${sqlGroupBy[0].id} (eksik GROUP BY) + ${sqlOrderBy[0].id} (gruplanmamış ORDER BY) → sorgu katı SQL motorlarında yürütme öncesi reddedilir.`
+    );
+  }
+
+  const cmdInj = byRule((f) => /komut enjeksiyon|os\.system/i.test(f.title));
+  const protoPol = byRule((f) => /prototip kirliliği/i.test(f.title));
+  const weakCrypto = byRule((f) => /zayıf (kriptografik )?özet|math\.random/i.test(f.title));
+  const switchBug = byRule((f) => /eksik `break`|tekrarlanan `case`/i.test(f.title));
+  const perfLookup = byRule((f) => /O\(n²\)/i.test(f.title));
+
+  if (cmdInj.length > 0) {
+    chains.push(
+      `${cmdInj[0].id} (Satır ${cmdInj[0].line}) → doğrulanmamış girdi işletim sistemi kabuğuna iletilir → uzaktan kod çalıştırma (RCE) riski.`
+    );
+  }
+  if (protoPol.length > 0) {
+    chains.push(
+      `${protoPol[0].id} (Satır ${protoPol[0].line}) → Object.prototype bozulur → uygulamadaki tüm nesne özellik kontrolleri aşılabilir.`
+    );
+  }
+  if (weakCrypto.length > 0) {
+    chains.push(
+      `${weakCrypto[0].id} (Satır ${weakCrypto[0].line}) → zayıf kriptografi/tahmin edilebilir rastgelelik → kimlik doğrulama ve özet bütünlüğü risk altında.`
+    );
+  }
+  if (switchBug.length > 0) {
+    chains.push(
+      `${switchBug[0].id} (Satır ${switchBug[0].line}) → switch kontrol akışı hatalı dallanır ve yanlış iş kuralı çalışır.`
+    );
+  }
+  if (perfLookup.length > 0) {
+    chains.push(
+      `${perfLookup[0].id} (Satır ${perfLookup[0].line}) → girdi büyüdükçe O(n²) tarama süresi katlanarak artar.`
     );
   }
 

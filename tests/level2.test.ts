@@ -414,3 +414,208 @@ test('22. Yerel inşa motoru SQL şeması ve GROUP BY uyumlu sorgular üretir; Z
   assert.equal(a1.findings.some((f) => f.ruleId === 'sql-null-equality'), false);
   assert.equal(BuildRequestSchema.safeParse({ prompt: 'a' }).success, false);
 });
+
+test('23. Yeni JS/TS AST kuralları (güvenlik, mantık, performans) düşük yanlış pozitif ile tespit edilir', async () => {
+  const code = `
+import { exec } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+
+function riskli(req, arr, secim, diger) {
+  const target = {};
+  target.__proto__.polluted = true;
+  exec("ls " + req.query.dir);
+  fs.readFile(req.query.file, () => {});
+  const weak = crypto.createHash("md5").update("x").digest("hex");
+  const sessionToken = String(Math.random());
+  const badRe = /(a+)+$/;
+  const son = arr[-1];
+  const sayi = parseInt("42");
+  arr.sort();
+  if (true) { console.log(weak, sessionToken, badRe, son, sayi); }
+  for (let i = 0; i < arr.length; i++) {
+    if (diger.includes(arr[i])) {
+      console.log(i);
+    }
+  }
+  switch (secim) {
+    case 1:
+      console.log("bir");
+    case 1:
+      console.log("tekrar");
+      break;
+    default:
+      break;
+  }
+  return target;
+}
+`;
+  const a1 = await runA1StaticDiscovery(code, 'JavaScript');
+  const rules = new Set(a1.findings.map((f) => f.ruleId));
+  for (const expected of [
+    'prototype-pollution',
+    'command-injection-exec',
+    'path-traversal',
+    'weak-crypto-hash',
+    'math-random-security',
+    'redos-risk',
+    'negative-array-index',
+    'parseint-missing-radix',
+    'array-sort-lexicographic',
+    'constant-condition',
+    'nested-array-lookup-perf',
+    'duplicate-switch-case',
+    'missing-break-switch',
+  ]) {
+    assert.ok(rules.has(expected), `Beklenen A1 kuralı eksik: ${expected} (bulunan: ${[...rules].join(', ')})`);
+  }
+});
+
+test('24. Yeni Python AST kuralları (weak hash, pickle, yaml, assert, open without with) yakalanır', async () => {
+  const pyCode = `
+import hashlib
+import pickle
+import yaml
+
+def yukle(yol, veri, is_admin):
+    f = open(yol, "r")
+    h = hashlib.md5(veri.encode()).hexdigest()
+    obj = pickle.loads(veri.encode())
+    cfg = yaml.load(veri)
+    assert is_admin == True
+    return f, h, obj, cfg
+`;
+  const a1 = await runA1StaticDiscovery(pyCode, 'Python');
+  const rules = new Set(a1.findings.map((f) => f.ruleId));
+  for (const expected of [
+    'py-open-without-with',
+    'py-weak-hash',
+    'py-pickle-unsafe',
+    'py-assert-security',
+  ]) {
+    assert.ok(rules.has(expected), `Beklenen Python kuralı eksik: ${expected} (bulunan: ${[...rules].join(', ')})`);
+  }
+});
+
+test('25. Yerel A3/A4/A5/A6 hattı negatif indeks, parseInt radix ve zayıf hash hatalarını otomatik düzeltip doğrular', async () => {
+  const buggy = `import { createHash } from "node:crypto";
+
+function sonEleman(dizi) {
+  return dizi[-1];
+}
+
+function hashOzet(metin) {
+  return createHash("md5").update(String(metin)).digest("hex");
+}
+
+function sayiCevir(s) {
+  return parseInt(s);
+}
+`;
+  const a1 = await runA1StaticDiscovery(buggy, 'JavaScript');
+  const a2 = runLocalA2RootCause(buggy, a1, 'all');
+  const report = await runLevel2Pipeline({
+    code: buggy,
+    languageHint: 'JavaScript',
+    focus: 'all',
+    engineMode: 'local',
+  });
+  assert.ok(a2.findings.length >= 3);
+  assert.ok(report.fixedCode.includes('dizi.at(-1)'));
+  assert.ok(report.fixedCode.includes('createHash("sha256")'));
+  assert.ok(report.fixedCode.includes('parseInt(s, 10)'));
+  assert.equal(report.auditorReview?.approved, true, report.auditorReview?.verdictSummary);
+  assert.equal(report.execution.executed, true);
+  assert.equal(report.execution.fixedFailed, 0);
+});
+
+test('26. Yeni HTML uygulamaları (Kanban, Quiz, Dönüştürücü, Form, yükseltilmiş CRUD) sıfır A1 bulgusuyla üretilir', async () => {
+  const prompts = [
+    'Koyu temalı 3 sütunlu Kanban görev panosu yap, arama ve JSON indirme olsun.',
+    'İlerleme çubuklu quiz bilgi testi uygulaması yap.',
+    'Uzunluk, ağırlık ve sıcaklık birim dönüştürücü uygulaması yap.',
+    'E-posta, telefon ve şifre gücü göstergeli doğrulamalı kayıt formu yap.',
+    'Kitaplık takip paneli yap; alanları: Kitap Adı, Yazar, Sayfa. CSV indirme olsun.',
+  ];
+  for (const prompt of prompts) {
+    const built = buildCodeLocally({ prompt, targetLanguage: 'HTML' });
+    assert.equal(built.language, 'HTML');
+    const scriptMatch = built.code.match(/<script>([\s\S]*?)<\/script>/i);
+    assert.ok(scriptMatch, `script etiketi bulunamadı: ${prompt}`);
+    const a1 = await runA1StaticDiscovery(scriptMatch[1], 'JavaScript');
+    assert.equal(a1.metrics.hasSyntaxError, false, `Sözdizimi hatası: ${prompt}`);
+    assert.equal(
+      a1.findings.length,
+      0,
+      `Beklenmeyen A1 bulgusu (${prompt}): ${a1.findings.map((f) => `${f.ruleId}@${f.line}`).join(', ')}`
+    );
+  }
+  const crud = buildCodeLocally({
+    prompt: 'Ürün takip paneli yap; alanları: Ürün, Fiyat. CSV olsun.',
+    targetLanguage: 'HTML',
+  });
+  assert.ok(crud.code.includes('Düzenle'));
+  assert.ok(crud.code.includes('sort-btn'));
+  assert.ok(crud.code.includes('jsonBtn'));
+});
+
+test('27. Yeni JS/TS/Python arketipleri (auth-utils, csv-json, data-pipeline, date-utils) sıfır bulguyla derlenir ve çalışır', async () => {
+  const cases = [
+    'Node.js ile scrypt parola hash ve token üretme modülü yaz.',
+    'JavaScript ile CSV ve JSON dönüştürücü fonksiyonları yaz.',
+    'TypeScript ile anahtara göre gruplama, tekilleştirme ve sayfalama pipeline modülü yaz.',
+    'JavaScript ile tarih farkı, iş günü ekleme ve yaş hesaplama modülü yaz.',
+    'Python ile scrypt veya pbkdf2 parola hash ve token modülü yaz.',
+    'Python ile CSV ve JSON dönüştürücü modülü yaz.',
+    'Python ile anahtara göre gruplama ve sayfalama pipeline modülü yaz.',
+  ];
+
+  for (const prompt of cases) {
+    const built = buildCodeLocally({ prompt, targetLanguage: 'auto' });
+    const a1 = await runA1StaticDiscovery(built.code, built.language);
+    assert.equal(a1.metrics.hasSyntaxError, false, `Syntax hatası: ${prompt}`);
+    assert.equal(a1.metrics.hasTypeError, false, `TypeScript hatası: ${prompt}`);
+    assert.equal(
+      a1.findings.length,
+      0,
+      `Beklenmeyen A1 bulgusu (${prompt}): ${a1.findings.map((f) => `${f.ruleId}@${f.line}`).join(', ')}`
+    );
+    const run = await executeInIsolatedSandbox({
+      code: built.code,
+      language: built.language as 'JavaScript' | 'TypeScript' | 'Python',
+      timeoutMs: 3000,
+    });
+    assert.equal(run.ok, true, `Sandbox hatası (${prompt}): ${run.stderr}`);
+  }
+});
+
+test('28. İlişkisel 2 tablolu SQL şeması ve iteratif dil/şifre dönüşümleri çalışır', async () => {
+  const sql = buildCodeLocally({
+    prompt: 'SQL ile müşteri ve sipariş tablolarını Foreign Key ve JOIN ile oluştur.',
+    targetLanguage: 'SQL',
+  });
+  assert.ok(sql.code.includes('REFERENCES musteriler(id)'));
+  assert.ok(sql.code.includes('LEFT JOIN siparisler'));
+  assert.ok(sql.code.includes('COALESCE('));
+  const a1Sql = await runA1StaticDiscovery(sql.code, 'SQL');
+  assert.equal(a1Sql.findings.length, 0, a1Sql.findings.map((f) => f.ruleId).join(', '));
+
+  const jsAuth = buildCodeLocally({
+    prompt: 'JavaScript ile parola hash ve token üretme modülü yaz.',
+  });
+  const updatedPw = buildCodeLocally({
+    prompt: 'Şifre min 14 karakter yap',
+    existingCode: jsAuth.code,
+    existingLanguage: 'JavaScript',
+  });
+  assert.ok(updatedPw.code.includes('14'));
+
+  const convertedPy = buildCodeLocally({
+    prompt: "Bunu Python'a çevir",
+    existingCode: jsAuth.code,
+    existingLanguage: 'JavaScript',
+  });
+  assert.equal(convertedPy.language, 'Python');
+  assert.ok(convertedPy.code.includes('pbkdf2_hmac'));
+});
+

@@ -706,6 +706,7 @@ export function buildCustomCrudAppHtml(opts: HtmlBuildOptions): string {
 
   const hasSearch = opts.features.has('search') || fields.length >= 2;
   const hasCsv = opts.features.has('exportCsv');
+  const hasJson = opts.features.has('exportJson') || hasCsv;
 
   const inputsHtml = fieldDefs
     .map(
@@ -714,18 +715,25 @@ export function buildCustomCrudAppHtml(opts: HtmlBuildOptions): string {
     )
     .join('\n');
 
-  const headersHtml = fieldDefs.map((f) => `<th>${escapeHtml(f.label)}</th>`).join('') + '<th></th>';
+  const headersHtml =
+    fieldDefs
+      .map(
+        (f) =>
+          `<th><button type="button" class="ghost sort-btn" data-key="${f.key}" style="padding:3px 7px;font-size:12px">${escapeHtml(f.label)} ↕</button></th>`
+      )
+      .join('') + '<th>İşlem</th>';
 
   const body = `    <div class="card">
       <h1>${escapeHtml(opts.title)}</h1>
-      <p class="sub">Doğal dille tarif ettiğiniz alanlara göre otomatik inşa edilmiş kayıt ve takip paneli.</p>
+      <p class="sub">Kayıt ekleme, düzenleme, sıralama, arama ve güvenli dışa aktarım destekli takip paneli.</p>
       <div class="stats">
         <div class="stat"><div class="stat-label">Toplam Kayıt</div><div id="countTotal" class="stat-val">0</div></div>
         <div class="stat"><div class="stat-label">Alan Sayısı</div><div class="stat-val">${fieldDefs.length}</div></div>
       </div>
       <form id="crudForm" class="grid">
 ${inputsHtml}
-        <button type="submit">Kayıt Ekle</button>
+        <button id="submitBtn" type="submit">Kayıt Ekle</button>
+        <button id="cancelEditBtn" type="button" class="ghost" style="display:none">İptal</button>
       </form>
       <div id="formMsg" class="msg"></div>
     </div>
@@ -735,6 +743,7 @@ ${inputsHtml}
         <div class="row">
           ${hasSearch ? '<input id="searchInput" type="search" placeholder="Kayıtlarda ara..." style="width:190px" />' : ''}
           ${hasCsv ? '<button type="button" id="csvBtn" class="ghost">CSV İndir</button>' : ''}
+          ${hasJson ? '<button type="button" id="jsonBtn" class="ghost">JSON İndir</button>' : ''}
         </div>
       </div>
       <div style="overflow-x:auto">
@@ -748,15 +757,25 @@ ${inputsHtml}
   const script = `const FIELDS = ${JSON.stringify(fieldDefs)};
 const STORAGE_KEY = "yerel_panel_${fieldDefs.map((f) => f.key).join('_')}_v1";
 let rows = [];
+let editingId = null;
+let sortKey = "";
+let sortAsc = true;
 try {
   const raw = localStorage.getItem(STORAGE_KEY);
   if (raw) rows = JSON.parse(raw);
 } catch (err) {
+  console.warn("Yerel veri okunamadı:", err);
   rows = [];
 }
 
 function save() {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(rows)); } catch (err) { console.warn("Yerel depolama kullanılamıyor:", err); }
+}
+
+function safeCsvCell(value) {
+  const text = String(value ?? "");
+  const guarded = /^[=+\\-@]/.test(text) ? "'" + text : text;
+  return '"' + guarded.replace(/"/g, '""') + '"';
 }
 
 function render() {
@@ -766,7 +785,19 @@ function render() {
   const tbody = document.getElementById("tableBody");
   tbody.replaceChildren();
 
-  const filtered = rows.filter((r) => !q || FIELDS.some((f) => String(r[f.key] || "").toLocaleLowerCase("tr-TR").includes(q)));
+  let filtered = rows.filter((r) => !q || FIELDS.some((f) => String(r[f.key] || "").toLocaleLowerCase("tr-TR").includes(q)));
+  if (sortKey) {
+    const field = FIELDS.find((f) => f.key === sortKey);
+    filtered = filtered.slice().sort((a, b) => {
+      const av = String(a[sortKey] ?? "");
+      const bv = String(b[sortKey] ?? "");
+      const cmp = field && field.inputType === "number"
+        ? Number(av || 0) - Number(bv || 0)
+        : av.localeCompare(bv, "tr-TR");
+      return sortAsc ? cmp : -cmp;
+    });
+  }
+
   if (filtered.length === 0) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
@@ -787,25 +818,66 @@ function render() {
     }
     const actTd = document.createElement("td");
     actTd.style.textAlign = "right";
+    actTd.style.whiteSpace = "nowrap";
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "ghost";
+    editBtn.style.padding = "5px 9px";
+    editBtn.style.fontSize = "12px";
+    editBtn.style.marginRight = "6px";
+    editBtn.textContent = "Düzenle";
+    editBtn.addEventListener("click", () => {
+      editingId = r.id;
+      for (const f of FIELDS) {
+        document.getElementById(f.key).value = String(r[f.key] ?? "");
+      }
+      document.getElementById("submitBtn").textContent = "Güncelle";
+      document.getElementById("cancelEditBtn").style.display = "inline-block";
+    });
+
     const del = document.createElement("button");
     del.type = "button";
     del.className = "danger";
     del.textContent = "Sil";
     del.addEventListener("click", () => {
       rows = rows.filter((x) => x.id !== r.id);
+      if (editingId === r.id) {
+        editingId = null;
+        document.getElementById("crudForm").reset();
+        document.getElementById("submitBtn").textContent = "Kayıt Ekle";
+        document.getElementById("cancelEditBtn").style.display = "none";
+      }
       save();
       render();
     });
+    actTd.appendChild(editBtn);
     actTd.appendChild(del);
     tr.appendChild(actTd);
     tbody.appendChild(tr);
   }
 }
 
+document.getElementById("cancelEditBtn").addEventListener("click", () => {
+  editingId = null;
+  document.getElementById("crudForm").reset();
+  document.getElementById("submitBtn").textContent = "Kayıt Ekle";
+  document.getElementById("cancelEditBtn").style.display = "none";
+});
+
+for (const btn of document.querySelectorAll(".sort-btn")) {
+  btn.addEventListener("click", () => {
+    const key = btn.getAttribute("data-key") || "";
+    if (sortKey === key) sortAsc = !sortAsc;
+    else { sortKey = key; sortAsc = true; }
+    render();
+  });
+}
+
 document.getElementById("crudForm").addEventListener("submit", (e) => {
   e.preventDefault();
   const msg = document.getElementById("formMsg");
-  const entry = { id: Date.now() };
+  const entry = { id: editingId !== null ? editingId : Date.now() };
   for (const f of FIELDS) {
     const val = document.getElementById(f.key).value.trim();
     if (!val) {
@@ -820,25 +892,619 @@ document.getElementById("crudForm").addEventListener("submit", (e) => {
     }
     entry[f.key] = val;
   }
-  rows.unshift(entry);
+  if (editingId !== null) {
+    rows = rows.map((x) => (x.id === editingId ? entry : x));
+    editingId = null;
+    document.getElementById("submitBtn").textContent = "Kayıt Ekle";
+    document.getElementById("cancelEditBtn").style.display = "none";
+    msg.className = "msg ok";
+    msg.textContent = "Kayıt güncellendi.";
+  } else {
+    rows.unshift(entry);
+    msg.className = "msg ok";
+    msg.textContent = "Kayıt başarıyla eklendi.";
+  }
   e.target.reset();
-  msg.className = "msg ok";
-  msg.textContent = "Kayıt başarıyla eklendi.";
   save();
   render();
 });
 
 ${hasSearch ? `document.getElementById("searchInput").addEventListener("input", render);` : ''}
 ${hasCsv ? `document.getElementById("csvBtn").addEventListener("click", () => {
-  const header = FIELDS.map((f) => '"' + f.label.replace(/"/g, '""') + '"').join(",");
-  const lines = rows.map((r) => FIELDS.map((f) => '"' + String(r[f.key] || "").replace(/"/g, '""') + '"').join(","));
+  const header = FIELDS.map((f) => safeCsvCell(f.label)).join(",");
+  const lines = rows.map((r) => FIELDS.map((f) => safeCsvCell(r[f.key])).join(","));
   const blob = new Blob([[header].concat(lines).join("\\n")], { type: "text/csv;charset=utf-8" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = "kayitlar.csv";
   a.click();
 });` : ''}
+${hasJson ? `document.getElementById("jsonBtn").addEventListener("click", () => {
+  const blob = new Blob([JSON.stringify(rows, null, 2)], { type: "application/json;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "kayitlar.json";
+  a.click();
+});` : ''}
 render();`;
 
   return wrapHtml(opts.title, opts.darkTheme, body, script);
 }
+
+export function buildKanbanAppHtml(opts: HtmlBuildOptions): string {
+  const hasSearch = opts.features.has('search') || true;
+  const hasJson = opts.features.has('exportJson') || opts.features.has('exportCsv') || true;
+
+  const body = `    <div class="card">
+      <h1>${escapeHtml(opts.title)}</h1>
+      <p class="sub">Görevleri Yapılacaklar, Devam Ediyor ve Tamamlandı sütunları arasında taşıyın.</p>
+      <form id="kanbanForm" class="row">
+        <input id="taskTitle" type="text" placeholder="Yeni kart başlığı..." required style="flex:1; min-width:180px" />
+        <select id="taskPrio" style="width:120px">
+          <option value="Normal">Normal</option>
+          <option value="Yüksek">Yüksek</option>
+          <option value="Düşük">Düşük</option>
+        </select>
+        <button type="submit">Kart Ekle</button>
+      </form>
+      <div class="row" style="margin-top:12px; justify-content:space-between">
+        ${hasSearch ? '<input id="searchInput" type="search" placeholder="Kartlarda ara..." style="width:220px" />' : '<span></span>'}
+        <div class="row">
+          <span id="summaryText" class="meta">0 kart</span>
+          ${hasJson ? '<button type="button" id="jsonBtn" class="ghost">JSON İndir</button>' : ''}
+        </div>
+      </div>
+    </div>
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px">
+      <div class="card" style="margin:0">
+        <strong style="display:block; margin-bottom:10px">Yapılacaklar (<span id="cntTodo">0</span>)</strong>
+        <div id="colTodo"></div>
+      </div>
+      <div class="card" style="margin:0">
+        <strong style="display:block; margin-bottom:10px">Devam Ediyor (<span id="cntDoing">0</span>)</strong>
+        <div id="colDoing"></div>
+      </div>
+      <div class="card" style="margin:0">
+        <strong style="display:block; margin-bottom:10px">Tamamlandı (<span id="cntDone">0</span>)</strong>
+        <div id="colDone"></div>
+      </div>
+    </div>`;
+
+  const script = `const STORAGE_KEY = "yerel_kanban_v1";
+const COLUMNS = ["todo", "doing", "done"];
+let cards = [
+  { id: 1, title: "Örnek analiz görevini incele", priority: "Yüksek", col: "todo" },
+  { id: 2, title: "Arayüz testlerini hazırla", priority: "Normal", col: "doing" },
+  { id: 3, title: "İlk sürümü doğrula", priority: "Düşük", col: "done" }
+];
+try {
+  const saved = localStorage.getItem(STORAGE_KEY);
+  if (saved) cards = JSON.parse(saved);
+} catch (err) {
+  console.warn("Kanban verisi okunamadı:", err);
+}
+
+function save() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(cards)); } catch (err) { console.warn("Yerel depolama kullanılamıyor:", err); }
+}
+
+function moveCard(cardId, delta) {
+  cards = cards.map((c) => {
+    if (c.id !== cardId) return c;
+    const idx = COLUMNS.indexOf(c.col);
+    const nextIdx = Math.max(0, Math.min(COLUMNS.length - 1, idx + delta));
+    return { id: c.id, title: c.title, priority: c.priority, col: COLUMNS[nextIdx] };
+  });
+  save();
+  render();
+}
+
+function renderColumn(colId, containerId, countId, list) {
+  const box = document.getElementById(containerId);
+  box.replaceChildren();
+  document.getElementById(countId).textContent = String(list.length);
+
+  if (list.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "Kart yok";
+    box.appendChild(empty);
+    return;
+  }
+
+  const colIdx = COLUMNS.indexOf(colId);
+  for (const c of list) {
+    const card = document.createElement("div");
+    card.style.border = "1px solid var(--border)";
+    card.style.borderRadius = "10px";
+    card.style.padding = "10px";
+    card.style.marginBottom = "8px";
+    card.style.background = "var(--input)";
+
+    const title = document.createElement("div");
+    title.style.fontWeight = "600";
+    title.style.fontSize = "13px";
+    title.textContent = c.title;
+
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent = "Öncelik: " + c.priority;
+
+    const acts = document.createElement("div");
+    acts.className = "row";
+    acts.style.marginTop = "8px";
+    acts.style.gap = "6px";
+
+    if (colIdx > 0) {
+      const prevBtn = document.createElement("button");
+      prevBtn.type = "button";
+      prevBtn.className = "ghost";
+      prevBtn.style.padding = "4px 8px";
+      prevBtn.style.fontSize = "11px";
+      prevBtn.textContent = "← Geri";
+      prevBtn.addEventListener("click", () => moveCard(c.id, -1));
+      acts.appendChild(prevBtn);
+    }
+
+    if (colIdx < COLUMNS.length - 1) {
+      const nextBtn = document.createElement("button");
+      nextBtn.type = "button";
+      nextBtn.style.padding = "4px 8px";
+      nextBtn.style.fontSize = "11px";
+      nextBtn.textContent = "İleri →";
+      nextBtn.addEventListener("click", () => moveCard(c.id, 1));
+      acts.appendChild(nextBtn);
+    }
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "danger";
+    delBtn.textContent = "Sil";
+    delBtn.addEventListener("click", () => {
+      cards = cards.filter((x) => x.id !== c.id);
+      save();
+      render();
+    });
+    acts.appendChild(delBtn);
+
+    card.appendChild(title);
+    card.appendChild(meta);
+    card.appendChild(acts);
+    box.appendChild(card);
+  }
+}
+
+function render() {
+  const searchEl = document.getElementById("searchInput");
+  const q = searchEl ? searchEl.value.trim().toLocaleLowerCase("tr-TR") : "";
+  const visible = cards.filter((c) => !q || c.title.toLocaleLowerCase("tr-TR").includes(q));
+  document.getElementById("summaryText").textContent = String(visible.length) + " kart";
+  renderColumn("todo", "colTodo", "cntTodo", visible.filter((c) => c.col === "todo"));
+  renderColumn("doing", "colDoing", "cntDoing", visible.filter((c) => c.col === "doing"));
+  renderColumn("done", "colDone", "cntDone", visible.filter((c) => c.col === "done"));
+}
+
+document.getElementById("kanbanForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const titleEl = document.getElementById("taskTitle");
+  const prioEl = document.getElementById("taskPrio");
+  const text = titleEl.value.trim();
+  if (!text) return;
+  cards.unshift({ id: Date.now(), title: text, priority: prioEl.value, col: "todo" });
+  titleEl.value = "";
+  save();
+  render();
+});
+
+${hasSearch ? `document.getElementById("searchInput").addEventListener("input", render);` : ''}
+${hasJson ? `document.getElementById("jsonBtn").addEventListener("click", () => {
+  const blob = new Blob([JSON.stringify(cards, null, 2)], { type: "application/json;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "kanban.json";
+  a.click();
+});` : ''}
+render();`;
+
+  return wrapHtml(opts.title, opts.darkTheme, body, script);
+}
+
+export function buildQuizAppHtml(opts: HtmlBuildOptions): string {
+  const body = `    <div class="card">
+      <h1>${escapeHtml(opts.title)}</h1>
+      <p class="sub">İlerleme çubuklu, açıklamalı ve skor hesaplamalı çoktan seçmeli test uygulaması.</p>
+      <div style="height:8px; background:var(--border); border-radius:999px; overflow:hidden; margin-bottom:16px">
+        <div id="progressBar" style="height:100%; width:0%; background:var(--accent); transition:width 200ms"></div>
+      </div>
+      <div id="quizBody"></div>
+    </div>`;
+
+  const script = `const QUESTIONS = [
+  {
+    q: "JavaScript'te NaN değerini doğru kontrol eden yöntem hangisidir?",
+    options: ["x === NaN", "Number.isNaN(x)", "typeof x === 'nan'", "x == undefined"],
+    answer: 1,
+    info: "IEEE 754 standardına göre NaN === NaN her zaman false döner; Number.isNaN(x) kullanılmalıdır."
+  },
+  {
+    q: "Python'da varsayılan liste argümanı (def f(x=[]):) neden hataya yol açar?",
+    options: ["Sözdizimi hatası verir", "Tüm çağrılar aynı liste nesnesini paylaşır", "Listeler değiştirilemez", "Bellegi her çağrıda siler"],
+    answer: 1,
+    info: "Varsayılan argüman yalnızca fonksiyon tanımlandığında bir kez oluşturulur; x=None kullanılmalıdır."
+  },
+  {
+    q: "SQL enjeksiyonunu (SQLi) engellemenin en güvenli yolu hangisidir?",
+    options: ["String birleştirme", "Parametreli sorgu (prepared statement)", "SELECT * kullanmak", "Boş catch bloğu yazmak"],
+    answer: 1,
+    info: "Kullanıcı girdisi SQL metnine yapıştırılmamalı, yer tutucular ($1, ?) ile ayrı geçilmelidir."
+  },
+  {
+    q: "JavaScript dizisinde son elemanı almanın modern ve doğru yolu hangisidir?",
+    options: ["dizi[-1]", "dizi.at(-1)", "dizi.last", "dizi[dizi.length]"],
+    answer: 1,
+    info: "dizi[-1] JavaScript'te undefined döner; dizi.at(-1) sondan indeksleme yapar."
+  },
+  {
+    q: "Parola saklamak için aşağıdaki yöntemlerden hangisi güvenlidir?",
+    options: ["Düz metin", "MD5 özet", "SHA-1 özet", "scrypt / PBKDF2 + rastgele tuz (salt)"],
+    answer: 3,
+    info: "MD5 ve SHA-1 kırıktır; yavaş ve tuzlanmış KDF algoritmaları (scrypt, PBKDF2, argon2) kullanılmalıdır."
+  }
+];
+
+let current = 0;
+let score = 0;
+let answered = false;
+
+function render() {
+  const bar = document.getElementById("progressBar");
+  const root = document.getElementById("quizBody");
+  root.replaceChildren();
+
+  if (current >= QUESTIONS.length) {
+    bar.style.width = "100%";
+    const h2 = document.createElement("h2");
+    h2.style.margin = "0 0 8px";
+    h2.textContent = "Test Tamamlandı! Skor: " + score + " / " + QUESTIONS.length;
+    const p = document.createElement("p");
+    p.className = "sub";
+    p.textContent = "Başarı oranı: %" + Math.round((score / QUESTIONS.length) * 100);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "Yeniden Başlat";
+    btn.addEventListener("click", () => {
+      current = 0;
+      score = 0;
+      answered = false;
+      render();
+    });
+    root.appendChild(h2);
+    root.appendChild(p);
+    root.appendChild(btn);
+    return;
+  }
+
+  bar.style.width = Math.round((current / QUESTIONS.length) * 100) + "%";
+  const item = QUESTIONS[current];
+
+  const meta = document.createElement("div");
+  meta.className = "meta";
+  meta.textContent = "Soru " + (current + 1) + " / " + QUESTIONS.length;
+
+  const qEl = document.createElement("h2");
+  qEl.style.fontSize = "17px";
+  qEl.style.margin = "8px 0 14px";
+  qEl.textContent = item.q;
+
+  const optsWrap = document.createElement("div");
+  optsWrap.style.display = "grid";
+  optsWrap.style.gap = "8px";
+
+  const feedback = document.createElement("div");
+  feedback.className = "msg";
+
+  const nextBtn = document.createElement("button");
+  nextBtn.type = "button";
+  nextBtn.style.marginTop = "14px";
+  nextBtn.style.display = "none";
+  nextBtn.textContent = current === QUESTIONS.length - 1 ? "Sonucu Gör" : "Sonraki Soru →";
+  nextBtn.addEventListener("click", () => {
+    current += 1;
+    answered = false;
+    render();
+  });
+
+  item.options.forEach((optText, idx) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "ghost";
+    b.style.textAlign = "left";
+    b.style.padding = "11px 14px";
+    b.textContent = optText;
+    b.addEventListener("click", () => {
+      if (answered) return;
+      answered = true;
+      if (idx === item.answer) {
+        score += 1;
+        b.style.borderColor = "var(--ok)";
+        b.style.color = "var(--ok)";
+        feedback.className = "msg ok";
+        feedback.textContent = "Doğru! " + item.info;
+      } else {
+        b.style.borderColor = "var(--danger)";
+        b.style.color = "var(--danger)";
+        feedback.className = "msg err";
+        feedback.textContent = "Yanlış. " + item.info;
+      }
+      nextBtn.style.display = "inline-block";
+    });
+    optsWrap.appendChild(b);
+  });
+
+  root.appendChild(meta);
+  root.appendChild(qEl);
+  root.appendChild(optsWrap);
+  root.appendChild(feedback);
+  root.appendChild(nextBtn);
+}
+
+render();`;
+
+  return wrapHtml(opts.title, opts.darkTheme, body, script);
+}
+
+export function buildConverterAppHtml(opts: HtmlBuildOptions): string {
+  const body = `    <div class="card">
+      <h1>${escapeHtml(opts.title)}</h1>
+      <p class="sub">Sıcaklık, uzunluk, ağırlık ve örnek kur dönüştürücüsü (çevrimdışı sabit örnek kurlar içerir).</p>
+      <div class="grid">
+        <div>
+          <label class="meta" for="catSelect">Kategori</label>
+          <select id="catSelect">
+            <option value="length">Uzunluk</option>
+            <option value="weight">Ağırlık</option>
+            <option value="temp">Sıcaklık</option>
+            <option value="currency">Para Birimi (Örnek Kur)</option>
+          </select>
+        </div>
+        <div>
+          <label class="meta" for="valInput">Değer</label>
+          <input id="valInput" type="number" step="any" value="100" />
+        </div>
+        <div>
+          <label class="meta" for="fromSelect">Kaynak Birim</label>
+          <select id="fromSelect"></select>
+        </div>
+        <div>
+          <label class="meta" for="toSelect">Hedef Birim</label>
+          <select id="toSelect"></select>
+        </div>
+      </div>
+      <div class="stat" style="margin-top:16px">
+        <div class="stat-label">Sonuç</div>
+        <div id="resultBox" class="stat-val">0</div>
+      </div>
+      <div id="noteBox" class="meta" style="margin-top:8px"></div>
+    </div>`;
+
+  const script = `const UNITS = {
+  length: {
+    m: { label: "Metre (m)", factor: 1 },
+    km: { label: "Kilometre (km)", factor: 1000 },
+    cm: { label: "Santimetre (cm)", factor: 0.01 },
+    inch: { label: "İnç (in)", factor: 0.0254 },
+    ft: { label: "Fit (ft)", factor: 0.3048 },
+    mi: { label: "Mil (mi)", factor: 1609.344 }
+  },
+  weight: {
+    kg: { label: "Kilogram (kg)", factor: 1 },
+    g: { label: "Gram (g)", factor: 0.001 },
+    lb: { label: "Pound (lb)", factor: 0.45359237 },
+    oz: { label: "Ons (oz)", factor: 0.02834952 }
+  },
+  temp: {
+    C: { label: "Celsius (°C)", factor: 1 },
+    F: { label: "Fahrenheit (°F)", factor: 1 },
+    K: { label: "Kelvin (K)", factor: 1 }
+  },
+  currency: {
+    TRY: { label: "Türk Lirası (TRY)", factor: 1 },
+    USD: { label: "ABD Doları (USD)", factor: 35.0 },
+    EUR: { label: "Euro (EUR)", factor: 38.0 }
+  }
+};
+
+function populateUnits() {
+  const cat = document.getElementById("catSelect").value;
+  const fromEl = document.getElementById("fromSelect");
+  const toEl = document.getElementById("toSelect");
+  fromEl.replaceChildren();
+  toEl.replaceChildren();
+  const entries = Object.entries(UNITS[cat]);
+  for (const [key, meta] of entries) {
+    const o1 = document.createElement("option");
+    o1.value = key;
+    o1.textContent = meta.label;
+    fromEl.appendChild(o1);
+    const o2 = document.createElement("option");
+    o2.value = key;
+    o2.textContent = meta.label;
+    toEl.appendChild(o2);
+  }
+  if (entries.length > 1) toEl.selectedIndex = 1;
+  document.getElementById("noteBox").textContent =
+    cat === "currency"
+      ? "Not: Para birimi kurları çevrimdışı örnek değerlerdir; canlı piyasa verisi değildir."
+      : "";
+  convert();
+}
+
+function convertTemp(val, from, to) {
+  let c = val;
+  if (from === "F") c = (val - 32) * (5 / 9);
+  else if (from === "K") c = val - 273.15;
+  if (to === "F") return c * (9 / 5) + 32;
+  if (to === "K") return c + 273.15;
+  return c;
+}
+
+function convert() {
+  const cat = document.getElementById("catSelect").value;
+  const val = Number(document.getElementById("valInput").value);
+  const from = document.getElementById("fromSelect").value;
+  const to = document.getElementById("toSelect").value;
+  const out = document.getElementById("resultBox");
+  if (!Number.isFinite(val)) {
+    out.textContent = "Geçerli sayı girin";
+    return;
+  }
+  const result = cat === "temp"
+    ? convertTemp(val, from, to)
+    : (val * UNITS[cat][from].factor) / UNITS[cat][to].factor;
+  out.textContent = result.toFixed(4).replace(/\\.?0+$/, "") + " " + to;
+}
+
+document.getElementById("catSelect").addEventListener("change", populateUnits);
+document.getElementById("valInput").addEventListener("input", convert);
+document.getElementById("fromSelect").addEventListener("change", convert);
+document.getElementById("toSelect").addEventListener("change", convert);
+populateUnits();`;
+
+  return wrapHtml(opts.title, opts.darkTheme, body, script);
+}
+
+export function buildFormAppHtml(opts: HtmlBuildOptions): string {
+  const minPw = 8;
+  const body = `    <div class="card">
+      <h1>${escapeHtml(opts.title)}</h1>
+      <p class="sub">Anlık e-posta, telefon ve şifre gücü doğrulaması yapan güvenli form.</p>
+      <form id="valForm" class="grid" style="grid-template-columns:1fr">
+        <div>
+          <label class="meta" for="nameInput">Ad Soyad</label>
+          <input id="nameInput" type="text" placeholder="Adınız Soyadınız" required />
+        </div>
+        <div>
+          <label class="meta" for="emailInput">E-posta</label>
+          <input id="emailInput" type="email" placeholder="ornek@alanadi.com" required />
+        </div>
+        <div>
+          <label class="meta" for="phoneInput">Telefon (TR)</label>
+          <input id="phoneInput" type="tel" placeholder="0555 123 45 67" required />
+        </div>
+        <div>
+          <label class="meta" for="pwInput">Parola (min ${minPw} karakter)</label>
+          <input id="pwInput" type="password" placeholder="Güçlü bir parola girin" required />
+          <div style="height:6px; background:var(--border); border-radius:999px; margin-top:6px; overflow:hidden">
+            <div id="pwMeter" style="height:100%; width:0%; background:var(--danger); transition:width 180ms"></div>
+          </div>
+          <div id="pwHint" class="meta" style="margin-top:4px">Güç: Henüz girilmedi</div>
+        </div>
+        <button type="submit">Doğrula ve Kaydet</button>
+      </form>
+      <div id="formMsg" class="msg"></div>
+    </div>
+    <div class="card">
+      <strong>Doğrulanan Başvurular</strong>
+      <ul id="entriesList" class="list"></ul>
+    </div>`;
+
+  const script = `const entries = [];
+
+function scorePassword(pw) {
+  let score = 0;
+  if (pw.length >= ${minPw}) score += 1;
+  if (/[A-ZÇĞİÖŞÜ]/.test(pw)) score += 1;
+  if (/[a-zçğıöşü]/.test(pw)) score += 1;
+  if (/\\d/.test(pw)) score += 1;
+  if (/[^A-Za-zÇĞİÖŞÜçğıöşü0-9]/.test(pw)) score += 1;
+  return score;
+}
+
+function updateMeter() {
+  const pw = document.getElementById("pwInput").value;
+  const s = scorePassword(pw);
+  const meter = document.getElementById("pwMeter");
+  const hint = document.getElementById("pwHint");
+  meter.style.width = (s * 20) + "%";
+  if (s <= 2) {
+    meter.style.background = "var(--danger)";
+    hint.textContent = "Güç: Zayıf";
+  } else if (s <= 3) {
+    meter.style.background = "#d97706";
+    hint.textContent = "Güç: Orta";
+  } else {
+    meter.style.background = "var(--ok)";
+    hint.textContent = "Güç: Güçlü";
+  }
+}
+
+function renderEntries() {
+  const ul = document.getElementById("entriesList");
+  ul.replaceChildren();
+  if (entries.length === 0) {
+    const empty = document.createElement("li");
+    empty.className = "empty";
+    empty.textContent = "Henüz gönderilmiş başvuru yok.";
+    ul.appendChild(empty);
+    return;
+  }
+  for (const item of entries) {
+    const li = document.createElement("li");
+    li.className = "item";
+    const info = document.createElement("div");
+    const t = document.createElement("div");
+    t.textContent = item.name;
+    const m = document.createElement("div");
+    m.className = "meta";
+    m.textContent = item.email + " · " + item.phone;
+    info.appendChild(t);
+    info.appendChild(m);
+    li.appendChild(info);
+    ul.appendChild(li);
+  }
+}
+
+document.getElementById("pwInput").addEventListener("input", updateMeter);
+document.getElementById("valForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const name = document.getElementById("nameInput").value.trim();
+  const email = document.getElementById("emailInput").value.trim();
+  const phone = document.getElementById("phoneInput").value.trim();
+  const pw = document.getElementById("pwInput").value;
+  const msg = document.getElementById("formMsg");
+  const digits = phone.replace(/\\D/g, "");
+
+  if (name.length < 2) {
+    msg.className = "msg err";
+    msg.textContent = "Ad Soyad en az 2 karakter olmalıdır.";
+    return;
+  }
+  if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$/.test(email)) {
+    msg.className = "msg err";
+    msg.textContent = "Geçerli bir e-posta adresi girin.";
+    return;
+  }
+  if (!/^(?:90)?0?5\\d{9}$/.test(digits)) {
+    msg.className = "msg err";
+    msg.textContent = "Geçerli bir Türkiye cep telefonu numarası girin (ör. 0555 123 45 67).";
+    return;
+  }
+  if (scorePassword(pw) < 3) {
+    msg.className = "msg err";
+    msg.textContent = "Parola en az orta güçte olmalıdır (büyük/küçük harf, rakam ve min ${minPw} karakter).";
+    return;
+  }
+
+  entries.unshift({ name, email, phone });
+  e.target.reset();
+  updateMeter();
+  msg.className = "msg ok";
+  msg.textContent = "Başvuru doğrulandı ve listeye eklendi (parola saklanmadı).";
+  renderEntries();
+});
+
+renderEntries();`;
+
+  return wrapHtml(opts.title, opts.darkTheme, body, script);
+}
+

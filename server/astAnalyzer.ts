@@ -185,6 +185,113 @@ function isInsideTryStatement(ancestors: GenericAstNode[]): boolean {
   return ancestors.some((a) => a.type === 'TryStatement');
 }
 
+function isInsideLoopStatement(ancestors: GenericAstNode[]): boolean {
+  for (let i = ancestors.length - 2; i >= 0; i--) {
+    const t = ancestors[i].type;
+    if (
+      t === 'ForStatement' ||
+      t === 'ForInStatement' ||
+      t === 'ForOfStatement' ||
+      t === 'WhileStatement' ||
+      t === 'DoWhileStatement'
+    ) {
+      return true;
+    }
+    if (
+      t === 'FunctionDeclaration' ||
+      t === 'FunctionExpression' ||
+      t === 'ArrowFunctionExpression'
+    ) {
+      // Yalnızca doğrudan döngü içinde değil, dizi iterasyon callback'i içindeyse de yakalamak yerine
+      // fonksiyon sınırında dur (yanlış pozitifleri azaltır)
+      return false;
+    }
+  }
+  return false;
+}
+
+function nodeReferencesReqInput(node: GenericAstNode | null | undefined): boolean {
+  if (!node) return false;
+  let found = false;
+  try {
+    walk.simple(node as unknown as acorn.Node, {
+      MemberExpression(mNode) {
+        const m = mNode as unknown as GenericAstNode;
+        const obj = m.object as GenericAstNode | undefined;
+        const prop = m.property as GenericAstNode | undefined;
+        if (
+          obj?.type === 'Identifier' &&
+          obj.name === 'req' &&
+          prop?.type === 'Identifier' &&
+          ['query', 'body', 'params', 'headers'].includes(String(prop.name))
+        ) {
+          found = true;
+        }
+      },
+    });
+  } catch {
+    return false;
+  }
+  return found;
+}
+
+function getSecurityContextName(ancestors: GenericAstNode[]): string | null {
+  const secRe = /(token|secret|password|passwd|otp|api_?key|private_?key|session|nonce|salt|auth)/i;
+  for (let i = ancestors.length - 2; i >= 0; i--) {
+    const anc = ancestors[i];
+    if (anc.type === 'VariableDeclarator') {
+      const id = anc.id as GenericAstNode | undefined;
+      if (id?.type === 'Identifier' && typeof id.name === 'string' && secRe.test(id.name)) {
+        return id.name;
+      }
+    }
+    if (anc.type === 'Property') {
+      const key = anc.key as GenericAstNode | undefined;
+      if (key?.type === 'Identifier' && typeof key.name === 'string' && secRe.test(key.name)) {
+        return key.name;
+      }
+    }
+    if (anc.type === 'AssignmentExpression') {
+      const left = anc.left as GenericAstNode | undefined;
+      if (left?.type === 'Identifier' && typeof left.name === 'string' && secRe.test(left.name)) {
+        return left.name;
+      }
+    }
+    if (anc.type === 'FunctionDeclaration' || anc.type === 'FunctionExpression') {
+      const id = anc.id as GenericAstNode | undefined;
+      if (id?.type === 'Identifier' && typeof id.name === 'string' && secRe.test(id.name)) {
+        return id.name;
+      }
+    }
+  }
+  return null;
+}
+
+function isRiskyReDosPattern(pattern: string): boolean {
+  // İç içe niceleyiciler: (a+)+, (.*)*, (\w+)+, ([a-z]+)+, (a|aa)+
+  if (/\([^()]*[+*][^()]*\)\s*[+*{]/.test(pattern)) return true;
+  if (/\([^()]*\|[^()]*\)\s*[+*{]/.test(pattern) && /\.\*/.test(pattern)) return true;
+  if (/(\.\*|\.\+){2,}/.test(pattern)) return true;
+  return false;
+}
+
+function hasCaseExit(consequent: GenericAstNode[]): boolean {
+  for (const stmt of consequent) {
+    if (
+      stmt.type === 'BreakStatement' ||
+      stmt.type === 'ReturnStatement' ||
+      stmt.type === 'ThrowStatement' ||
+      stmt.type === 'ContinueStatement'
+    ) {
+      return true;
+    }
+    if (stmt.type === 'BlockStatement' && Array.isArray(stmt.body)) {
+      if (hasCaseExit(stmt.body as GenericAstNode[])) return true;
+    }
+  }
+  return false;
+}
+
 function hasExitStatement(body: GenericAstNode | undefined): boolean {
   if (!body) return false;
   let found = false;
@@ -396,6 +503,22 @@ function analyzeJsAst(
           isDeterministic: true,
         });
       }
+      if (test?.type === 'Literal' && typeof test.value === 'boolean') {
+        const line = test.loc?.start.line ?? n.loc?.start.line ?? 1;
+        pushUnique({
+          id: `a1-const-cond-${line}`,
+          ruleId: 'constant-condition',
+          analyzer: 'acorn_ast',
+          title: `Sabit boolean koşul (\`if (${String(test.value)})\`)`,
+          severity: 'medium',
+          category: 'logic',
+          line,
+          snippet: getLineSnippet(originalLines, line),
+          evidence: `Koşul her zaman \`${String(test.value)}\` değerini alır; diğer dal ölü koda dönüşür.`,
+          confidence: 'high',
+          isDeterministic: true,
+        });
+      }
       const cons = n.consequent as GenericAstNode | undefined;
       if (cons?.type === 'BlockStatement' && Array.isArray(cons.body) && cons.body.length === 0) {
         const line = n.loc?.start.line ?? 1;
@@ -412,6 +535,56 @@ function analyzeJsAst(
           confidence: 'high',
           isDeterministic: true,
         });
+      }
+    },
+    SwitchStatement(node) {
+      const n = node as unknown as GenericAstNode;
+      const cases = Array.isArray(n.cases) ? (n.cases as GenericAstNode[]) : [];
+      const seenValues = new Map<string, number>();
+
+      for (let i = 0; i < cases.length; i++) {
+        const sc = cases[i];
+        const test = sc.test as GenericAstNode | null | undefined;
+        const line = sc.loc?.start.line ?? 1;
+
+        if (test && test.type === 'Literal') {
+          const key = `${typeof test.value}:${String(test.value)}`;
+          if (seenValues.has(key)) {
+            pushUnique({
+              id: `a1-dup-case-${line}`,
+              ruleId: 'duplicate-switch-case',
+              analyzer: 'acorn_ast',
+              title: `\`switch\` içinde tekrarlanan \`case ${JSON.stringify(test.value)}\``,
+              severity: 'high',
+              category: 'bug',
+              line,
+              snippet: getLineSnippet(originalLines, line),
+              evidence: `Aynı değer ${seenValues.get(key)}. satırda zaten ele alındı; bu dal hiçbir zaman çalışmaz.`,
+              confidence: 'high',
+              isDeterministic: true,
+            });
+          } else {
+            seenValues.set(key, line);
+          }
+        }
+
+        const consequent = Array.isArray(sc.consequent) ? (sc.consequent as GenericAstNode[]) : [];
+        const isLastCase = i === cases.length - 1;
+        if (!isLastCase && consequent.length > 0 && !hasCaseExit(consequent)) {
+          pushUnique({
+            id: `a1-missing-break-${line}`,
+            ruleId: 'missing-break-switch',
+            analyzer: 'acorn_ast',
+            title: '`switch` dalında eksik `break` (fall-through riski)',
+            severity: 'medium',
+            category: 'bug',
+            line,
+            snippet: getLineSnippet(originalLines, line),
+            evidence: 'Dolu `case` bloğunda `break`/`return`/`throw` bulunamadı; yürütme bir sonraki dala sızar.',
+            confidence: 'high',
+            isDeterministic: true,
+          });
+        }
       }
     },
     SwitchCase() {
@@ -647,7 +820,9 @@ function analyzeJsAst(
       }
 
       if (left?.type === 'MemberExpression') {
-        const propName = (left.property as GenericAstNode | undefined)?.name;
+        const propNode = left.property as GenericAstNode | undefined;
+        const propName = propNode?.name;
+        const propLiteral = propNode?.type === 'Literal' ? String(propNode.value) : null;
         if (propName === 'innerHTML' || propName === 'outerHTML') {
           pushUnique({
             id: `a1-xss-dom-${line}`,
@@ -663,11 +838,100 @@ function analyzeJsAst(
             isDeterministic: true,
           });
         }
+
+        const objNode = left.object as GenericAstNode | undefined;
+        const objPropNode =
+          objNode?.type === 'MemberExpression'
+            ? (objNode.property as GenericAstNode | undefined)
+            : undefined;
+        const objPropName = String(objPropNode?.name ?? '');
+        const objPropLiteral = objPropNode?.type === 'Literal' ? String(objPropNode.value) : null;
+        const objParentProp =
+          objNode?.type === 'MemberExpression' &&
+          (objNode.object as GenericAstNode | undefined)?.type === 'MemberExpression'
+            ? String(
+                (
+                  ((objNode.object as GenericAstNode).property as GenericAstNode | undefined)?.name ??
+                  ''
+                )
+              )
+            : '';
+        const isProtoAccess =
+          propName === '__proto__' ||
+          propLiteral === '__proto__' ||
+          objPropName === '__proto__' ||
+          objPropLiteral === '__proto__' ||
+          (objPropName === 'prototype' && objParentProp === 'constructor') ||
+          (propName === 'prototype' && objPropName === 'constructor');
+        if (isProtoAccess) {
+          pushUnique({
+            id: `a1-proto-pollution-${line}`,
+            ruleId: 'prototype-pollution',
+            analyzer: 'acorn_ast',
+            title: 'Prototip kirliliği (Prototype Pollution) riski',
+            severity: 'critical',
+            category: 'security',
+            line,
+            snippet: getLineSnippet(originalLines, line),
+            evidence: '`__proto__` veya `constructor.prototype` üzerinde doğrudan değişiklik tüm nesneleri etkiler.',
+            confidence: 'high',
+            isDeterministic: true,
+          });
+        }
+      }
+    },
+    MemberExpression(node) {
+      const n = node as unknown as GenericAstNode;
+      if (n.computed) {
+        const prop = n.property as GenericAstNode | undefined;
+        if (
+          prop?.type === 'UnaryExpression' &&
+          prop.operator === '-' &&
+          (prop.argument as GenericAstNode | undefined)?.type === 'Literal' &&
+          typeof (prop.argument as GenericAstNode).value === 'number' &&
+          Number((prop.argument as GenericAstNode).value) > 0
+        ) {
+          const line = n.loc?.start.line ?? 1;
+          const idxVal = Number((prop.argument as GenericAstNode).value);
+          pushUnique({
+            id: `a1-neg-index-${line}`,
+            ruleId: 'negative-array-index',
+            analyzer: 'acorn_ast',
+            title: `Negatif dizi indeksi (\`[-${idxVal}]\`)`,
+            severity: 'medium',
+            category: 'bug',
+            line,
+            snippet: getLineSnippet(originalLines, line),
+            evidence: `JavaScript'te \`arr[-${idxVal}]\` sondan eleman getirmez, her zaman \`undefined\` döner; \`arr.at(-${idxVal})\` kullanılmalıdır.`,
+            confidence: 'high',
+            isDeterministic: true,
+          });
+        }
+      }
+    },
+    Literal(node) {
+      const n = node as unknown as GenericAstNode & { regex?: { pattern: string; flags: string } };
+      if (n.regex?.pattern && isRiskyReDosPattern(n.regex.pattern)) {
+        const line = n.loc?.start.line ?? 1;
+        pushUnique({
+          id: `a1-redos-${line}`,
+          ruleId: 'redos-risk',
+          analyzer: 'acorn_ast',
+          title: 'ReDoS riski taşıyan düzenli ifade (iç içe niceleyici)',
+          severity: 'medium',
+          category: 'security',
+          line,
+          snippet: getLineSnippet(originalLines, line),
+          evidence: `/${n.regex.pattern}/${n.regex.flags} ifadesindeki iç içe niceleyiciler kötü niyetli girdide üstel geri izlemeye yol açabilir.`,
+          confidence: 'medium',
+          isDeterministic: true,
+        });
       }
     },
     CallExpression(node, _state, ancestors) {
       const n = node as unknown as GenericAstNode;
       const callee = n.callee as GenericAstNode | undefined;
+      const args = Array.isArray(n.arguments) ? (n.arguments as GenericAstNode[]) : [];
       const line = n.loc?.start.line ?? 1;
 
       if (callee?.type === 'Identifier' && callee.name === 'eval') {
@@ -686,12 +950,176 @@ function analyzeJsAst(
         });
       }
 
+      if (callee?.type === 'Identifier' && callee.name === 'parseInt' && args.length === 1) {
+        pushUnique({
+          id: `a1-parseint-radix-${line}`,
+          ruleId: 'parseint-missing-radix',
+          analyzer: 'acorn_ast',
+          title: '`parseInt()` çağrısında taban (radix) belirtilmemiş',
+          severity: 'low',
+          category: 'bug',
+          line,
+          snippet: getLineSnippet(originalLines, line),
+          evidence: 'Onluk taban varsayımı için `parseInt(deger, 10)` kullanımı önerilir.',
+          confidence: 'medium',
+          isDeterministic: true,
+        });
+      }
+
+      // Komut enjeksiyonu: exec("ls " + userInput) / child_process.execSync(`ping ${host}`)
+      const directExecName = callee?.type === 'Identifier' ? String(callee.name) : null;
+      const memberExecName =
+        callee?.type === 'MemberExpression'
+          ? String((callee.property as GenericAstNode | undefined)?.name ?? '')
+          : null;
+      const memberExecObj =
+        callee?.type === 'MemberExpression'
+          ? String((callee.object as GenericAstNode | undefined)?.name ?? '')
+          : '';
+      const isDirectExec = directExecName === 'exec' || directExecName === 'execSync';
+      const isChildProcExec =
+        (memberExecName === 'exec' || memberExecName === 'execSync') &&
+        ['child_process', 'cp', 'childProcess'].includes(memberExecObj);
+      if (
+        (isDirectExec || isChildProcExec) &&
+        args.length > 0 &&
+        !(args[0].type === 'Literal' && typeof args[0].value === 'string')
+      ) {
+        pushUnique({
+          id: `a1-cmd-exec-${line}`,
+          ruleId: 'command-injection-exec',
+          analyzer: 'acorn_ast',
+          title: `Dinamik kabuk komutu (${directExecName || memberExecName}) — Komut enjeksiyon riski`,
+          severity: 'critical',
+          category: 'security',
+          line,
+          snippet: getLineSnippet(originalLines, line),
+          evidence: 'Dinamik argümanla kabuk komutu çalıştırılıyor; `execFile`/`spawn` argüman dizisi kullanılmalıdır.',
+          confidence: 'high',
+          isDeterministic: true,
+        });
+      }
+
+      if (callee?.type === 'Identifier' && callee.name === 'createHash' && args.length > 0) {
+        const algo = args[0].type === 'Literal' ? String(args[0].value).toLowerCase() : '';
+        if (algo === 'md5' || algo === 'sha1') {
+          pushUnique({
+            id: `a1-weak-hash-${line}`,
+            ruleId: 'weak-crypto-hash',
+            analyzer: 'acorn_ast',
+            title: `Zayıf kriptografik özet algoritması (\`${algo}\`)`,
+            severity: 'medium',
+            category: 'security',
+            line,
+            snippet: getLineSnippet(originalLines, line),
+            evidence: `\`${algo}\` çakışma (collision) saldırılarına karşı kırıktır; \`sha256\` veya parola için \`scrypt\` kullanılmalıdır.`,
+            confidence: 'high',
+            isDeterministic: true,
+          });
+        }
+      }
+
       if (callee?.type === 'MemberExpression') {
         const objName = (callee.object as GenericAstNode | undefined)?.name;
         const propName = (callee.property as GenericAstNode | undefined)?.name;
 
-        if (propName === 'forEach' && Array.isArray(n.arguments) && n.arguments.length > 0) {
-          const cb = n.arguments[0] as GenericAstNode;
+        if (propName === 'createHash' && args.length > 0) {
+          const algo = args[0].type === 'Literal' ? String(args[0].value).toLowerCase() : '';
+          if (algo === 'md5' || algo === 'sha1') {
+            pushUnique({
+              id: `a1-weak-hash-${line}`,
+              ruleId: 'weak-crypto-hash',
+              analyzer: 'acorn_ast',
+              title: `Zayıf kriptografik özet algoritması (\`${algo}\`)`,
+              severity: 'medium',
+              category: 'security',
+              line,
+              snippet: getLineSnippet(originalLines, line),
+              evidence: `\`${algo}\` çakışma saldırılarına karşı güvenli değildir; \`sha256\` veya parola için \`scrypt\`/\`argon2\` tercih edilmelidir.`,
+              confidence: 'high',
+              isDeterministic: true,
+            });
+          }
+        }
+
+        if (objName === 'Math' && propName === 'random') {
+          const secCtx = getSecurityContextName(ancestors as unknown as GenericAstNode[]);
+          if (secCtx) {
+            pushUnique({
+              id: `a1-math-random-sec-${line}`,
+              ruleId: 'math-random-security',
+              analyzer: 'acorn_ast',
+              title: `Güvenlik bağlamında (\`${secCtx}\`) \`Math.random()\` kullanımı`,
+              severity: 'high',
+              category: 'security',
+              line,
+              snippet: getLineSnippet(originalLines, line),
+              evidence: '`Math.random()` kriptografik olarak tahmin edilebilirdir; `crypto.randomBytes` / `crypto.randomUUID` kullanılmalıdır.',
+              confidence: 'high',
+              isDeterministic: true,
+            });
+          }
+        }
+
+        if (
+          objName === 'fs' &&
+          typeof propName === 'string' &&
+          ['readFile', 'readFileSync', 'writeFile', 'writeFileSync', 'unlink', 'unlinkSync', 'createReadStream'].includes(propName) &&
+          args.length > 0 &&
+          nodeReferencesReqInput(args[0])
+        ) {
+          pushUnique({
+            id: `a1-path-traversal-${line}`,
+            ruleId: 'path-traversal',
+            analyzer: 'acorn_ast',
+            title: `Dosya yolunda doğrulanmamış istek girdisi (\`fs.${propName}\`)`,
+            severity: 'high',
+            category: 'security',
+            line,
+            snippet: getLineSnippet(originalLines, line),
+            evidence: 'Kullanıcı kontrollü `req.*` değeri doğrudan dosya sistemi yoluna veriliyor (`../` dizin aşımı riski).',
+            confidence: 'high',
+            isDeterministic: true,
+          });
+        }
+
+        if (propName === 'sort' && args.length === 0) {
+          pushUnique({
+            id: `a1-sort-lex-${line}`,
+            ruleId: 'array-sort-lexicographic',
+            analyzer: 'acorn_ast',
+            title: 'Karşılaştırıcısız `.sort()` çağrısı (sözlüksel sıralama)',
+            severity: 'medium',
+            category: 'bug',
+            line,
+            snippet: getLineSnippet(originalLines, line),
+            evidence: '`.sort()` argümansız çağrıldığında elemanları metin gibi sıralar (`[10, 2]` -> `[10, 2]`).',
+            confidence: 'medium',
+            isDeterministic: true,
+          });
+        }
+
+        if (
+          (propName === 'includes' || propName === 'indexOf' || propName === 'find') &&
+          isInsideLoopStatement(ancestors as unknown as GenericAstNode[])
+        ) {
+          pushUnique({
+            id: `a1-nested-lookup-${line}`,
+            ruleId: 'nested-array-lookup-perf',
+            analyzer: 'acorn_ast',
+            title: `Döngü içinde \`.${propName}()\` araması (O(n²) performans riski)`,
+            severity: 'medium',
+            category: 'performance',
+            line,
+            snippet: getLineSnippet(originalLines, line),
+            evidence: `Döngü içinde her turda doğrusal \`.${propName}()\` taraması yapılıyor; \`Set\` veya \`Map\` ile O(1) arama önerilir.`,
+            confidence: 'medium',
+            isDeterministic: true,
+          });
+        }
+
+        if (propName === 'forEach' && args.length > 0) {
+          const cb = args[0];
           if (
             (cb.type === 'ArrowFunctionExpression' || cb.type === 'FunctionExpression') &&
             cb.async === true
@@ -1174,6 +1602,79 @@ for node in ast.walk(tree):
                         "evidence": f"{target.id} değişkenine sabit metin atanmış.",
                         "confidence": "high"
                     })
+
+    if isinstance(node, ast.Assert):
+        test_src = ast.unparse(node.test) if hasattr(ast, "unparse") else ""
+        if re.search(r"(password|auth|token|admin|role|permission)", test_src, re.I):
+            result["issues"].append({
+                "ruleId": "py-assert-security",
+                "title": "Güvenlik/yetki kontrolünde assert kullanımı",
+                "severity": "low",
+                "category": "security",
+                "line": int(node.lineno),
+                "evidence": "Python '-O' optimizasyon modunda assert ifadeleri tamamen devre dışı bırakılır.",
+                "confidence": "medium"
+            })
+
+    if isinstance(node, ast.Call):
+        # hashlib.md5 / hashlib.sha1
+        if isinstance(node.func, ast.Attribute) and node.func.attr in ("md5", "sha1") and isinstance(node.func.value, ast.Name) and node.func.value.id == "hashlib":
+            result["issues"].append({
+                "ruleId": "py-weak-hash",
+                "title": f"Zayıf özet algoritması (hashlib.{node.func.attr})",
+                "severity": "medium",
+                "category": "security",
+                "line": int(node.lineno),
+                "evidence": f"hashlib.{node.func.attr} çakışma saldırılarına açıktır; sha256 veya pbkdf2_hmac kullanılmalıdır.",
+                "confidence": "high"
+            })
+        # pickle.load / pickle.loads
+        if isinstance(node.func, ast.Attribute) and node.func.attr in ("load", "loads") and isinstance(node.func.value, ast.Name) and node.func.value.id == "pickle":
+            result["issues"].append({
+                "ruleId": "py-pickle-unsafe",
+                "title": f"Güvensiz deserializasyon (pickle.{node.func.attr})",
+                "severity": "critical",
+                "category": "security",
+                "line": int(node.lineno),
+                "evidence": "Güvenilmeyen pickle verisi yüklenirken rastgele kod çalıştırabilir (RCE); JSON kullanılmalıdır.",
+                "confidence": "high"
+            })
+        # yaml.load without SafeLoader
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "load" and isinstance(node.func.value, ast.Name) and node.func.value.id == "yaml":
+            has_safe_loader = any(
+                kw.arg == "Loader" and "SafeLoader" in (ast.unparse(kw.value) if hasattr(ast, "unparse") else "")
+                for kw in node.keywords
+            )
+            if not has_safe_loader:
+                result["issues"].append({
+                    "ruleId": "py-pickle-unsafe",
+                    "title": "Güvensiz yaml.load() (SafeLoader eksik)",
+                    "severity": "critical",
+                    "category": "security",
+                    "line": int(node.lineno),
+                    "evidence": "Loader=SafeLoader olmadan yaml.load() rastgele Python nesnesi oluşturabilir; yaml.safe_load() kullanılmalıdır.",
+                    "confidence": "high"
+                })
+
+# 'with' bağlamında olmayan open() çağrıları
+with_open_ids = set()
+for node in ast.walk(tree):
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        for item in node.items:
+            if isinstance(item.context_expr, ast.Call) and isinstance(item.context_expr.func, ast.Name) and item.context_expr.func.id == "open":
+                with_open_ids.add(id(item.context_expr))
+
+for node in ast.walk(tree):
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "open" and id(node) not in with_open_ids:
+        result["issues"].append({
+            "ruleId": "py-open-without-with",
+            "title": "'with' bloğu olmadan open() kullanımı",
+            "severity": "medium",
+            "category": "bug",
+            "line": int(node.lineno),
+            "evidence": "Hata oluşursa dosya tanıtıcısı (file descriptor) açık kalabilir; 'with open(...) as f:' kullanılmalıdır.",
+            "confidence": "medium"
+        })
 
 print(json.dumps(result))
 `;
