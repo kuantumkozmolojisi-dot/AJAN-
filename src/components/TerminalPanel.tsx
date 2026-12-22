@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type DragEvent,
@@ -10,22 +11,30 @@ import {
   Check,
   Code2,
   Eye,
+  FileCode2,
   FilePlus2,
   FolderInput,
   FolderOpen,
+  Hammer,
   Loader2,
   Lock,
-  Pencil,
+  Maximize2,
+  Minimize2,
   Play,
   RefreshCw,
   SearchCode,
   ShieldCheck,
+  Sparkles,
   Terminal as TerminalIcon,
   Trash2,
   Upload,
-  X,
+  Wrench,
 } from 'lucide-react';
 import type {
+  AnalysisEngineMode,
+  BuildResult,
+  BuilderTargetLanguage,
+  FullAnalysisReport,
   TerminalExecResponse,
   TerminalUploadResponse,
   WorkspaceFile,
@@ -97,15 +106,19 @@ export interface PendingTerminalFile {
   previewHtml?: string;
 }
 
+type StudioStageTab = 'editor' | 'audit' | 'preview';
+
 interface TerminalPanelProps {
   lines: TerminalLine[];
   originalCode: string;
   fixedCode: string;
   detectedLanguage: string;
   backendAvailable: boolean;
+  engineMode?: AnalysisEngineMode;
   onAppendLines: (newLines: TerminalLine[]) => void;
   onClearLines: () => void;
   onLoadCodeToEditor: (code: string, language: string) => void;
+  onSyncReport?: (report: FullAnalysisReport) => void;
   pendingFileToSync?: PendingTerminalFile | null;
   onConsumedPendingFile?: () => void;
 }
@@ -147,9 +160,11 @@ export function TerminalPanel({
   fixedCode,
   detectedLanguage,
   backendAvailable,
+  engineMode = 'local',
   onAppendLines,
   onClearLines,
   onLoadCodeToEditor,
+  onSyncReport,
   pendingFileToSync,
   onConsumedPendingFile,
 }: TerminalPanelProps) {
@@ -164,6 +179,19 @@ export function TerminalPanel({
   const [files, setFiles] = useState<WorkspaceFile[]>([]);
   const [selectedFilePath, setSelectedFilePath] = useState<string>('ornekler/sepet_hatali.js');
 
+  const [studioTab, setStudioTab] = useState<StudioStageTab>('editor');
+  const [terminalExpanded, setTerminalExpanded] = useState<boolean>(false);
+
+  // Orkestratör Hızlı İnşa Çubuğu
+  const [quickPrompt, setQuickPrompt] = useState<string>('');
+  const [quickTargetLang, setQuickTargetLang] = useState<BuilderTargetLanguage>('auto');
+  const [quickBuilding, setQuickBuilding] = useState<boolean>(false);
+  const [lastBuildMeta, setLastBuildMeta] = useState<{
+    title: string;
+    usageHint: string;
+    steps: string[];
+  } | null>(null);
+
   const [commandInput, setCommandInput] = useState<string>('');
   const [cmdHistory, setCmdHistory] = useState<string[]>([]);
   const [historyIndex, setHistoryIndex] = useState<number>(-1);
@@ -175,7 +203,7 @@ export function TerminalPanel({
   const [showNewFileForm, setShowNewFileForm] = useState<boolean>(false);
   const [newFilePath, setNewFilePath] = useState<string>('projeler/deneme.js');
   const [newFileContent, setNewFileContent] = useState<string>(
-    'console.log("Merhaba Ajan Kabuğu");\n'
+    'console.log("Merhaba Ajan Stüdyosu");\n'
   );
 
   // Harici dosya/klasör erişim izni ve hızlı toplu yükleme durumları
@@ -186,10 +214,11 @@ export function TerminalPanel({
   const [isDraggingFiles, setIsDraggingFiles] = useState<boolean>(false);
   const [lastUploadBadge, setLastUploadBadge] = useState<string | null>(null);
 
-  const [editingFile, setEditingFile] = useState<{ path: string; content: string } | null>(null);
+  const [editingFile, setEditingFile] = useState<{ path: string; content: string; language: string } | null>(null);
   const [savingFile, setSavingFile] = useState<boolean>(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [previewHtml, setPreviewHtml] = useState<{ path: string; html: string } | null>(null);
+  const [studioAuditReport, setStudioAuditReport] = useState<FullAnalysisReport | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -208,6 +237,11 @@ export function TerminalPanel({
       : detectedLanguage === 'TypeScript'
       ? 'TypeScript'
       : 'JavaScript';
+
+  const editorLineCount = useMemo(() => {
+    if (!editingFile?.content) return 1;
+    return editingFile.content.split('\n').length;
+  }, [editingFile?.content]);
 
   useEffect(() => {
     const el = scrollContainerRef.current;
@@ -231,6 +265,14 @@ export function TerminalPanel({
     }
   };
 
+  const openFileInStudio = (file: WorkspaceFile) => {
+    setSelectedFilePath(file.path);
+    setEditingFile({ path: file.path, content: file.content, language: file.language });
+    if (file.language === 'HTML') {
+      setPreviewHtml({ path: file.path, html: file.content });
+    }
+  };
+
   const syncWorkspaceSession = async (announce = false) => {
     if (!backendAvailable) return null;
     setSyncing(true);
@@ -251,11 +293,18 @@ export function TerminalPanel({
         error?: string;
       };
       if (!resp.ok) {
-        throw new Error(data.error || 'Terminal oturumu başlatılamadı.');
+        throw new Error(data.error || 'Çalışma alanı oturumu başlatılamadı.');
       }
       persistSessionId(data.sessionId);
       setCwd(data.cwd || '/');
       setFiles(data.files || []);
+
+      const active =
+        data.files.find((f) => f.path === selectedFilePath) || data.files[0] || null;
+      if (active && !editingFile) {
+        openFileInStudio(active);
+      }
+
       if (announce) {
         onAppendLines([
           {
@@ -294,7 +343,7 @@ export function TerminalPanel({
           {
             id: `term-boot-${Date.now()}`,
             kind: 'system',
-            text: `İzole Linux Bash & Ajan oturumu hazır (${synced.files.length} dosya). Komutlar için "help", analiz için "analiz ornekler/sepet_hatali.js" yazın.`,
+            text: `Tümleşik Stüdyo & İzole Linux Bash hazır (${synced.files.length} dosya). Üst çubuktan herhangi bir proje tarif edin veya komut girin ("help").`,
             timestamp: nowTimestamp(),
           },
         ]);
@@ -333,15 +382,18 @@ export function TerminalPanel({
         if (resp.ok) {
           persistSessionId(data.sessionId);
           setFiles(data.files);
-          setSelectedFilePath(data.file.path);
+          openFileInStudio(data.file);
           if (pendingFileToSync.previewHtml) {
             setPreviewHtml({ path: data.file.path, html: pendingFileToSync.previewHtml });
+            setStudioTab('preview');
+          } else {
+            setStudioTab('editor');
           }
           onAppendLines([
             {
               id: `term-import-${Date.now()}`,
               kind: 'audit',
-              text: `"İnşa Et" sekmesinden "${data.file.path}" dosyası (${data.file.language}) çalışma alanına aktarıldı.`,
+              text: `"İnşa Et" çıktısı "${data.file.path}" (${data.file.language}) stüdyoya aktarıldı.`,
               timestamp: nowTimestamp(),
             },
           ]);
@@ -352,6 +404,110 @@ export function TerminalPanel({
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingFileToSync, backendAvailable]);
+
+  const handleQuickOrchestrateBuild = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = quickPrompt.trim();
+    if (!trimmed || quickBuilding || !backendAvailable) return;
+
+    setQuickBuilding(true);
+    const ts = nowTimestamp();
+    onAppendLines([
+      {
+        id: `orch-start-${Date.now()}`,
+        kind: 'cmd',
+        text: `[Orkestratör] "${trimmed}" -> Planlama, Kod İnşa ve A1–A7 doğrulama başlatıldı...`,
+        timestamp: ts,
+      },
+    ]);
+
+    try {
+      let sid = sessionId;
+      if (!sid) {
+        const synced = await syncWorkspaceSession(false);
+        sid = synced?.sessionId || '';
+      }
+
+      const resp = await fetch('/api/build', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: trimmed,
+          targetLanguage: quickTargetLang,
+          engineMode,
+          verifyWithPipeline: true,
+        }),
+      });
+      const built = (await resp.json()) as BuildResult & { error?: string };
+      if (!resp.ok) {
+        throw new Error(built.error || 'Orkestratör kod üretemedi.');
+      }
+
+      const savePath = `projeler/${built.filename.replace(/^\/+/, '')}`;
+      if (sid) {
+        const writeResp = await fetch('/api/terminal/file', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: sid,
+            path: savePath,
+            content: built.code,
+          }),
+        });
+        const writeData = (await writeResp.json()) as {
+          file?: WorkspaceFile;
+          files?: WorkspaceFile[];
+        };
+        if (writeResp.ok && writeData.files && writeData.file) {
+          setFiles(writeData.files);
+          openFileInStudio(writeData.file);
+        } else {
+          setSelectedFilePath(savePath);
+          setEditingFile({ path: savePath, content: built.code, language: built.language });
+        }
+      }
+
+      if (built.language === 'HTML') {
+        setPreviewHtml({ path: savePath, html: built.code });
+        setStudioTab('preview');
+      } else {
+        setStudioTab('editor');
+      }
+
+      if (built.verificationReport) {
+        setStudioAuditReport(built.verificationReport);
+        onSyncReport?.(built.verificationReport);
+      }
+
+      setLastBuildMeta({
+        title: built.plan.title,
+        usageHint: built.usageHint,
+        steps: built.plan.steps,
+      });
+
+      const ver = built.verificationReport;
+      onAppendLines([
+        {
+          id: `orch-ok-${Date.now()}`,
+          kind: 'audit',
+          text: `✔ Orkestratör tamamlandı: /${savePath} (${built.language}) · ${ver ? `${ver.verdict} (${ver.findings.length} bulgu)` : 'hazır'}${built.usageHint ? ` — ${built.usageHint}` : ''}`,
+          timestamp: nowTimestamp(),
+        },
+      ]);
+      setQuickPrompt('');
+    } catch (err) {
+      onAppendLines([
+        {
+          id: `orch-err-${Date.now()}`,
+          kind: 'stderr',
+          text: `Orkestratör hatası: ${err instanceof Error ? err.message : String(err)}`,
+          timestamp: nowTimestamp(),
+        },
+      ]);
+    } finally {
+      setQuickBuilding(false);
+    }
+  };
 
   const uploadBatchToWorkspace = async (items: Array<{ relativePath: string; file: File }>) => {
     if (!backendAvailable || items.length === 0) return;
@@ -433,7 +589,13 @@ export function TerminalPanel({
       persistSessionId(data.sessionId);
       setFiles(data.files);
       if (data.uploadedPaths[0]) {
-        setSelectedFilePath(data.uploadedPaths[0]);
+        const firstUploaded = data.files.find((f) => f.path === data.uploadedPaths[0]);
+        if (firstUploaded) {
+          openFileInStudio(firstUploaded);
+          setStudioTab('editor');
+        } else {
+          setSelectedFilePath(data.uploadedPaths[0]);
+        }
       }
 
       const kb = (data.totalBytes / 1024).toFixed(1);
@@ -488,7 +650,6 @@ export function TerminalPanel({
         return;
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
-        // Gömülü iframe kısıtlarında <input type="file"> yedeğine düş
       }
     }
     fileInputRef.current?.click();
@@ -518,7 +679,6 @@ export function TerminalPanel({
         return;
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
-        // Gömülü iframe kısıtlarında webkitdirectory <input> yedeğine düş
       }
     }
     folderInputRef.current?.click();
@@ -671,6 +831,28 @@ export function TerminalPanel({
         });
       }
 
+      if (data.analysisReport) {
+        setStudioAuditReport(data.analysisReport);
+        onSyncReport?.(data.analysisReport);
+        if (data.outputKind === 'analysis') {
+          setStudioTab('audit');
+        }
+      }
+
+      if (data.buildResult?.code) {
+        const builtPath = data.buildResult.filename.replace(/^\/+/, '');
+        setSelectedFilePath(builtPath);
+        setEditingFile({
+          path: builtPath,
+          content: data.buildResult.code,
+          language: data.buildResult.language,
+        });
+        if (data.buildResult.verificationReport) {
+          setStudioAuditReport(data.buildResult.verificationReport);
+          onSyncReport?.(data.buildResult.verificationReport);
+        }
+      }
+
       if (data.editorLoad) {
         newEntries.push({
           id: `term-edload-${Date.now()}`,
@@ -685,6 +867,7 @@ export function TerminalPanel({
 
       if (data.previewHtml) {
         setPreviewHtml(data.previewHtml);
+        setStudioTab('preview');
       }
 
       if (newEntries.length > 0) {
@@ -813,7 +996,8 @@ export function TerminalPanel({
         throw new Error(data.error || 'Dosya oluşturulamadı.');
       }
       setFiles(data.files);
-      setSelectedFilePath(data.file.path);
+      openFileInStudio(data.file);
+      setStudioTab('editor');
       setShowNewFileForm(false);
       onAppendLines([
         {
@@ -837,8 +1021,9 @@ export function TerminalPanel({
     }
   };
 
-  const handleSaveEditedFile = async () => {
+  const handleSaveEditedFile = async (overrideContent?: string) => {
     if (!editingFile || !sessionId || !backendAvailable) return;
+    const contentToSave = overrideContent !== undefined ? overrideContent : editingFile.content;
     setSavingFile(true);
     try {
       const resp = await fetch('/api/terminal/file', {
@@ -847,7 +1032,7 @@ export function TerminalPanel({
         body: JSON.stringify({
           sessionId,
           path: editingFile.path,
-          content: editingFile.content,
+          content: contentToSave,
         }),
       });
       const data = (await resp.json()) as {
@@ -859,6 +1044,10 @@ export function TerminalPanel({
         throw new Error(data.error || 'Dosya kaydedilemedi.');
       }
       setFiles(data.files);
+      setEditingFile({ path: data.file.path, content: data.file.content, language: data.file.language });
+      if (data.file.language === 'HTML') {
+        setPreviewHtml({ path: data.file.path, html: data.file.content });
+      }
       setSavedNotice(`${data.file.path} kaydedildi`);
       window.setTimeout(() => setSavedNotice(null), 2000);
     } catch (err) {
@@ -969,6 +1158,8 @@ export function TerminalPanel({
     } else if (file.language === 'TypeScript') {
       void runShellCommand(`ts ${file.path}`);
     } else if (file.language === 'HTML') {
+      setPreviewHtml({ path: file.path, html: file.content });
+      setStudioTab('preview');
       void runShellCommand(`preview ${file.path}`);
     } else if (file.language === 'JavaScript') {
       void runShellCommand(`node ${file.path}`);
@@ -978,8 +1169,8 @@ export function TerminalPanel({
   };
 
   return (
-    <div className="flex flex-col gap-5">
-      {/* Gizli dosya / klasör seçiciler (tarayıcı izin fallback'i) */}
+    <div className="flex flex-col gap-4">
+      {/* Gizli dosya / klasör seçiciler */}
       <input
         ref={fileInputRef}
         type="file"
@@ -1066,95 +1257,144 @@ export function TerminalPanel({
         </div>
       )}
 
-      {/* Üst Başlık ve Ana Eylemler */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E2E5EA] pb-4">
-        <div>
-          <h2 className="font-display text-xl font-semibold tracking-tight text-[#111827]">
-            İzole Geliştirici Terminali (Linux Bash &amp; Ajanlar)
-          </h2>
-          <p className="mt-1 text-sm text-[#4B5563]">
-            Gerçek Linux Bash çalışma klasörü (<span className="font-mono">{cwd}</span>), boru
-            hatları (<span className="font-mono">|</span>), <span className="font-mono">git</span>,{' '}
-            <span className="font-mono">npm</span>, A1–A7 kod denetimi ve izinli harici dosya yükleme
-            bir arada.
-          </p>
+      {/* Üst Başlık ve Hızlı Orkestratör Komut Çubuğu */}
+      <section className="rounded-xl border border-[#E2E5EA] bg-white p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F1F5F9] pb-3.5">
+          <div>
+            <h2 className="font-display text-lg font-semibold tracking-tight text-[#111827]">
+              Tümleşik Geliştirici Stüdyosu (Editör · Orkestratör · İzole Bash)
+            </h2>
+            <p className="mt-0.5 text-xs text-[#64748B]">
+              Tek çalışma alanında doğal dilden kod üretin, A1–A7 ile denetleyip otomatik düzeltin,
+              canlı önizleyin ve gerçek Linux Bash (<span className="font-mono">{cwd}</span>) çalıştırın.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={uploading || !backendAvailable}
+              onClick={() => requestExternalUpload('files')}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
+            >
+              {uploading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Upload className="h-3.5 w-3.5 text-[#1D4ED8]" />
+              )}
+              <span>Dosya Yükle</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={uploading || !backendAvailable}
+              onClick={() => requestExternalUpload('folder')}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
+            >
+              <FolderInput className="h-3.5 w-3.5 text-[#1D4ED8]" />
+              <span>Klasör Yükle</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={syncing || !backendAvailable}
+              onClick={() => void syncWorkspaceSession(true)}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+              <span>Senkronla</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!isSupportedLang || !originalCode.trim() || running || !backendAvailable}
+              onClick={() => void runEditorSnippetInSandbox('Orijinal editör kodu', originalCode)}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5" />
+              <span>Orijinali Koş</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!isSupportedLang || !fixedCode.trim() || running || !backendAvailable}
+              onClick={() => void runEditorSnippetInSandbox('Düzeltilmiş kod', fixedCode)}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#1D4ED8] bg-[#EFF6FF] px-2.5 py-1.5 text-xs font-semibold text-[#1D4ED8] hover:bg-[#DBEAFE] disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5" />
+              <span>Yamayı Koş</span>
+            </button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={uploading || !backendAvailable}
-            onClick={() => requestExternalUpload('files')}
-            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
-          >
-            {uploading ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Upload className="h-3.5 w-3.5 text-[#1D4ED8]" />
-            )}
-            <span>Dosya Yükle</span>
-          </button>
+        {/* Evrensel Orkestratör Hızlı İstek Çubuğu */}
+        <form
+          onSubmit={(e) => void handleQuickOrchestrateBuild(e)}
+          className="mt-3 flex flex-col gap-2 lg:flex-row lg:items-center"
+        >
+          <div className="relative flex-1">
+            <Sparkles className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#1D4ED8]" />
+            <input
+              type="text"
+              value={quickPrompt}
+              onChange={(e) => setQuickPrompt(e.target.value)}
+              placeholder='Ne isterseniz yazın: "Regex test aracı yap", "XOX oyunu yap", "Python matris çarpımı", "Roket yakıt simülatörü"...'
+              className="w-full rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] py-2 pl-9 pr-3 text-xs text-[#111827] placeholder:text-[#64748B] focus:border-[#1D4ED8] focus:bg-white focus:outline-none"
+            />
+          </div>
 
-          <button
-            type="button"
-            disabled={uploading || !backendAvailable}
-            onClick={() => requestExternalUpload('folder')}
-            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
-          >
-            <FolderInput className="h-3.5 w-3.5 text-[#1D4ED8]" />
-            <span>Klasör Yükle</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <select
+              value={quickTargetLang}
+              onChange={(e) => setQuickTargetLang(e.target.value as BuilderTargetLanguage)}
+              aria-label="Hedef dil"
+              className="rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-2 text-xs text-[#111827] focus:border-[#1D4ED8] focus:outline-none"
+            >
+              <option value="auto">Dil: Otomatik</option>
+              <option value="HTML">Web / HTML</option>
+              <option value="JavaScript">JavaScript</option>
+              <option value="TypeScript">TypeScript</option>
+              <option value="Python">Python</option>
+              <option value="SQL">SQL</option>
+            </select>
 
-          <button
-            type="button"
-            disabled={syncing || !backendAvailable}
-            onClick={() => void syncWorkspaceSession(true)}
-            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-            <span>Editörü Senkronla</span>
-          </button>
+            <button
+              type="submit"
+              disabled={quickBuilding || !backendAvailable || quickPrompt.trim().length < 3}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-[#1D4ED8] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50"
+            >
+              {quickBuilding ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Hammer className="h-3.5 w-3.5" />
+              )}
+              <span>{quickBuilding ? 'Orkestratör Çalışıyor...' : 'İnşa Et & Stüdyoya Al'}</span>
+            </button>
+          </div>
+        </form>
 
-          <button
-            type="button"
-            disabled={!isSupportedLang || !originalCode.trim() || running || !backendAvailable}
-            onClick={() => void runEditorSnippetInSandbox('Orijinal editör kodu', originalCode)}
-            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
-          >
-            <Play className="h-3.5 w-3.5" />
-            <span>Orijinali Çalıştır</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={!isSupportedLang || !fixedCode.trim() || running || !backendAvailable}
-            onClick={() => void runEditorSnippetInSandbox('Düzeltilmiş kod', fixedCode)}
-            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-[#1D4ED8] px-3 py-2 text-xs font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50"
-          >
-            <Play className="h-3.5 w-3.5" />
-            <span>Düzeltilmişi Çalıştır</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onClearLines}
-            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-medium text-[#374151] hover:bg-[#F8FAFC]"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            <span>Temizle</span>
-          </button>
-        </div>
-      </div>
+        {lastBuildMeta && (
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E2E5EA] bg-[#F8FAFC] px-3 py-2 text-[11px] text-[#334155]">
+            <div className="truncate">
+              <strong className="text-[#111827]">{lastBuildMeta.title}:</strong>{' '}
+              {lastBuildMeta.usageHint}
+            </div>
+            <span className="shrink-0 font-mono text-[#1D4ED8]">
+              {lastBuildMeta.steps.length} orkestratör adımı
+            </span>
+          </div>
+        )}
+      </section>
 
       {!backendAvailable && (
         <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-xs text-[#991B1B]">
-          Sunucu bağlantısı bulunamadığı için izole çalışma terminali kapalıdır.
+          Sunucu bağlantısı bulunamadığı için izole çalışma stüdyosu kapalıdır.
         </div>
       )}
 
-      {/* 2 Sütunlu Çalışma Alanı: Sol Dosya Gezgini + Sağ Bash & Ajan Terminali */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-[290px_minmax(0,1fr)] items-start">
-        {/* SOL SÜTUN: Çalışma Alanı Dosya Gezgini + Sürükle-Bırak Yükleme */}
+      {/* Ana 2 Sütunlu IDE Yerleşimi: Sol Dosya Gezgini + Sağ IDE Aşama & Bash Terminali */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[270px_minmax(0,1fr)] items-start">
+        {/* SOL SÜTUN: Dosya Gezgini & İzinli Yükleme */}
         <aside
           onDragOver={(e) => {
             e.preventDefault();
@@ -1166,17 +1406,17 @@ export function TerminalPanel({
             isDraggingFiles ? 'border-[#1D4ED8] ring-2 ring-[#BFDBFE]' : 'border-[#E2E5EA]'
           }`}
         >
-          <div className="flex items-center justify-between border-b border-[#E2E5EA] px-4 py-3">
+          <div className="flex items-center justify-between border-b border-[#E2E5EA] px-3.5 py-2.5">
             <div className="flex items-center gap-2 text-xs font-semibold text-[#111827]">
               <FolderOpen className="h-4 w-4 text-[#1D4ED8]" />
-              <span>Dosyalar ({files.length})</span>
+              <span className="tabular-nums">Dosyalar ({files.length})</span>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 disabled={uploading || !backendAvailable}
                 onClick={() => requestExternalUpload('files')}
-                className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-md border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#1D4ED8] hover:bg-[#EFF6FF] disabled:opacity-50"
+                className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#1D4ED8] hover:bg-[#EFF6FF] disabled:opacity-50"
                 title="Harici dosya yükle"
               >
                 <Upload className="h-3 w-3" />
@@ -1185,7 +1425,7 @@ export function TerminalPanel({
               <button
                 type="button"
                 onClick={() => setShowNewFileForm((v) => !v)}
-                className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-md border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#111827] hover:bg-[#F8FAFC]"
+                className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#111827] hover:bg-[#F8FAFC]"
               >
                 <FilePlus2 className="h-3.5 w-3.5" />
                 <span>Yeni</span>
@@ -1193,11 +1433,11 @@ export function TerminalPanel({
             </div>
           </div>
 
-          <div className="flex items-center justify-between border-b border-[#F1F5F9] bg-[#F8FAFC] px-3.5 py-2 text-[11px] text-[#475569]">
+          <div className="flex items-center justify-between border-b border-[#F1F5F9] bg-[#F8FAFC] px-3.5 py-1.5 text-[11px] text-[#475569]">
             <span className="truncate">
               {filePermissionGranted
-                ? 'Dosya erişim izni verildi (salt okunur)'
-                : 'Dosya bırakın veya Yükle ile izin verin'}
+                ? 'İzin aktif (salt okunur)'
+                : 'Dosya bırakın veya Yükle seçin'}
             </span>
             {lastUploadBadge && (
               <span className="shrink-0 font-mono text-[10px] text-[#15803D] tabular-nums">
@@ -1216,27 +1456,27 @@ export function TerminalPanel({
                 value={newFilePath}
                 onChange={(e) => setNewFilePath(e.target.value)}
                 placeholder="projeler/yeni.js"
-                className="w-full rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 font-mono text-xs text-[#111827] focus:border-[#1D4ED8] focus:outline-none"
+                className="w-full rounded border border-[#CBD5E1] bg-white px-2.5 py-1.5 font-mono text-xs text-[#111827] focus:border-[#1D4ED8] focus:outline-none"
               />
               <textarea
                 rows={4}
                 value={newFileContent}
                 onChange={(e) => setNewFileContent(e.target.value)}
                 placeholder="Dosya içeriği..."
-                className="w-full resize-y rounded-md border border-[#CBD5E1] bg-white p-2 font-mono text-xs text-[#111827] focus:border-[#1D4ED8] focus:outline-none"
+                className="w-full resize-y rounded border border-[#CBD5E1] bg-white p-2 font-mono text-xs text-[#111827] focus:border-[#1D4ED8] focus:outline-none"
               />
               <div className="flex items-center justify-end gap-1.5">
                 <button
                   type="button"
                   onClick={() => setShowNewFileForm(false)}
-                  className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-medium text-[#475569]"
+                  className="rounded border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-medium text-[#475569]"
                 >
                   Vazgeç
                 </button>
                 <button
                   type="submit"
                   disabled={savingFile || !newFilePath.trim()}
-                  className="rounded-md bg-[#1D4ED8] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50"
+                  className="rounded bg-[#1D4ED8] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50"
                 >
                   {savingFile ? 'Kaydediliyor...' : 'Oluştur'}
                 </button>
@@ -1244,9 +1484,9 @@ export function TerminalPanel({
             </form>
           )}
 
-          <div className="max-h-[470px] overflow-y-auto divide-y divide-[#F1F5F9] lab-scroll">
+          <div className="max-h-[640px] overflow-y-auto divide-y divide-[#F1F5F9] lab-scroll">
             {files.length === 0 ? (
-              <div className="p-4 text-xs text-[#64748B]">Henüz dosya yüklenmedi.</div>
+              <div className="p-4 text-xs text-[#64748B]">Henüz dosya yok.</div>
             ) : (
               files.map((file) => {
                 const isSelected = selectedFilePath === file.path;
@@ -1258,17 +1498,22 @@ export function TerminalPanel({
                 return (
                   <div
                     key={file.path}
-                    className={`px-3.5 py-2.5 transition-colors ${
+                    className={`group px-3 py-2 transition-colors ${
                       isSelected ? 'bg-[#EFF6FF]' : 'hover:bg-[#F8FAFC]'
                     }`}
                   >
                     <button
                       type="button"
-                      onClick={() => setSelectedFilePath(file.path)}
+                      onClick={() => {
+                        openFileInStudio(file);
+                        setStudioTab(file.language === 'HTML' ? 'preview' : 'editor');
+                      }}
                       className="w-full text-left"
                     >
-                      <div className="truncate font-mono text-xs font-medium text-[#111827]">
-                        {file.path}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-mono text-xs font-medium text-[#111827]">
+                          {file.path}
+                        </span>
                       </div>
                       <div className="mt-0.5 flex items-center justify-between text-[11px] text-[#64748B] tabular-nums">
                         <span>{file.language}</span>
@@ -1276,30 +1521,16 @@ export function TerminalPanel({
                       </div>
                     </button>
 
-                    <div className="mt-2 flex flex-wrap items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedFilePath(file.path);
-                          setEditingFile({ path: file.path, content: file.content });
-                        }}
-                        className="inline-flex items-center gap-1 rounded border border-[#E2E5EA] bg-white px-2 py-0.5 text-[11px] text-[#334155] hover:border-[#CBD5E1] hover:text-[#111827]"
-                        title="Satır içi düzenle"
-                      >
-                        <Pencil className="h-3 w-3" />
-                        <span>Düzenle</span>
-                      </button>
-
+                    <div className="mt-1.5 flex items-center gap-1">
                       {isRunnable && (
                         <button
                           type="button"
                           disabled={running}
                           onClick={() => {
-                            setSelectedFilePath(file.path);
+                            openFileInStudio(file);
                             runByFileRuntime(file);
                           }}
                           className="inline-flex items-center gap-1 rounded border border-[#E2E5EA] bg-white px-2 py-0.5 text-[11px] text-[#15803D] hover:border-[#BBF7D0]"
-                          title="Çalıştır veya Önizle"
                         >
                           {file.language === 'HTML' ? (
                             <Eye className="h-3 w-3" />
@@ -1309,37 +1540,32 @@ export function TerminalPanel({
                           <span>{file.language === 'HTML' ? 'Önizle' : 'Koş'}</span>
                         </button>
                       )}
-
                       <button
                         type="button"
                         disabled={running}
                         onClick={() => {
-                          setSelectedFilePath(file.path);
+                          openFileInStudio(file);
                           void runShellCommand(`analiz ${file.path}`);
                         }}
                         className="inline-flex items-center gap-1 rounded border border-[#E2E5EA] bg-white px-2 py-0.5 text-[11px] text-[#1D4ED8] hover:border-[#BFDBFE]"
-                        title="A1-A7 tam denetim"
                       >
                         <SearchCode className="h-3 w-3" />
                         <span>Analiz</span>
                       </button>
-
                       <button
                         type="button"
                         onClick={() => onLoadCodeToEditor(file.content, file.language)}
                         className="inline-flex items-center gap-1 rounded border border-[#E2E5EA] bg-white px-2 py-0.5 text-[11px] text-[#334155] hover:border-[#CBD5E1]"
-                        title="Analiz sekmesine yükle"
+                        title="Ana Analiz sekmesine yükle"
                       >
                         <Code2 className="h-3 w-3" />
-                        <span>Editöre</span>
+                        <span>Ana</span>
                       </button>
-
                       <button
                         type="button"
                         disabled={running}
                         onClick={() => void runShellCommand(`rm ${file.path}`)}
-                        className="inline-flex items-center rounded border border-[#E2E5EA] bg-white px-1.5 py-0.5 text-[11px] text-[#DC2626] hover:border-[#FECACA]"
-                        title="Dosyayı sil"
+                        className="ml-auto inline-flex items-center rounded border border-[#E2E5EA] bg-white p-1 text-[#DC2626] hover:border-[#FECACA]"
                         aria-label={`${file.path} dosyasını sil`}
                       >
                         <Trash2 className="h-3 w-3" />
@@ -1352,16 +1578,228 @@ export function TerminalPanel({
           </div>
         </aside>
 
-        {/* SAĞ SÜTUN: Gerçek Bash & Ajan Komut Çubuğu + Terminal + Düzenleyici / Önizleme */}
+        {/* SAĞ SÜTUN: Tümleşik IDE Sahnesi + Alt Linux Bash Terminali */}
         <div className="flex flex-col gap-4 min-w-0">
+          {/* ORTA IDE SAHNESİ */}
+          <section className="overflow-hidden rounded-xl border border-[#E2E5EA] bg-white">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E5EA] bg-[#FAFBFD] px-3.5 py-2">
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setStudioTab('editor')}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                    studioTab === 'editor'
+                      ? 'bg-[#0F172A] text-white'
+                      : 'text-[#475569] hover:bg-[#F1F5F9] hover:text-[#111827]'
+                  }`}
+                >
+                  <FileCode2 className="h-3.5 w-3.5" />
+                  <span>Kod Düzenleyici</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStudioTab('audit')}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                    studioTab === 'audit'
+                      ? 'bg-[#0F172A] text-white'
+                      : 'text-[#475569] hover:bg-[#F1F5F9] hover:text-[#111827]'
+                  }`}
+                >
+                  <SearchCode className="h-3.5 w-3.5" />
+                  <span>
+                    Denetim &amp; Fark
+                    {studioAuditReport ? ` (${studioAuditReport.findings.length})` : ''}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStudioTab('preview')}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                    studioTab === 'preview'
+                      ? 'bg-[#0F172A] text-white'
+                      : 'text-[#475569] hover:bg-[#F1F5F9] hover:text-[#111827]'
+                  }`}
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                  <span>Canlı Önizleme</span>
+                </button>
+              </div>
+
+              {editingFile && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-mono text-[11px] text-[#475569] mr-1">
+                    {editingFile.path} · {editingFile.language}
+                  </span>
+                  {savedNotice && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#15803D]">
+                      <Check className="h-3.5 w-3.5" />
+                      {savedNotice}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={savingFile}
+                    onClick={() => void handleSaveEditedFile()}
+                    className="rounded border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
+                  >
+                    {savingFile ? 'Kaydediliyor...' : 'Kaydet'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={async () => {
+                      await handleSaveEditedFile();
+                      await runShellCommand(`analiz ${editingFile.path}`);
+                    }}
+                    className="inline-flex items-center gap-1 rounded bg-[#1D4ED8] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50"
+                  >
+                    <SearchCode className="h-3 w-3" />
+                    <span>Denetle (A1–A7)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={async () => {
+                      await handleSaveEditedFile();
+                      await runShellCommand(`fix ${editingFile.path} --save`);
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
+                  >
+                    <Wrench className="h-3 w-3" />
+                    <span>Düzelt (A3)</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {studioTab === 'editor' && (
+              <div className="bg-[#0F172A] text-[#E2E8F0]">
+                {editingFile ? (
+                  <div className="flex max-h-[340px] overflow-auto lab-scroll-dark">
+                    <div
+                      aria-hidden="true"
+                      className="select-none border-r border-[#1E293B] bg-[#0B1220] px-3 py-3 text-right font-mono text-xs leading-6 text-[#475569] tabular-nums"
+                    >
+                      {Array.from({ length: editorLineCount }, (_, i) => (
+                        <div key={i}>{i + 1}</div>
+                      ))}
+                    </div>
+                    <textarea
+                      value={editingFile.content}
+                      spellCheck={false}
+                      onChange={(e) =>
+                        setEditingFile((prev) =>
+                          prev ? { ...prev, content: e.target.value } : null
+                        )
+                      }
+                      className="min-h-[260px] w-full flex-1 resize-none bg-transparent p-3 font-mono text-xs leading-6 text-[#F8FAFC] focus:outline-none"
+                      rows={Math.max(11, Math.min(20, editorLineCount))}
+                    />
+                  </div>
+                ) : (
+                  <div className="p-6 text-xs text-[#94A3B8]">
+                    Sol gezginden bir dosya seçin veya üst çubuktan yeni proje inşa edin.
+                  </div>
+                )}
+              </div>
+            )}
+
+            {studioTab === 'audit' && (
+              <div className="max-h-[340px] overflow-y-auto p-4 lab-scroll">
+                {!studioAuditReport ? (
+                  <div className="text-xs text-[#64748B]">
+                    Aktif dosya üzerinde A1–A7 çoklu ajan incelemesi başlatmak için sağ üstteki{' '}
+                    <strong>Denetle (A1–A7)</strong> düğmesine veya terminalde{' '}
+                    <span className="font-mono">analiz</span> komutuna tıklayın.
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E2E5EA] bg-[#F8FAFC] px-3.5 py-2.5 text-xs">
+                      <div>
+                        <span className="font-semibold text-[#111827]">
+                          Karar: {studioAuditReport.verdict}
+                        </span>
+                        <span className="mx-2 text-[#CBD5E1]">·</span>
+                        <span className="font-mono text-[#1D4ED8]">
+                          Güven: {studioAuditReport.finalConfidence}
+                        </span>
+                        <div className="mt-0.5 text-[11px] text-[#475569]">
+                          {studioAuditReport.summary}
+                        </div>
+                      </div>
+                      {studioAuditReport.fixedCode &&
+                        editingFile &&
+                        studioAuditReport.fixedCode !== editingFile.content && (
+                          <button
+                            type="button"
+                            onClick={() => void handleSaveEditedFile(studioAuditReport.fixedCode)}
+                            className="rounded bg-[#15803D] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#166534]"
+                          >
+                            A3 Düzeltmesini Uygula &amp; Kaydet
+                          </button>
+                        )}
+                    </div>
+
+                    {studioAuditReport.findings.length === 0 ? (
+                      <div className="rounded-lg border border-[#BBF7D0] bg-[#F0FDF4] px-3.5 py-2.5 text-xs text-[#166534]">
+                        ✔ A1–A7 kontrollerinden temiz geçti; hata veya güvenlik açığı bulunmadı.
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-[#F1F5F9] rounded-lg border border-[#E2E5EA]">
+                        {studioAuditReport.findings.map((f) => (
+                          <div key={f.id} className="p-3 text-xs">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-[#111827]">{f.title}</span>
+                              <span className="font-mono text-[11px] text-[#64748B] tabular-nums">
+                                Satır {f.line} · {f.severity.toUpperCase()}
+                              </span>
+                            </div>
+                            <p className="mt-1 text-[11px] text-[#475569]">{f.rootCause}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {studioTab === 'preview' && (
+              <div>
+                {previewHtml ? (
+                  <div>
+                    <div className="flex items-center justify-between border-b border-[#E2E5EA] bg-[#F8FAFC] px-3.5 py-2 text-xs">
+                      <span className="flex items-center gap-1.5 font-medium text-[#111827]">
+                        <ShieldCheck className="h-3.5 w-3.5 text-[#15803D]" />
+                        İzole Önizleme: <span className="font-mono text-[#1D4ED8]">{previewHtml.path}</span>
+                      </span>
+                      <span className="text-[11px] text-[#64748B]">sandbox="allow-scripts"</span>
+                    </div>
+                    <iframe
+                      title={`Önizleme: ${previewHtml.path}`}
+                      sandbox="allow-scripts"
+                      srcDoc={previewHtml.html}
+                      className="h-[420px] w-full border-0 bg-white"
+                    />
+                  </div>
+                ) : (
+                  <div className="p-6 text-xs text-[#64748B]">
+                    Önizlenecek HTML dosyası seçilmedi. Üst çubuktan bir web uygulaması isteyin
+                    veya sol gezginden bir <span className="font-mono">.html</span> dosyası açın.
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* ALT ENTEGRE LİNUX BASH TERMİNALİ */}
           <section className="overflow-hidden rounded-xl border border-[#1E293B] bg-[#0F172A] text-[#E2E8F0]">
-            {/* Üst Durum Çubuğu */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] bg-[#0B1220] px-4 py-2.5 text-xs text-[#94A3B8]">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] bg-[#0B1220] px-3.5 py-2 text-xs text-[#94A3B8]">
               <div className="flex items-center gap-2 font-mono">
                 <TerminalIcon className="h-3.5 w-3.5 text-[#38BDF8]" />
                 <span className="text-[#E2E8F0]">bash@izole:{cwd}</span>
                 {selectedFilePath && (
-                  <span className="text-[#64748B]">· hedef: {selectedFilePath}</span>
+                  <span className="hidden sm:inline text-[#64748B]">· hedef: {selectedFilePath}</span>
                 )}
               </div>
               <div className="flex items-center gap-3 font-mono tabular-nums">
@@ -1371,11 +1809,30 @@ export function TerminalPanel({
                   </span>
                 )}
                 <span>{lines.length} satır</span>
+                <button
+                  type="button"
+                  onClick={() => setTerminalExpanded((v) => !v)}
+                  className="text-[#94A3B8] hover:text-white"
+                  title={terminalExpanded ? 'Terminali küçült' : 'Terminali genişlet'}
+                >
+                  {terminalExpanded ? (
+                    <Minimize2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <Maximize2 className="h-3.5 w-3.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={onClearLines}
+                  className="text-[#94A3B8] hover:text-[#FCA5A5]"
+                  title="Ekranı temizle"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
               </div>
             </div>
 
-            {/* Linux Bash + Ajan Hızlı Komut Çubuğu */}
-            <div className="flex flex-wrap items-center gap-1.5 border-b border-[#1E293B] bg-[#111C33] px-3 py-2">
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-[#1E293B] bg-[#111C33] px-3 py-1.5">
               {[
                 { label: 'ls -la', run: () => void runShellCommand('ls -la') },
                 { label: 'git status', run: () => void runShellCommand('git status') },
@@ -1388,15 +1845,6 @@ export function TerminalPanel({
                 { label: 'node', run: () => runQuickActionForFile('node') },
                 { label: 'python3', run: () => runQuickActionForFile('python3') },
                 { label: 'tsc', run: () => runQuickActionForFile('tsc') },
-                {
-                  label: 'insa',
-                  run: () => {
-                    setCommandInput(
-                      'insa "Python ile asal sayı üretici ve ikili arama modülü yaz" --out=projeler/algoritma.py'
-                    );
-                    inputRef.current?.focus();
-                  },
-                },
                 { label: 'pkg list', run: () => void runShellCommand('pkg list') },
                 { label: 'help', run: () => void runShellCommand('help') },
               ].map((btn) => (
@@ -1405,17 +1853,18 @@ export function TerminalPanel({
                   type="button"
                   disabled={running || !backendAvailable}
                   onClick={btn.run}
-                  className="whitespace-nowrap shrink-0 rounded border border-[#334155] bg-[#0F172A] px-2 py-1 font-mono text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white disabled:opacity-50"
+                  className="whitespace-nowrap shrink-0 rounded border border-[#334155] bg-[#0F172A] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white disabled:opacity-50"
                 >
                   {btn.label}
                 </button>
               ))}
             </div>
 
-            {/* Çıktı Ekranı */}
             <div
               ref={scrollContainerRef}
-              className="h-[390px] overflow-y-auto p-4 font-mono text-xs leading-relaxed lab-scroll-dark"
+              className={`${
+                terminalExpanded ? 'h-[420px]' : 'h-[240px]'
+              } overflow-y-auto p-3.5 font-mono text-xs leading-relaxed transition-all lab-scroll-dark`}
             >
               {lines.length === 0 ? (
                 <div className="text-[#64748B]">
@@ -1454,10 +1903,9 @@ export function TerminalPanel({
               )}
             </div>
 
-            {/* Etkileşimli Komut Satırı */}
             <form
               onSubmit={handleSubmit}
-              className="flex flex-col gap-2 border-t border-[#1E293B] bg-[#0B1220] p-3 sm:flex-row sm:items-center"
+              className="flex flex-col gap-2 border-t border-[#1E293B] bg-[#0B1220] p-2.5 sm:flex-row sm:items-center"
             >
               <span className="shrink-0 font-mono text-xs text-[#38BDF8] select-none">
                 {cwd === '/' ? '~' : cwd} $
@@ -1469,12 +1917,12 @@ export function TerminalPanel({
                 onChange={(e) => setCommandInput(e.target.value)}
                 onKeyDown={handleInputKeyDown}
                 placeholder='Bash veya ajan komutu (ör. grep -rn SELECT ornekler | wc -l, git init, analiz ...)'
-                className="flex-1 rounded-md border border-[#334155] bg-[#0F172A] px-3 py-2 font-mono text-xs text-[#F8FAFC] placeholder:text-[#64748B] focus:border-[#3B82F6] focus:outline-none"
+                className="flex-1 rounded border border-[#334155] bg-[#0F172A] px-3 py-1.5 font-mono text-xs text-[#F8FAFC] placeholder:text-[#64748B] focus:border-[#3B82F6] focus:outline-none"
               />
               <button
                 type="submit"
                 disabled={running || !backendAvailable || !commandInput.trim()}
-                className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 rounded-md bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50"
+                className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 rounded bg-[#2563EB] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50"
               >
                 {running && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 <span>{running ? 'Çalışıyor...' : 'Çalıştır'}</span>
@@ -1482,95 +1930,12 @@ export function TerminalPanel({
             </form>
           </section>
 
-          {/* Satır İçi Dosya Düzenleyici */}
-          {editingFile && (
-            <section className="rounded-xl border border-[#E2E5EA] bg-white overflow-hidden">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E5EA] px-4 py-2.5">
-                <div className="flex items-center gap-2 text-xs font-semibold text-[#111827]">
-                  <Pencil className="h-3.5 w-3.5 text-[#1D4ED8]" />
-                  <span className="font-mono">{editingFile.path}</span>
-                  {savedNotice && (
-                    <span className="inline-flex items-center gap-1 text-[#15803D]">
-                      <Check className="h-3.5 w-3.5" />
-                      {savedNotice}
-                    </span>
-                  )}
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={savingFile}
-                    onClick={() => void handleSaveEditedFile()}
-                    className="rounded-md bg-[#1D4ED8] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50"
-                  >
-                    {savingFile ? 'Kaydediliyor...' : 'Kaydet'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await handleSaveEditedFile();
-                      await runShellCommand(`analiz ${editingFile.path}`);
-                    }}
-                    className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC]"
-                  >
-                    Kaydet &amp; Analiz Et
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setEditingFile(null)}
-                    className="rounded-md border border-[#CBD5E1] bg-white p-1.5 text-[#475569] hover:bg-[#F8FAFC]"
-                    aria-label="Düzenleyiciyi kapat"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-              <textarea
-                rows={10}
-                value={editingFile.content}
-                onChange={(e) =>
-                  setEditingFile((prev) => (prev ? { ...prev, content: e.target.value } : null))
-                }
-                className="w-full resize-y bg-[#FAFBFD] p-4 font-mono text-xs leading-6 text-[#111827] focus:bg-white focus:outline-none"
-              />
-            </section>
-          )}
-
-          {/* İzole HTML Canlı Önizleme */}
-          {previewHtml && (
-            <section className="rounded-xl border border-[#E2E5EA] bg-white overflow-hidden">
-              <div className="flex items-center justify-between border-b border-[#E2E5EA] px-4 py-2.5 text-xs">
-                <div className="flex items-center gap-2 font-semibold text-[#111827]">
-                  <ShieldCheck className="h-4 w-4 text-[#15803D]" />
-                  <span>İzole HTML Canlı Önizleme:</span>
-                  <span className="font-mono text-[#1D4ED8]">{previewHtml.path}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setPreviewHtml(null)}
-                  className="rounded-md border border-[#CBD5E1] bg-white p-1 text-[#475569] hover:bg-[#F8FAFC]"
-                  aria-label="Önizlemeyi kapat"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              <iframe
-                title={`Önizleme: ${previewHtml.path}`}
-                sandbox="allow-scripts"
-                srcDoc={previewHtml.html}
-                className="h-[460px] w-full border-0 bg-white"
-              />
-            </section>
-          )}
-
-          {/* Alt İzolasyon Garantisi Notu */}
-          <div className="flex items-center gap-2 rounded-xl border border-[#E2E5EA] bg-white px-4 py-3 text-xs text-[#4B5563]">
+          <div className="flex items-center gap-2 rounded-xl border border-[#E2E5EA] bg-white px-4 py-2.5 text-xs text-[#4B5563]">
             <ShieldCheck className="h-4 w-4 shrink-0 text-[#15803D]" />
             <span>
               <strong>İzolasyon:</strong> Her oturum geçici bir klasöre hapsedilir; sunucu sistem
               yolları (<span className="font-mono">/etc</span>, <span className="font-mono">/app</span>
-              ), kök dışı <span className="font-mono">..</span> ve gizli anahtarlar (
-              <span className="font-mono">GEMINI_API_KEY</span>) kabuğa kesinlikle aktarılmaz.
+              ), kök dışı <span className="font-mono">..</span> ve gizli anahtarlar kabuğa aktarılmaz.
             </span>
           </div>
         </div>

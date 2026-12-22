@@ -368,77 +368,31 @@ Kurallar:
         };
       }
 
-      // Üretilen kodu gerçek Seviye 2 A1–A7 yerel hattıyla doğrula!
+      // Üretilen kodu gerçek Seviye 2 A1–A7 orkestratörüyle doğrula ve gerekirse A3/A6 ile otomatik iyileştir!
       let verificationReport: BuildResult['verificationReport'] = null;
       if (parsed.data.verifyWithPipeline) {
-        if (language === 'HTML') {
-          const scriptMatch = code.match(/<script>([\s\S]*?)<\/script>/i);
-          if (scriptMatch && scriptMatch[1].trim()) {
-            const a1Html = await runA1StaticDiscovery(scriptMatch[1].trim(), 'JavaScript');
-            const a2Html = runLocalA2RootCause(scriptMatch[1].trim(), a1Html, 'all');
-            const clean = a2Html.findings.length === 0 && !a1Html.metrics.hasSyntaxError;
-            verificationReport = {
-              runId: `${buildId}-verify`,
-              createdAt,
-              totalDurationMs: Date.now() - start,
-              retryCount: 0,
-              maxRetries: 0,
-              backendMode: 'local_full_pipeline',
-              backendNotice: null,
-              verdict: clean ? 'verified_clean' : 'needs_attention',
-              finalConfidence: clean ? 'medium' : 'low',
-              confidenceReason: clean
-                ? 'Tarayıcı içi JavaScript kodu A1 AST ve A2 kök neden kontrolünden sıfır hatayla geçti (DOM ortamı Node sandbox dışında olduğu için çalışma zamanı önizlemede doğrulanır).'
-                : `Tarayıcı içi JavaScript analizinde ${a2Html.findings.length} bulgu tespit edildi.`,
-              summary: a2Html.summary,
-              metrics: a1Html.metrics,
-              findings: a2Html.findings.map((f) => ({
-                ...f,
-                sources: ['A1', 'A2'],
-                resolvedByFix: null,
-                disputeNote: null,
-              })),
-              conflicts: [],
-              unresolvedIssues: a2Html.findings.map((f) => `${f.id} (Satır ${f.line}): ${f.title}`),
-              dismissedFalsePositives: a2Html.dismissedStaticFindings,
-              causalChains: a2Html.causalChains,
-              fixedCode: '',
-              patchChanges: [],
-              a4Tests: null,
-              execution: {
-                executed: false,
-                status: 'not_run',
-                reason: 'HTML/DOM betikleri Canlı Önizleme iframe ortamında çalışır; sunucu Node.js sandbox DOM içermez.',
-                isolationDetails: [],
-                runtimeName: 'çalıştırılmadı',
-                totalTests: 0,
-                originalPassed: 0,
-                originalFailed: 0,
-                fixedPassed: 0,
-                fixedFailed: 0,
-                results: [],
-              },
-              auditorReview: {
-                approved: clean,
-                verdictSummary: clean
-                  ? 'AST ve güvenlik kontrolünden geçti (innerHTML/eval bulunmadı).'
-                  : `${a2Html.findings.length} statik bulgu incelenmelidir.`,
-                checkedFindings: [],
-                newIssuesIntroduced: [],
-                feedbackForFixer: [],
-                confidence: clean ? 'medium' : 'low',
-              },
-              trace: [],
-              limitations: ['HTML/DOM etkileşimleri izole Canlı Önizleme sekmesinde denenmelidir.'],
-            };
-          }
+        verificationReport = await runLevel2Pipeline({
+          code,
+          languageHint: language,
+          focus: 'all',
+          engineMode: 'local',
+        });
+        if (
+          verificationReport.fixedCode &&
+          verificationReport.fixedCode !== code &&
+          verificationReport.auditorReview?.approved &&
+          !verificationReport.metrics.hasSyntaxError
+        ) {
+          code = verificationReport.fixedCode;
+          plan.steps = [
+            ...plan.steps,
+            `[Orkestratör A3/A6] ${verificationReport.patchChanges.length} iyileştirme otomatik uygulanıp doğrulandı.`,
+          ];
         } else {
-          verificationReport = await runLevel2Pipeline({
-            code,
-            languageHint: language,
-            focus: 'all',
-            engineMode: 'local',
-          });
+          plan.steps = [
+            ...plan.steps,
+            `[Orkestratör A1–A7] ${verificationReport.verdict} (${verificationReport.findings.length} bulgu, güven: ${verificationReport.finalConfidence}).`,
+          ];
         }
       }
 

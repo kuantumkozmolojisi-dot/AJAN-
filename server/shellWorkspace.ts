@@ -1263,6 +1263,15 @@ export async function executeTerminalCommand(params: {
         }
       }
 
+      if (targetLanguage === 'auto' && outPathArg) {
+        const ext = path.posix.extname(outPathArg).toLowerCase();
+        if (ext === '.html' || ext === '.htm') targetLanguage = 'HTML';
+        else if (ext === '.js' || ext === '.mjs') targetLanguage = 'JavaScript';
+        else if (ext === '.ts') targetLanguage = 'TypeScript';
+        else if (ext === '.py') targetLanguage = 'Python';
+        else if (ext === '.sql') targetLanguage = 'SQL';
+      }
+
       const prompt = promptParts.join(' ').trim();
       if (prompt.length < 3) {
         return reply({
@@ -1322,27 +1331,33 @@ export async function executeTerminalCommand(params: {
         buildSummary = local.plan.summary;
       }
 
+      const verifyReport = await runLevel2Pipeline({
+        code: builtCode,
+        languageHint: builtLang,
+        focus: 'all',
+        engineMode: 'local',
+      });
+      if (
+        verifyReport.fixedCode &&
+        verifyReport.fixedCode !== builtCode &&
+        verifyReport.auditorReview?.approved &&
+        !verifyReport.metrics.hasSyntaxError
+      ) {
+        builtCode = verifyReport.fixedCode;
+        buildSteps = [
+          ...buildSteps,
+          `[Orkestratör A3/A6] ${verifyReport.patchChanges.length} iyileştirme uygulanıp doğrulandı.`,
+        ];
+      }
+
       const targetSavePath = outPathArg ? outPathArg : `/projeler/${builtFile}`;
       const written = writeWorkspaceFile(session, targetSavePath, builtCode);
       if (!written.ok) return reply({ exitCode: 1, stderr: written.error });
 
-      let verifyNote = 'Doğrulandı';
-      let verifyReport: FullAnalysisReport | null = null;
-      if (builtLang === 'HTML') {
-        const a1 = await runA1StaticDiscovery(builtCode, 'HTML');
-        verifyNote =
-          a1.findings.length === 0 && !a1.metrics.hasSyntaxError
-            ? 'HTML + <script> A1 AST temiz (0 bulgu)'
-            : `${a1.findings.length} statik bulgu`;
-      } else {
-        verifyReport = await runLevel2Pipeline({
-          code: builtCode,
-          languageHint: builtLang,
-          focus: 'all',
-          engineMode: 'local',
-        });
-        verifyNote = `A1–A7: ${verifyReport.verdict} (${verifyReport.findings.length} bulgu, test: ${verifyReport.execution.fixedPassed}/${verifyReport.execution.totalTests})`;
-      }
+      const verifyNote =
+        builtLang === 'HTML'
+          ? `HTML + <script> A1–A7: ${verifyReport.verdict} (${verifyReport.findings.length} bulgu)`
+          : `A1–A7: ${verifyReport.verdict} (${verifyReport.findings.length} bulgu, test: ${verifyReport.execution.fixedPassed}/${verifyReport.execution.totalTests})`;
 
       const buildResult: BuildResult = {
         buildId: `bld-${crypto.randomUUID().slice(0, 8)}`,

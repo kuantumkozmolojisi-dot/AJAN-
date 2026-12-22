@@ -33,11 +33,11 @@ const STORAGE_HISTORY_KEY = 'kod_denetim_l2_history_v1';
 
 const NAV_ITEMS: Array<{ id: ActiveTab; label: string }> = [
   { id: 'analyze', label: 'Analiz' },
+  { id: 'terminal', label: 'Stüdyo' },
   { id: 'builder', label: 'İnşa Et' },
   { id: 'tests', label: 'Testler' },
   { id: 'diff', label: 'Farklar' },
   { id: 'trace', label: 'İz' },
-  { id: 'terminal', label: 'Terminal' },
   { id: 'architecture', label: 'Mimari' },
 ];
 
@@ -576,6 +576,7 @@ export default function App() {
             fixedCode={report?.fixedCode ?? ''}
             detectedLanguage={previewMetrics.detectedLanguage}
             backendAvailable={backendAvailable}
+            engineMode={engineMode}
             onAppendLines={(newLines) =>
               setTerminalLines((prev) => [...prev, ...newLines].slice(-400))
             }
@@ -591,6 +592,11 @@ export default function App() {
               setHighlightedLine(null);
               setAgents(createInitialAgents());
               setActiveTab('analyze');
+            }}
+            onSyncReport={(syncedReport) => {
+              setReport(syncedReport);
+              setRetryCount(syncedReport.retryCount);
+              setLiveTrace(syncedReport.trace);
             }}
             pendingFileToSync={pendingTerminalFile}
             onConsumedPendingFile={() => setPendingTerminalFile(null)}

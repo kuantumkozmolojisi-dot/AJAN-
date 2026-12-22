@@ -546,6 +546,29 @@ function analyzeJsAst(
           isDeterministic: true,
         });
       }
+      if (
+        test?.type === 'BinaryExpression' &&
+        (test.operator === '&' || test.operator === '|') &&
+        (test.left as GenericAstNode | undefined)?.type !== 'Literal' &&
+        (test.right as GenericAstNode | undefined)?.type !== 'Literal'
+      ) {
+        const line = test.loc?.start.line ?? n.loc?.start.line ?? 1;
+        const suggested = test.operator === '&' ? '&&' : '||';
+        pushUnique({
+          id: `a1-bitwise-cond-${line}`,
+          ruleId: 'bitwise-in-condition',
+          analyzer: 'acorn_ast',
+          title: `Koşul içinde mantıksal yerine bitsel operatör (\`${test.operator}\`)`,
+          severity: 'high',
+          category: 'logic',
+          line,
+          column: (test.loc?.start.column ?? 0) + 1,
+          snippet: getLineSnippet(originalLines, line),
+          evidence: `\`if (...)\` testinde \`${suggested}\` yerine bitsel \`${test.operator}\` kullanılmış; kısa devre (short-circuit) çalışmaz.`,
+          confidence: 'high',
+          isDeterministic: true,
+        });
+      }
       if (test?.type === 'Literal' && typeof test.value === 'boolean') {
         const line = test.loc?.start.line ?? n.loc?.start.line ?? 1;
         pushUnique({
@@ -927,6 +950,7 @@ function analyzeJsAst(
       const n = node as unknown as GenericAstNode;
       if (n.computed) {
         const prop = n.property as GenericAstNode | undefined;
+        const obj = n.object as GenericAstNode | undefined;
         if (
           prop?.type === 'UnaryExpression' &&
           prop.operator === '-' &&
@@ -946,6 +970,30 @@ function analyzeJsAst(
             line,
             snippet: getLineSnippet(originalLines, line),
             evidence: `JavaScript'te \`arr[-${idxVal}]\` sondan eleman getirmez, her zaman \`undefined\` döner; \`arr.at(-${idxVal})\` kullanılmalıdır.`,
+            confidence: 'high',
+            isDeterministic: true,
+          });
+        }
+
+        if (
+          obj?.type === 'Identifier' &&
+          typeof obj.name === 'string' &&
+          prop?.type === 'MemberExpression' &&
+          (prop.object as GenericAstNode | undefined)?.type === 'Identifier' &&
+          (prop.object as GenericAstNode).name === obj.name &&
+          (prop.property as GenericAstNode | undefined)?.name === 'length'
+        ) {
+          const line = n.loc?.start.line ?? 1;
+          pushUnique({
+            id: `a1-arr-len-idx-${line}`,
+            ruleId: 'off-by-one-array-index',
+            analyzer: 'acorn_ast',
+            title: `Dizi uzunluğuyla doğrudan indeksleme (\`${obj.name}[${obj.name}.length]\`)`,
+            severity: 'high',
+            category: 'bug',
+            line,
+            snippet: getLineSnippet(originalLines, line),
+            evidence: `Diziler 0 tabanlı olduğu için \`${obj.name}[${obj.name}.length]\` her zaman \`undefined\` döner; \`${obj.name}[${obj.name}.length - 1]\` veya \`.at(-1)\` kullanılmalıdır.`,
             confidence: 'high',
             isDeterministic: true,
           });
@@ -1295,6 +1343,64 @@ function analyzeJsAst(
               line,
               snippet: getLineSnippet(originalLines, line),
               evidence: '`JSON.parse()` çağrısının ata düğümlerinde `TryStatement` bulunamadı.',
+              confidence: 'medium',
+              isDeterministic: true,
+            });
+          }
+        }
+
+        if (
+          objName === 'console' &&
+          typeof propName === 'string' &&
+          ['log', 'info', 'debug', 'warn', 'error'].includes(propName)
+        ) {
+          const secretArg = args.find(
+            (a) =>
+              a.type === 'Identifier' &&
+              typeof a.name === 'string' &&
+              /(password|passwd|secret|api_?key|private_?key|token)/i.test(a.name) &&
+              !/(count|len|length|size|index|idx|valid|ok|exists|prefix)$/i.test(a.name)
+          );
+          if (secretArg) {
+            pushUnique({
+              id: `a1-console-secret-${line}`,
+              ruleId: 'console-log-secret',
+              analyzer: 'acorn_ast',
+              title: `Günlüğe hassas veri (\`${String(secretArg.name)}\`) yazdırılması`,
+              severity: 'medium',
+              category: 'security',
+              line,
+              snippet: getLineSnippet(originalLines, line),
+              evidence: `\`console.${propName}()\` çağrısına doğrudan hassas değişken (\`${String(secretArg.name)}\`) verilmiş; log dosyalarına sızabilir.`,
+              confidence: 'high',
+              isDeterministic: true,
+            });
+          }
+        }
+
+        if (propName === 'then') {
+          const parent = ancestors[ancestors.length - 2] as unknown as GenericAstNode | undefined;
+          const grandParent = ancestors[ancestors.length - 3] as unknown as GenericAstNode | undefined;
+          const hasCatchChain =
+            parent?.type === 'MemberExpression' &&
+            ['catch', 'finally'].includes(String((parent.property as GenericAstNode | undefined)?.name ?? ''));
+          const isStandaloneStmt = parent?.type === 'ExpressionStatement';
+          const isInTryOrReturned =
+            isInsideTryStatement(ancestors as unknown as GenericAstNode[]) ||
+            parent?.type === 'ReturnStatement' ||
+            parent?.type === 'AwaitExpression' ||
+            grandParent?.type === 'AwaitExpression';
+          if (isStandaloneStmt && !hasCatchChain && !isInTryOrReturned) {
+            pushUnique({
+              id: `a1-unhandled-then-${line}`,
+              ruleId: 'promise-unhandled-then',
+              analyzer: 'acorn_ast',
+              title: '`.catch()` içermeyen bağımsız `.then()` Promise zinciri',
+              severity: 'medium',
+              category: 'logic',
+              line,
+              snippet: getLineSnippet(originalLines, line),
+              evidence: 'Promise zinciri `.catch(...)` veya `try/await` ile korunmuyor; reddedilen hatalar yakalanmaz.',
               confidence: 'medium',
               isDeterministic: true,
             });
@@ -1831,7 +1937,7 @@ for node in ast.walk(tree):
                     "evidence": "Loader=SafeLoader olmadan yaml.load() rastgele Python nesnesi oluşturabilir; yaml.safe_load() kullanılmalıdır.",
                     "confidence": "high"
                 })
-        # requests.get/post without timeout
+        # requests.get/post without timeout or verify=False
         if isinstance(node.func, ast.Attribute) and node.func.attr in ("get", "post", "put", "delete", "patch", "head", "request") and isinstance(node.func.value, ast.Name) and node.func.value.id == "requests":
             has_timeout = any(kw.arg == "timeout" for kw in node.keywords)
             if not has_timeout:
@@ -1844,6 +1950,17 @@ for node in ast.walk(tree):
                     "evidence": "timeout=... verilmediğinde yanıt vermeyen sunucular iş parçacığını süresiz kilitleyebilir.",
                     "confidence": "high"
                 })
+            for kw in node.keywords:
+                if kw.arg == "verify" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
+                    result["issues"].append({
+                        "ruleId": "py-requests-verify-false",
+                        "title": "TLS sertifika doğrulaması kapatılmış (verify=False)",
+                        "severity": "high",
+                        "category": "security",
+                        "line": int(node.lineno),
+                        "evidence": "verify=False SSL/TLS sertifika kontrolünü devre dışı bırakarak ortadaki adam (MITM) saldırısına kapı açar.",
+                        "confidence": "high"
+                    })
         # tempfile.mktemp
         if isinstance(node.func, ast.Attribute) and node.func.attr == "mktemp" and isinstance(node.func.value, ast.Name) and node.func.value.id == "tempfile":
             result["issues"].append({
@@ -2402,6 +2519,36 @@ export async function runA1StaticDiscovery(
           snippet: getLineSnippet(lines, idx + 1),
           evidence: 'Satır içi olay nitelikleri CSP ile uyumsuzdur; `addEventListener` tercih edilmelidir.',
           confidence: 'medium',
+          isDeterministic: true,
+        });
+      }
+      if (/<a\b[^>]*\btarget\s*=\s*["']_blank["'][^>]*>/i.test(lineText) && !/\brel\s*=\s*["'][^"']*\bnoopener\b/i.test(lineText)) {
+        findings.push({
+          id: `a1-html-noopener-${idx + 1}`,
+          ruleId: 'html-noopener-missing',
+          analyzer: 'heuristic_rule',
+          title: 'Dış bağlantıda `rel="noopener noreferrer"` eksik (`target="_blank"`)',
+          severity: 'medium',
+          category: 'security',
+          line: idx + 1,
+          snippet: getLineSnippet(lines, idx + 1),
+          evidence: '`target="_blank"` açılan sayfa `window.opener` üzerinden ana sekmeyi yönlendirebilir (Reverse Tabnabbing).',
+          confidence: 'high',
+          isDeterministic: true,
+        });
+      }
+      if (/<script\b[^>]*\bsrc\s*=\s*["']http:\/\//i.test(lineText)) {
+        findings.push({
+          id: `a1-html-http-script-${idx + 1}`,
+          ruleId: 'html-insecure-script-src',
+          analyzer: 'heuristic_rule',
+          title: 'Şifresiz HTTP üzerinden harici `<script>` yüklemesi',
+          severity: 'high',
+          category: 'security',
+          line: idx + 1,
+          snippet: getLineSnippet(lines, idx + 1),
+          evidence: 'HTTPS yerine `http://` ile betik yüklemek ağ dinleme ve kod enjeksiyonuna açıktır.',
+          confidence: 'high',
           isDeterministic: true,
         });
       }

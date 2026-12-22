@@ -268,6 +268,7 @@ function fixJsTsCode(
             const cleanedRhs = rhs
               .replace(/"([^"]*)"/g, (_m, inner: string) => `"${inner.replace(/<\/?[a-zA-Z][^>]*>/g, '')}"`)
               .replace(/'([^']*)'/g, (_m, inner: string) => `'${inner.replace(/<\/?[a-zA-Z][^>]*>/g, '')}'`)
+              .replace(/`([^`]*)`/g, (_m, inner: string) => `\`${inner.replace(/<\/?[a-zA-Z][^>]*>/g, '')}\``)
               .replace(/\s*\+\s*""(?=\s*;|\s*$)/g, '')
               .replace(/\s*\+\s*''(?=\s*;|\s*$)/g, '');
             trackedLines[idx] = prefix + cleanedRhs;
@@ -466,6 +467,60 @@ function fixJsTsCode(
             trackedLines[idx] = next;
             needCryptoImport = true;
             record(idx, f.id, '`Math.random()` token üretimi kriptografik `crypto.randomBytes(16)` ile değiştirildi.', 'Tahmin edilebilir sözde rastgele sayı üretecinin güvenlik açıklarına yol açmasını önler.');
+          }
+        }
+        break;
+      }
+      case 'off-by-one-array-index': {
+        const next = orig.replace(/([a-zA-Z_$][\w$]*)\[\s*\1\.length\s*\]/g, '$1[$1.length - 1]');
+        if (next !== orig) {
+          trackedLines[idx] = next;
+          record(idx, f.id, '`dizi[dizi.length]` indeksi `dizi[dizi.length - 1]` olarak düzeltildi.', 'Dizi sınırının 1 adım dışından `undefined` okunmasını engeller.');
+        }
+        break;
+      }
+      case 'bitwise-in-condition': {
+        const next = orig
+          .replace(/(\b(?:if|while)\s*\([^()]*?)\s&\s(?![&=])([^()]*?\))/, '$1 && $2')
+          .replace(/(\b(?:if|while)\s*\([^()]*?)\s\|\s(?![|=])([^()]*?\))/, '$1 || $2');
+        if (next !== orig) {
+          trackedLines[idx] = next;
+          record(idx, f.id, 'Koşul içindeki bitsel operatör mantıksal operatöre (`&&`/`||`) çevrildi.', 'Kısa devre mantıksal değerlendirmeyi geri kazandırır.');
+        }
+        break;
+      }
+      case 'console-log-secret': {
+        const next = orig.replace(
+          /(\bconsole\.(?:log|info|debug|warn|error)\s*\()(.*)$/gi,
+          (_m, prefix: string, rest: string) => {
+            const sanitized = rest.replace(
+              /(?<![."'`\w$])((?:[a-zA-Z_$][\w$]*\.)*(?:[a-zA-Z_$][\w$]*)?(?:password|passwd|secret|api_?key|private_?key|token)[\w$]*)(?!["'`\w$:])/gi,
+              '"[GİZLENDİ]"'
+            );
+            return `${prefix}${sanitized}`;
+          }
+        );
+        if (next !== orig) {
+          trackedLines[idx] = next;
+          record(idx, f.id, 'Günlüğe yazılan hassas değişken maskelendi (`[GİZLENDİ]`).', 'Gizli anahtar/parola bilgisinin log çıktısına sızmasını engeller.');
+        }
+        break;
+      }
+      case 'open-redirect': {
+        const redMatch = orig.match(/^(\s*[a-zA-Z_$][\w$]*\.redirect\s*\(\s*)(req\.(?:query|body|params)\.[a-zA-Z_$][\w$.]*)\s*(\)\s*;?\s*)$/);
+        if (redMatch) {
+          const targetExpr = redMatch[2];
+          trackedLines[idx] = `${redMatch[1]}(typeof ${targetExpr} === "string" && ${targetExpr}.startsWith("/") && !${targetExpr}.startsWith("//") ? ${targetExpr} : "/")${redMatch[3]}`;
+          record(idx, f.id, '`res.redirect()` hedefi yalnızca güvenli göreli `/` yollarıyla sınırlandı.', 'Saldırganların harici oltalama sitelerine yönlendirme yapmasını (Open Redirect) engeller.');
+        }
+        break;
+      }
+      case 'promise-unhandled-then': {
+        if (/\.then\s*\([^;]*\)\s*;?\s*$/.test(orig) && !/\.catch\s*\(/.test(orig)) {
+          const next = orig.replace(/\)\s*;?\s*$/, ').catch((err) => console.error(err));');
+          if (next !== orig) {
+            trackedLines[idx] = next;
+            record(idx, f.id, '`.then()` zincirine `.catch()` hata yakalayıcı eklendi.', 'Yakalanmamış Promise reddi (unhandled rejection) riskini önler.');
           }
         }
         break;
@@ -700,6 +755,19 @@ function fixPythonCode(
         }
         break;
       }
+      case 'py-requests-verify-false': {
+        const next = orig.replace(/(\bverify\s*=\s*)False\b/, '$1True');
+        if (next !== orig) {
+          lines[idx] = next;
+          record(
+            idx,
+            f.id,
+            '`verify=False` ayarı güvenli `verify=True` olarak güncellendi.',
+            'TLS/SSL sertifika doğrulamasını yeniden etkinleştirerek ortadaki adam (MITM) saldırısını önler.'
+          );
+        }
+        break;
+      }
       default:
         break;
     }
@@ -774,6 +842,78 @@ function fixSqlCode(
   return { fixedCode: lines.join('\n'), changes };
 }
 
+function fixHtmlCode(
+  code: string,
+  a1Output: A1Output,
+  a2Output: A2Output
+): { fixedCode: string; changes: PatchChange[] } {
+  const lines = code.split('\n');
+  const changes: PatchChange[] = [];
+
+  const record = (lineIdx: number, staticId: string, description: string, rationale: string) => {
+    changes.push({
+      findingId: findingIdFor(a2Output, staticId),
+      description,
+      lineRange: String(lineIdx + 1),
+      rationale,
+    });
+  };
+
+  for (const f of a1Output.findings) {
+    const idx = f.line - 1;
+    if (idx < 0 || idx >= lines.length) continue;
+    const orig = lines[idx];
+
+    if (f.ruleId === 'html-noopener-missing') {
+      const next = orig.replace(
+        /(<a\b[^>]*\btarget\s*=\s*["']_blank["'][^>]*)(>)/i,
+        '$1 rel="noopener noreferrer"$2'
+      );
+      if (next !== orig) {
+        lines[idx] = next;
+        record(idx, f.id, 'Dış bağlantıya `rel="noopener noreferrer"` eklendi.', 'Yeni sekmede açılan sayfanın `window.opener` üzerinden ana sekmeyi yönlendirmesini engeller.');
+      }
+    } else if (f.ruleId === 'html-insecure-script-src') {
+      const next = orig.replace(/(<script\b[^>]*\bsrc\s*=\s*["'])http:\/\//i, '$1https://');
+      if (next !== orig) {
+        lines[idx] = next;
+        record(idx, f.id, 'Harici `<script>` kaynağı `http://` yerine `https://` protokolüne yükseltildi.', 'Şifresiz bağlantı üzerinden betik kurcalanmasını (MITM) engeller.');
+      }
+    }
+  }
+
+  let workingHtml = lines.join('\n');
+  // Satır içi <script> blokları içindeki JavaScript hatalarını da Acorn-güvenli fixJsTsCode ile düzelt
+  const scriptRe = /(<script\b[^>]*>)([\s\S]*?)(<\/script>)/gi;
+  workingHtml = workingHtml.replace(scriptRe, (full, openTag: string, body: string, closeTag: string, offset: number) => {
+    if (/type\s*=\s*["']application\/json["']/i.test(openTag) || !body.trim()) return full;
+    const lineOffset = workingHtml.slice(0, offset + openTag.length).split('\n').length - 1;
+    const bodyLineCount = body.split('\n').length;
+    const scopedFindings = a1Output.findings
+      .filter((item) => item.analyzer === 'acorn_ast' && item.line > lineOffset && item.line <= lineOffset + bodyLineCount)
+      .map((item) => ({ ...item, line: item.line - lineOffset }));
+    if (scopedFindings.length === 0) return full;
+
+    const scopedA1: A1Output = {
+      ...a1Output,
+      findings: scopedFindings,
+    };
+    const jsFix = fixJsTsCode(body, scopedA1, a2Output, [], 'JavaScript');
+    if (jsFix.changes.length === 0 || jsFix.fixedCode === body) return full;
+
+    jsFix.changes.forEach((c) => {
+      const mappedLine = Number(c.lineRange) + lineOffset;
+      changes.push({
+        ...c,
+        lineRange: Number.isFinite(mappedLine) ? String(mappedLine) : c.lineRange,
+      });
+    });
+    return `${openTag}${jsFix.fixedCode}${closeTag}`;
+  });
+
+  return { fixedCode: workingHtml, changes };
+}
+
 export function runLocalA3Fix(params: {
   code: string;
   a1Output: A1Output;
@@ -817,6 +957,10 @@ export function runLocalA3Fix(params: {
     changes = res.changes;
   } else if (lang === 'SQL') {
     const res = fixSqlCode(code, a1Output, a2Output);
+    fixedCode = res.fixedCode;
+    changes = res.changes;
+  } else if (lang === 'HTML') {
+    const res = fixHtmlCode(code, a1Output, a2Output);
     fixedCode = res.fixedCode;
     changes = res.changes;
   }

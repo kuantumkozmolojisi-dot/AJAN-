@@ -269,6 +269,41 @@ const RULE_KNOWLEDGE: Record<string, RuleKnowledge> = {
     impact: 'Girdi temizlenmeden (sanitize) verilirse kalıcı veya yansıtılmış XSS açığına neden olur.',
     fixHint: 'Düz metin olarak JSX `{deger}` render edin ya da DOMPurify gibi güvenilir bir HTML temizleyici kullanın.',
   },
+  'off-by-one-array-index': {
+    rootCause: 'Dizi `dizi[dizi.length]` biçiminde geçerli son indeks (`length - 1`) yerine dizi uzunluğuyla indekslenmiş.',
+    impact: 'Her zaman `undefined` döner ve özellik erişiminde `TypeError` veya hesaplamada `NaN` üretir.',
+    fixHint: 'Son eleman için `dizi[dizi.length - 1]` veya `dizi.at(-1)` kullanın.',
+  },
+  'bitwise-in-condition': {
+    rootCause: '`if`/`while` koşulunda kısa devre mantıksal operatör (`&&`/`||`) yerine bitsel operatör (`&`/`|`) kullanılmış.',
+    impact: 'Her iki taraf da zorunlu değerlendirilir ve bit düzeyi VE/VEYA işlemi boolean mantığıyla uyuşmayan sonuç verir.',
+    fixHint: 'Koşul birleştirmede `&` yerine `&&`, `|` yerine `||` kullanın.',
+  },
+  'promise-unhandled-then': {
+    rootCause: 'Bağımsız `.then()` Promise zincirine `.catch()` eklenmemiş.',
+    impact: 'Asenkron işlem reddedildiğinde yakalanmayan red (unhandled rejection) sürecin çökmesine yol açabilir.',
+    fixHint: 'Zincirin sonuna `.catch((err) => ...)` ekleyin veya `try { await ... } catch (err) {}` yapısına geçin.',
+  },
+  'console-log-secret': {
+    rootCause: 'Parola, API anahtarı veya token taşıyan değişken doğrudan `console.*()` ile günlüğe yazılıyor.',
+    impact: 'Uygulama loglarını gören herkes veya log toplama servisleri hassas kimlik bilgilerine erişebilir.',
+    fixHint: 'Hassas alanı maskeleyin (`***`) veya günlükten tamamen çıkarın.',
+  },
+  'html-noopener-missing': {
+    rootCause: 'Yeni sekmede açılan bağlantıda (`target="_blank"`) `rel="noopener noreferrer"` niteliği unutulmuş.',
+    impact: 'Açılan dış sayfa `window.opener.location` üzerinden kullanıcıyı oltalama sayfasına yönlendirebilir (Reverse Tabnabbing).',
+    fixHint: '`<a ... target="_blank" rel="noopener noreferrer">` niteliğini ekleyin.',
+  },
+  'html-insecure-script-src': {
+    rootCause: 'Harici betik şifresiz `http://` bağlantısı üzerinden yükleniyor.',
+    impact: 'Aynı ağdaki saldırgan betik içeriğini değiştirerek sayfada keyfi kod çalıştırabilir (MITM / XSS).',
+    fixHint: 'Kaynağı `https://` ile yükleyin ve mümkünse `integrity` (SRI) ekleyin.',
+  },
+  'py-requests-verify-false': {
+    rootCause: '`requests` çağrısında `verify=False` verilerek SSL/TLS sertifika doğrulaması kapatılmış.',
+    impact: 'Sahte veya ele geçirilmiş sertifikalarla araya girme (MITM) saldırısı tespit edilmeden başarıya ulaşır.',
+    fixHint: '`verify=True` (varsayılan) kullanın veya kurumsal CA sertifika yolunu `verify="/yol/ca.pem"` ile verin.',
+  },
   // Python kuralları
   'py-mutable-default': {
     rootCause: 'Python varsayılan argümanları (`sepet=[]`, `veri={}`) fonksiyon tanımlandığında YALNIZCA BİR KEZ oluşturulur ve tüm çağrılar arasında paylaşılır.',

@@ -967,3 +967,165 @@ def cek(db_cur, uid):
   assert.ok(pyReport.fixedCode.includes('(uid,)'), pyReport.fixedCode);
 });
 
+test('36. Yeni derin A1 kuralları (off-by-one-array-index, bitwise, secret-log, unhandled-then, HTML/Python) ve A3 düzeltmeleri çalışır', async () => {
+  const jsDeep = `function denetle(arr, a, b, req, res, password, el, isim) {
+  const son = arr[arr.length];
+  if (a & b) {
+    console.log("pw:", password);
+  }
+  fetchData().then((x) => x);
+  el.innerHTML = \`<span>\${isim}</span>\`;
+  res.redirect(req.query.next);
+  return son;
+}`;
+
+  const a1Js = await runA1StaticDiscovery(jsDeep, 'JavaScript');
+  const ruleSet = new Set(a1Js.findings.map((f) => f.ruleId));
+  for (const expected of [
+    'off-by-one-array-index',
+    'bitwise-in-condition',
+    'console-log-secret',
+    'promise-unhandled-then',
+    'xss-innerhtml',
+    'open-redirect',
+  ]) {
+    assert.ok(ruleSet.has(expected), `Beklenen kural eksik: ${expected} (bulunan: ${[...ruleSet].join(', ')})`);
+  }
+
+  const reportJs = await runLevel2Pipeline({
+    code: jsDeep,
+    languageHint: 'JavaScript',
+    focus: 'all',
+    engineMode: 'local',
+  });
+  assert.ok(reportJs.fixedCode.includes('arr[arr.length - 1]'), reportJs.fixedCode);
+  assert.ok(reportJs.fixedCode.includes('a && b'), reportJs.fixedCode);
+  assert.ok(reportJs.fixedCode.includes('[GİZLENDİ]'), reportJs.fixedCode);
+  assert.ok(reportJs.fixedCode.includes('.catch('), reportJs.fixedCode);
+  assert.ok(reportJs.fixedCode.includes('textContent'), reportJs.fixedCode);
+  assert.ok(reportJs.fixedCode.includes('startsWith("/")'), reportJs.fixedCode);
+
+  const postJsA1 = await runA1StaticDiscovery(reportJs.fixedCode, 'JavaScript');
+  assert.equal(postJsA1.metrics.hasSyntaxError, false);
+
+  // HTML tabnabbing + HTTP script src + inline JS otomatik A3 tamiri
+  const badHtml = `<!doctype html>
+<html>
+<head><script src="http://cdn.example.com/lib.js"></script></head>
+<body>
+  <a href="https://example.com" target="_blank">Harici</a>
+  <script>
+    const sayilar = [10, 2, 1];
+    sayilar.sort();
+  </script>
+</body>
+</html>`;
+  const a1Html = await runA1StaticDiscovery(badHtml, 'HTML');
+  assert.ok(a1Html.findings.some((f) => f.ruleId === 'html-noopener-missing'));
+  assert.ok(a1Html.findings.some((f) => f.ruleId === 'html-insecure-script-src'));
+  assert.ok(a1Html.findings.some((f) => f.ruleId === 'array-sort-lexicographic'));
+
+  const reportHtml = await runLevel2Pipeline({
+    code: badHtml,
+    languageHint: 'HTML',
+    focus: 'all',
+    engineMode: 'local',
+  });
+  assert.ok(reportHtml.fixedCode.includes('rel="noopener noreferrer"'), reportHtml.fixedCode);
+  assert.ok(reportHtml.fixedCode.includes('https://cdn.example.com/lib.js'), reportHtml.fixedCode);
+  assert.ok(reportHtml.fixedCode.includes('localeCompare'), reportHtml.fixedCode);
+
+  // Python verify=False TLS kuralı
+  const pyTls = `import requests
+
+def cek():
+    return requests.get("https://api.example.com", verify=False, timeout=5)
+`;
+  const a1Py = await runA1StaticDiscovery(pyTls, 'Python');
+  assert.ok(a1Py.findings.some((f) => f.ruleId === 'py-requests-verify-false'));
+  const reportPy = await runLevel2Pipeline({
+    code: pyTls,
+    languageHint: 'Python',
+    focus: 'all',
+    engineMode: 'local',
+  });
+  assert.ok(reportPy.fixedCode.includes('verify=True'), reportPy.fixedCode);
+});
+
+test('37. Evrensel sıfır-çıkmaz inşa motoru yeni stüdyo araçlarını ve hiç görülmemiş istekleri hatasız üretir', async () => {
+  const webPrompts = [
+    'Canlı regex test aracı yap',
+    'Base64 ve JSON biçimlendirici stüdyosu yap',
+    'Kriptografik şifre ve UUID üreteci uygulaması yap',
+    'Güvenli Markdown önizleyici web aracı yap',
+    'Renk paleti ve WCAG kontrast hesaplayıcı yap',
+    'Dinamik SVG çubuk grafik stüdyosu yap',
+    'Bilgisayara karşı XOX oyunu yap',
+    'Uzay roketi yakıt verimliliği simülatörü web uygulaması yap',
+  ];
+
+  for (const prompt of webPrompts) {
+    const built = buildCodeLocally({ prompt, targetLanguage: 'auto' });
+    assert.equal(built.language, 'HTML', `HTML bekleniyordu: ${prompt}`);
+    const a1Full = await runA1StaticDiscovery(built.code, 'HTML');
+    assert.equal(a1Full.metrics.hasSyntaxError, false, `HTML/JS sözdizimi hatası (${prompt})`);
+    assert.equal(
+      a1Full.findings.length,
+      0,
+      `Beklenmeyen A1 bulgusu (${prompt}): ${a1Full.findings.map((f) => `${f.ruleId}@${f.line}`).join(', ')}`
+    );
+  }
+
+  const codePrompts = [
+    'JavaScript ile matris çarpımı ve transpoz hesaplayan modül yaz',
+    'TypeScript ile BFS en kısa yol graf çözümleyici yaz',
+    'Python ile metinden e-posta ve tarih ayıklayan regex modülü yaz',
+    'JavaScript ile uzay mekiği itki katsayısı 2.4 olan özel hesaplama motoru yaz',
+    'Python ile akustik rezonans katsayısı 1.75 olan dalga hesaplayıcı yaz',
+  ];
+
+  for (const prompt of codePrompts) {
+    const built = buildCodeLocally({ prompt, targetLanguage: 'auto' });
+    const a1 = await runA1StaticDiscovery(built.code, built.language);
+    assert.equal(a1.metrics.hasSyntaxError, false, `Syntax hatası: ${prompt}`);
+    assert.equal(a1.metrics.hasTypeError, false, `TypeScript hatası: ${prompt}`);
+    assert.equal(a1.findings.length, 0, `Bulgular (${prompt}): ${a1.findings.map((f) => f.ruleId).join(', ')}`);
+
+    const run = await executeInIsolatedSandbox({
+      code: built.code,
+      language: built.language as 'JavaScript' | 'TypeScript' | 'Python',
+      timeoutMs: 3000,
+    });
+    assert.equal(run.ok, true, `Sandbox hatası (${prompt}): ${run.stderr}`);
+  }
+});
+
+test('38. Kabuk insa komutu HTML ve Python üzerinde tam A1–A7 orkestratörü ile temiz dosya üretir', async () => {
+  const sess = getOrCreateWorkspaceSession({ sessionId: 'test-orch-shell' });
+  const webRes = await executeTerminalCommand({
+    sessionId: sess.id,
+    command: 'insa "WCAG kontrast ve renk paleti aracı yap" --out=projeler/renk.html',
+  });
+  assert.equal(webRes.exitCode, 0, webRes.stderr);
+  assert.equal(webRes.buildResult?.language, 'HTML');
+  assert.ok(webRes.buildResult?.verificationReport);
+  assert.equal(webRes.buildResult?.verificationReport?.findings.length, 0);
+  assert.ok(webRes.previewHtml?.html.includes('Kontrast'));
+
+  const novelJs = await executeTerminalCommand({
+    sessionId: sess.id,
+    command: 'insa "JavaScript ile fotovoltaik panel verim simülatörü yaz" --out=projeler/solar.js',
+  });
+  assert.equal(novelJs.exitCode, 0, novelJs.stderr);
+  assert.equal(novelJs.buildResult?.language, 'JavaScript');
+  assert.equal(novelJs.buildResult?.verificationReport?.verdict, 'verified_clean');
+
+  const execSolar = await executeTerminalCommand({
+    sessionId: sess.id,
+    command: 'node projeler/solar.js',
+  });
+  assert.equal(execSolar.exitCode, 0, execSolar.stderr);
+  assert.ok(execSolar.stdout.includes('hesaplananDeger'));
+});
+
+

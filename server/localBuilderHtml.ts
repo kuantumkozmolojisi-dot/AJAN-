@@ -1610,3 +1610,841 @@ renderEntries();`;
   return wrapHtml(opts.title, opts.darkTheme, body, script);
 }
 
+export function buildRegexLabHtml(opts: HtmlBuildOptions): string {
+  const body = `    <div class="card">
+      <h1>${escapeHtml(opts.title)}</h1>
+      <p class="sub">Düzenli ifadeleri (Regex) canlı test edin, eşleşmeleri ve yakalama gruplarını inceleyin.</p>
+      <div class="row" style="margin-bottom:10px">
+        <input id="patternInput" type="text" value="\\\\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\\\\.[A-Za-z]{2,})\\\\b" placeholder="Örüntü (ör. \\\\d+)" />
+        <input id="flagsInput" type="text" value="gi" style="max-width:96px" placeholder="Bayrak (gi)" />
+      </div>
+      <div style="margin-bottom:10px">
+        <label class="meta" for="sampleSelect">Hazır Örüntü Seç</label>
+        <select id="sampleSelect">
+          <option value="email">E-posta Adresleri</option>
+          <option value="phone">Türkiye Telefon Numaraları</option>
+          <option value="date">Tarih (GG.AA.YYYY)</option>
+          <option value="hex">Hex Renk Kodları</option>
+        </select>
+      </div>
+      <div>
+        <label class="meta" for="sourceText">Test Metni</label>
+        <textarea id="sourceText" rows="4">İletişim: ekip@kodstudyosu.dev ve destek@ornek.com.tr — Tarih: 22.12.2026 — Tel: 0555 123 45 67 — Renk: #2563EB</textarea>
+      </div>
+      <div id="regexStatus" class="msg"></div>
+    </div>
+    <div class="card">
+      <div class="row" style="justify-content:space-between; align-items:center">
+        <strong>Eşleşmeler (<span id="matchCount">0</span>)</strong>
+        <button id="runMatchBtn" type="button" class="secondary">Yeniden Çalıştır</button>
+      </div>
+      <ul id="matchList" class="list"></ul>
+    </div>`;
+
+  const script = `const PRESETS = {
+  email: { pattern: "\\\\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\\\\.[A-Za-z]{2,})\\\\b", flags: "gi" },
+  phone: { pattern: "(?:\\\\+90|0)?\\\\s*5\\\\d{2}\\\\s*\\\\d{3}\\\\s*\\\\d{2}\\\\s*\\\\d{2}", flags: "g" },
+  date: { pattern: "\\\\b(\\\\d{2})[./-](\\\\d{2})[./-](\\\\d{4})\\\\b", flags: "g" },
+  hex: { pattern: "#(?:[0-9a-fA-F]{3}){1,2}\\\\b", flags: "gi" }
+};
+
+function evaluateRegex() {
+  const pat = document.getElementById("patternInput").value;
+  const rawFlags = document.getElementById("flagsInput").value.replace(/[^gimsuy]/g, "");
+  const text = document.getElementById("sourceText").value;
+  const status = document.getElementById("regexStatus");
+  const list = document.getElementById("matchList");
+  const countEl = document.getElementById("matchCount");
+  list.replaceChildren();
+
+  if (!pat) {
+    countEl.textContent = "0";
+    status.className = "msg";
+    status.textContent = "Test etmek için bir düzenli ifade girin.";
+    return;
+  }
+
+  let re;
+  try {
+    re = new RegExp(pat, rawFlags);
+  } catch (err) {
+    countEl.textContent = "0";
+    status.className = "msg err";
+    status.textContent = "Geçersiz Regex: " + (err && err.message ? err.message : String(err));
+    return;
+  }
+
+  const matches = [];
+  if (re.global) {
+    let m;
+    let guard = 0;
+    while ((m = re.exec(text)) !== null && guard < 200) {
+      guard += 1;
+      matches.push({ value: m[0], index: m.index, groups: m.slice(1) });
+      if (m[0].length === 0) re.lastIndex += 1;
+    }
+  } else {
+    const single = re.exec(text);
+    if (single) matches.push({ value: single[0], index: single.index, groups: single.slice(1) });
+  }
+
+  countEl.textContent = String(matches.length);
+  status.className = "msg ok";
+  status.textContent = matches.length > 0 ? matches.length + " eşleşme bulundu." : "Eşleşme bulunamadı.";
+
+  if (matches.length === 0) {
+    const empty = document.createElement("li");
+    empty.className = "empty";
+    empty.textContent = "Eşleşen sonuç yok.";
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const m of matches) {
+    const li = document.createElement("li");
+    li.className = "item";
+    const info = document.createElement("div");
+    const val = document.createElement("div");
+    val.textContent = m.value;
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent = "İndeks: " + m.index + (m.groups.length ? " · Gruplar: [" + m.groups.join(", ") + "]" : "");
+    info.appendChild(val);
+    info.appendChild(meta);
+    li.appendChild(info);
+    list.appendChild(li);
+  }
+}
+
+document.getElementById("sampleSelect").addEventListener("change", (e) => {
+  const p = PRESETS[e.target.value];
+  if (p) {
+    document.getElementById("patternInput").value = p.pattern;
+    document.getElementById("flagsInput").value = p.flags;
+    evaluateRegex();
+  }
+});
+document.getElementById("patternInput").addEventListener("input", evaluateRegex);
+document.getElementById("flagsInput").addEventListener("input", evaluateRegex);
+document.getElementById("sourceText").addEventListener("input", evaluateRegex);
+document.getElementById("runMatchBtn").addEventListener("click", evaluateRegex);
+evaluateRegex();`;
+
+  return wrapHtml(opts.title, opts.darkTheme, body, script);
+}
+
+export function buildEncodingStudioHtml(opts: HtmlBuildOptions): string {
+  const body = `    <div class="card">
+      <h1>${escapeHtml(opts.title)}</h1>
+      <p class="sub">JSON biçimlendirme, Base64/URL kodlama-çözme ve metin analizi stüdyosu.</p>
+      <div class="grid" style="grid-template-columns:1fr; gap:10px">
+        <div class="row">
+          <select id="opSelect">
+            <option value="json-pretty">JSON Biçimlendir (Pretty Print)</option>
+            <option value="json-minify">JSON Sıkıştır (Minify)</option>
+            <option value="b64-enc">Base64 Kodla (Encode)</option>
+            <option value="b64-dec">Base64 Çöz (Decode)</option>
+            <option value="url-enc">URL Kodla</option>
+            <option value="url-dec">URL Çöz</option>
+          </select>
+          <button id="transformBtn" type="button">Dönüştür</button>
+          <button id="swapBtn" type="button" class="secondary">Çıktıyı Girdiye Al</button>
+        </div>
+        <div>
+          <label class="meta" for="rawInput">Girdi</label>
+          <textarea id="rawInput" rows="5">{"proje":"Kod Stüdyo","aktif":true,"ajanlar":["A1","A2","A3"]}</textarea>
+        </div>
+        <div id="opMsg" class="msg"></div>
+        <div>
+          <label class="meta" for="outText">Çıktı</label>
+          <textarea id="outText" rows="6" readonly></textarea>
+        </div>
+      </div>
+      <div class="stats" style="margin-top:12px">
+        <div class="stat"><div class="stat-label">Karakter</div><div id="statChars" class="stat-val">0</div></div>
+        <div class="stat"><div class="stat-label">Satır</div><div id="statLines" class="stat-val">0</div></div>
+        <div class="stat"><div class="stat-label">FNV-1a Özet</div><div id="statHash" class="stat-val" style="font-size:0.95rem">-</div></div>
+      </div>
+    </div>`;
+
+  const script = `function fnv1aHex(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+function runTransform() {
+  const mode = document.getElementById("opSelect").value;
+  const src = document.getElementById("rawInput").value;
+  const outEl = document.getElementById("outText");
+  const msgEl = document.getElementById("opMsg");
+
+  document.getElementById("statChars").textContent = String(src.length);
+  document.getElementById("statLines").textContent = String(src ? src.split(/\\r?\\n/).length : 0);
+  document.getElementById("statHash").textContent = fnv1aHex(src);
+
+  try {
+    let result = "";
+    if (mode === "json-pretty") {
+      result = JSON.stringify(JSON.parse(src), null, 2);
+    } else if (mode === "json-minify") {
+      result = JSON.stringify(JSON.parse(src));
+    } else if (mode === "b64-enc") {
+      const bytes = new TextEncoder().encode(src);
+      let bin = "";
+      bytes.forEach((b) => { bin += String.fromCharCode(b); });
+      result = btoa(bin);
+    } else if (mode === "b64-dec") {
+      const bin = atob(src.trim());
+      const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+      result = new TextDecoder().decode(bytes);
+    } else if (mode === "url-enc") {
+      result = encodeURIComponent(src);
+    } else if (mode === "url-dec") {
+      result = decodeURIComponent(src);
+    }
+    outEl.value = result;
+    msgEl.className = "msg ok";
+    msgEl.textContent = "İşlem başarıyla tamamlandı.";
+  } catch (err) {
+    outEl.value = "";
+    msgEl.className = "msg err";
+    msgEl.textContent = "Dönüştürme hatası: " + (err && err.message ? err.message : String(err));
+  }
+}
+
+document.getElementById("transformBtn").addEventListener("click", runTransform);
+document.getElementById("opSelect").addEventListener("change", runTransform);
+document.getElementById("rawInput").addEventListener("input", runTransform);
+document.getElementById("swapBtn").addEventListener("click", () => {
+  const out = document.getElementById("outText").value;
+  if (out) {
+    document.getElementById("rawInput").value = out;
+    runTransform();
+  }
+});
+runTransform();`;
+
+  return wrapHtml(opts.title, opts.darkTheme, body, script);
+}
+
+export function buildGeneratorStudioHtml(opts: HtmlBuildOptions): string {
+  const body = `    <div class="card">
+      <h1>${escapeHtml(opts.title)}</h1>
+      <p class="sub">crypto.getRandomValues ile kriptografik olarak güvenli parola ve UUID v4 üreteci.</p>
+      <div class="grid" style="margin-bottom:12px">
+        <div>
+          <label class="meta" for="lenInput">Parola Uzunluğu (<span id="lenVal">16</span>)</label>
+          <input id="lenInput" type="range" min="8" max="48" value="16" />
+        </div>
+        <div class="row" style="align-items:center">
+          <label class="meta"><input id="chkUpper" type="checkbox" checked style="width:auto" /> Büyük</label>
+          <label class="meta"><input id="chkNum" type="checkbox" checked style="width:auto" /> Rakam</label>
+          <label class="meta"><input id="chkSym" type="checkbox" checked style="width:auto" /> Sembol</label>
+        </div>
+      </div>
+      <div class="row">
+        <button id="genPwBtn" type="button">Güçlü Parola Üret</button>
+        <button id="genUuidBtn" type="button" class="secondary">UUID v4 Üret</button>
+        <button id="copyBtn" type="button" class="secondary">Kopyala</button>
+      </div>
+      <div id="genResult" class="stat-val" style="margin-top:14px; font-family:monospace; word-break:break-all; padding:12px; border:1px solid var(--border); border-radius:8px; background:var(--input)">-</div>
+      <div id="genMsg" class="msg"></div>
+    </div>
+    <div class="card">
+      <strong>Son Üretilenler</strong>
+      <ul id="historyList" class="list"></ul>
+    </div>`;
+
+  const script = `const historyItems = [];
+
+function secureRandomInt(max) {
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  return arr[0] % max;
+}
+
+function generatePassword() {
+  const len = Number(document.getElementById("lenInput").value);
+  let pool = "abcdefghijkmnopqrstuvwxyz";
+  if (document.getElementById("chkUpper").checked) pool += "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  if (document.getElementById("chkNum").checked) pool += "23456789";
+  if (document.getElementById("chkSym").checked) pool += "!@#$%^&*-_+=";
+  let out = "";
+  for (let i = 0; i < len; i++) {
+    out += pool.charAt(secureRandomInt(pool.length));
+  }
+  showOutput(out, "Kriptografik parola üretildi (" + len + " karakter).");
+}
+
+function generateUuidV4() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  const uuid = [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+  showOutput(uuid, "RFC 4122 uyumlu UUID v4 üretildi.");
+}
+
+function showOutput(val, note) {
+  document.getElementById("genResult").textContent = val;
+  const msg = document.getElementById("genMsg");
+  msg.className = "msg ok";
+  msg.textContent = note;
+  historyItems.unshift(val);
+  if (historyItems.length > 8) historyItems.pop();
+  renderHistory();
+}
+
+function renderHistory() {
+  const ul = document.getElementById("historyList");
+  ul.replaceChildren();
+  for (const val of historyItems) {
+    const li = document.createElement("li");
+    li.className = "item";
+    const span = document.createElement("span");
+    span.style.fontFamily = "monospace";
+    span.textContent = val;
+    li.appendChild(span);
+    ul.appendChild(li);
+  }
+}
+
+document.getElementById("lenInput").addEventListener("input", (e) => {
+  document.getElementById("lenVal").textContent = e.target.value;
+});
+document.getElementById("genPwBtn").addEventListener("click", generatePassword);
+document.getElementById("genUuidBtn").addEventListener("click", generateUuidV4);
+document.getElementById("copyBtn").addEventListener("click", async () => {
+  const val = document.getElementById("genResult").textContent;
+  const msg = document.getElementById("genMsg");
+  if (!val || val === "-") return;
+  try {
+    await navigator.clipboard.writeText(val);
+    msg.className = "msg ok";
+    msg.textContent = "Panoya kopyalandı.";
+  } catch (err) {
+    console.error(err);
+    msg.className = "msg err";
+    msg.textContent = "Pano izni sağlanamadı; metni elle seçip kopyalayabilirsiniz.";
+  }
+});
+generatePassword();`;
+
+  return wrapHtml(opts.title, opts.darkTheme, body, script);
+}
+
+export function buildMarkdownStudioHtml(opts: HtmlBuildOptions): string {
+  const body = `    <div class="card">
+      <h1>${escapeHtml(opts.title)}</h1>
+      <p class="sub">XSS korumalı (innerHTML kullanmayan) canlı Markdown önizleyici.</p>
+      <div class="grid">
+        <div>
+          <label class="meta" for="mdSource">Markdown Girdisi</label>
+          <textarea id="mdSource" rows="12"># Proje Özeti
+
+Bu araç Markdown metinlerini doğrudan güvenli DOM düğümleriyle işler.
+
+## Özellikler
+- Başlık ve liste desteği
+- Alıntı blokları
+- Kod satırı ve istatistikler
+
+> Tüm çıktılar XSS riskine karşı textContent ile oluşturulur.</textarea>
+        </div>
+        <div>
+          <label class="meta">Canlı Güvenli Önizleme</label>
+          <div id="mdPreview" style="padding:12px; border:1px solid var(--border); border-radius:8px; min-height:240px; background:var(--input)"></div>
+        </div>
+      </div>
+    </div>`;
+
+  const script = `function renderMarkdownSafe() {
+  const raw = document.getElementById("mdSource").value;
+  const host = document.getElementById("mdPreview");
+  host.replaceChildren();
+
+  const lines = raw.split(/\\r?\\n/);
+  let currentList = null;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      currentList = null;
+      continue;
+    }
+    if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+      if (!currentList) {
+        currentList = document.createElement("ul");
+        currentList.style.paddingLeft = "20px";
+        host.appendChild(currentList);
+      }
+      const li = document.createElement("li");
+      li.textContent = trimmed.slice(2);
+      currentList.appendChild(li);
+      continue;
+    }
+    currentList = null;
+    if (trimmed.startsWith("### ")) {
+      const h3 = document.createElement("h3");
+      h3.textContent = trimmed.slice(4);
+      host.appendChild(h3);
+    } else if (trimmed.startsWith("## ")) {
+      const h2 = document.createElement("h2");
+      h2.style.fontSize = "1.15rem";
+      h2.style.margin = "10px 0 6px";
+      h2.textContent = trimmed.slice(3);
+      host.appendChild(h2);
+    } else if (trimmed.startsWith("# ")) {
+      const h1 = document.createElement("h1");
+      h1.style.fontSize = "1.35rem";
+      h1.textContent = trimmed.slice(2);
+      host.appendChild(h1);
+    } else if (trimmed.startsWith("> ")) {
+      const bq = document.createElement("blockquote");
+      bq.style.borderLeft = "3px solid var(--accent)";
+      bq.style.paddingLeft = "10px";
+      bq.style.color = "var(--muted)";
+      bq.textContent = trimmed.slice(2);
+      host.appendChild(bq);
+    } else {
+      const p = document.createElement("p");
+      p.style.margin = "6px 0";
+      p.textContent = trimmed;
+      host.appendChild(p);
+    }
+  }
+}
+
+document.getElementById("mdSource").addEventListener("input", renderMarkdownSafe);
+renderMarkdownSafe();`;
+
+  return wrapHtml(opts.title, opts.darkTheme, body, script);
+}
+
+export function buildColorStudioHtml(opts: HtmlBuildOptions): string {
+  const body = `    <div class="card">
+      <h1>${escapeHtml(opts.title)}</h1>
+      <p class="sub">Hex/RGB dönüştürme ve WCAG 2.1 erişilebilirlik kontrast oranı hesaplayıcı.</p>
+      <div class="grid" style="margin-bottom:14px">
+        <div>
+          <label class="meta" for="fgColor">Ön Plan (Metin Rengi)</label>
+          <div class="row">
+            <input id="fgColor" type="color" value="#0f172a" style="max-width:70px; padding:4px" />
+            <input id="fgHex" type="text" value="#0f172a" />
+          </div>
+        </div>
+        <div>
+          <label class="meta" for="bgColor">Arka Plan Rengi</label>
+          <div class="row">
+            <input id="bgColor" type="color" value="#f5f6f8" style="max-width:70px; padding:4px" />
+            <input id="bgHex" type="text" value="#f5f6f8" />
+          </div>
+        </div>
+      </div>
+      <div id="previewBox" style="padding:20px; border:1px solid var(--border); border-radius:10px; margin-bottom:14px">
+        <div style="font-size:1.15rem; font-weight:700">Örnek Başlık ve Arayüz Metni</div>
+        <div style="font-size:0.9rem; margin-top:4px">Bu metin seçtiğiniz renk çiftinin okunabilirliğini gösterir.</div>
+      </div>
+      <div class="stats">
+        <div class="stat"><div class="stat-label">Kontrast Oranı</div><div id="ratioVal" class="stat-val">-</div></div>
+        <div class="stat"><div class="stat-label">WCAG AA</div><div id="aaVal" class="stat-val">-</div></div>
+        <div class="stat"><div class="stat-label">WCAG AAA</div><div id="aaaVal" class="stat-val">-</div></div>
+      </div>
+    </div>`;
+
+  const script = `function hexToRgb(hex) {
+  const clean = hex.trim().replace(/^#/, "");
+  const full = clean.length === 3 ? clean.split("").map((c) => c + c).join("") : clean;
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) return null;
+  const num = parseInt(full, 16);
+  return { r: (num >> 16) & 255, g: (num >> 8) & 255, b: num & 255 };
+}
+
+function luminance(rgb) {
+  const srgb = [rgb.r, rgb.g, rgb.b].map((v) => {
+    const c = v / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * srgb[0] + 0.7152 * srgb[1] + 0.0722 * srgb[2];
+}
+
+function updateContrast() {
+  const fg = hexToRgb(document.getElementById("fgHex").value);
+  const bg = hexToRgb(document.getElementById("bgHex").value);
+  if (!fg || !bg) return;
+
+  const box = document.getElementById("previewBox");
+  box.style.color = document.getElementById("fgHex").value;
+  box.style.background = document.getElementById("bgHex").value;
+
+  const l1 = luminance(fg);
+  const l2 = luminance(bg);
+  const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+
+  document.getElementById("ratioVal").textContent = ratio.toFixed(2) + ":1";
+  document.getElementById("aaVal").textContent = ratio >= 4.5 ? "GEÇTİ" : "BAŞARISIZ";
+  document.getElementById("aaaVal").textContent = ratio >= 7.0 ? "GEÇTİ" : "BAŞARISIZ";
+}
+
+document.getElementById("fgColor").addEventListener("input", (e) => {
+  document.getElementById("fgHex").value = e.target.value;
+  updateContrast();
+});
+document.getElementById("bgColor").addEventListener("input", (e) => {
+  document.getElementById("bgHex").value = e.target.value;
+  updateContrast();
+});
+document.getElementById("fgHex").addEventListener("input", updateContrast);
+document.getElementById("bgHex").addEventListener("input", updateContrast);
+updateContrast();`;
+
+  return wrapHtml(opts.title, opts.darkTheme, body, script);
+}
+
+export function buildChartStudioHtml(opts: HtmlBuildOptions): string {
+  const body = `    <div class="card">
+      <h1>${escapeHtml(opts.title)}</h1>
+      <p class="sub">Etiket ve sayısal değerlerden dinamik SVG çubuk grafik ve özet istatistik üretin.</p>
+      <div class="row" style="margin-bottom:10px">
+        <input id="labelInput" type="text" placeholder="Etiket (ör. Mayıs)" />
+        <input id="valueInput" type="number" step="any" placeholder="Değer" />
+        <button id="addPointBtn" type="button">Veri Ekle</button>
+      </div>
+      <div class="stats">
+        <div class="stat"><div class="stat-label">Toplam</div><div id="sumVal" class="stat-val">0</div></div>
+        <div class="stat"><div class="stat-label">Ortalama</div><div id="avgVal" class="stat-val">0</div></div>
+        <div class="stat"><div class="stat-label">En Yüksek</div><div id="maxVal" class="stat-val">0</div></div>
+      </div>
+    </div>
+    <div class="card">
+      <svg id="barChart" width="100%" height="220" viewBox="0 0 640 220" role="img" aria-label="Veri grafiği"></svg>
+    </div>`;
+
+  const script = `const series = [
+  { label: "Ocak", value: 42 },
+  { label: "Şubat", value: 68 },
+  { label: "Mart", value: 54 },
+  { label: "Nisan", value: 89 }
+];
+
+function renderChart() {
+  const svg = document.getElementById("barChart");
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  const vals = series.map((s) => s.value);
+  const sum = vals.reduce((a, b) => a + b, 0);
+  const max = vals.length ? Math.max(...vals, 1) : 1;
+  document.getElementById("sumVal").textContent = sum.toFixed(1).replace(/\\.0$/, "");
+  document.getElementById("avgVal").textContent = vals.length ? (sum / vals.length).toFixed(1) : "0";
+  document.getElementById("maxVal").textContent = vals.length ? String(Math.max(...vals)) : "0";
+
+  const ns = "http://www.w3.org/2000/svg";
+  const width = 640;
+  const chartH = 165;
+  const count = Math.max(series.length, 1);
+  const slot = (width - 40) / count;
+  const barW = Math.min(54, Math.max(18, slot * 0.6));
+
+  series.forEach((item, idx) => {
+    const h = Math.max(4, Math.round((Math.max(0, item.value) / max) * chartH));
+    const x = 20 + idx * slot + (slot - barW) / 2;
+    const y = 180 - h;
+
+    const rect = document.createElementNS(ns, "rect");
+    rect.setAttribute("x", String(x));
+    rect.setAttribute("y", String(y));
+    rect.setAttribute("width", String(barW));
+    rect.setAttribute("height", String(h));
+    rect.setAttribute("rx", "4");
+    rect.setAttribute("fill", "#2563eb");
+    svg.appendChild(rect);
+
+    const valTxt = document.createElementNS(ns, "text");
+    valTxt.setAttribute("x", String(x + barW / 2));
+    valTxt.setAttribute("y", String(Math.max(14, y - 6)));
+    valTxt.setAttribute("text-anchor", "middle");
+    valTxt.setAttribute("font-size", "11");
+    valTxt.setAttribute("fill", "currentColor");
+    valTxt.textContent = String(item.value);
+    svg.appendChild(valTxt);
+
+    const lblTxt = document.createElementNS(ns, "text");
+    lblTxt.setAttribute("x", String(x + barW / 2));
+    lblTxt.setAttribute("y", "204");
+    lblTxt.setAttribute("text-anchor", "middle");
+    lblTxt.setAttribute("font-size", "11");
+    lblTxt.setAttribute("fill", "currentColor");
+    lblTxt.textContent = item.label.slice(0, 10);
+    svg.appendChild(lblTxt);
+  });
+}
+
+document.getElementById("addPointBtn").addEventListener("click", () => {
+  const lbl = document.getElementById("labelInput").value.trim();
+  const num = Number(document.getElementById("valueInput").value);
+  if (!lbl || !Number.isFinite(num)) return;
+  series.push({ label: lbl, value: num });
+  document.getElementById("labelInput").value = "";
+  document.getElementById("valueInput").value = "";
+  renderChart();
+});
+renderChart();`;
+
+  return wrapHtml(opts.title, opts.darkTheme, body, script);
+}
+
+export function buildGameAppHtml(opts: HtmlBuildOptions): string {
+  const body = `    <div class="card">
+      <h1>${escapeHtml(opts.title)}</h1>
+      <p class="sub">İki kişilik veya bilgisayara karşı oynanabilen interaktif XOX (Tic-Tac-Toe) oyunu.</p>
+      <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:14px">
+        <select id="modeSelect" style="max-width:220px">
+          <option value="cpu">Bilgisayara Karşı (X vs O)</option>
+          <option value="pvp">İki Oyuncu</option>
+        </select>
+        <button id="resetGameBtn" type="button" class="secondary">Yeni Oyun</button>
+      </div>
+      <div id="boardGrid" style="display:grid; grid-template-columns:repeat(3, 1fr); gap:10px; max-width:300px; margin:0 auto"></div>
+      <div id="gameStatus" class="msg ok" style="text-align:center; margin-top:14px">Sıra: X</div>
+      <div class="stats" style="margin-top:14px">
+        <div class="stat"><div class="stat-label">X Skoru</div><div id="scoreX" class="stat-val">0</div></div>
+        <div class="stat"><div class="stat-label">Berabere</div><div id="scoreD" class="stat-val">0</div></div>
+        <div class="stat"><div class="stat-label">O Skoru</div><div id="scoreO" class="stat-val">0</div></div>
+      </div>
+    </div>`;
+
+  const script = `const WIN_LINES = [
+  [0, 1, 2], [3, 4, 5], [6, 7, 8],
+  [0, 3, 6], [1, 4, 7], [2, 5, 8],
+  [0, 4, 8], [2, 4, 6]
+];
+let board = Array(9).fill("");
+let turn = "X";
+let over = false;
+const scores = { X: 0, O: 0, D: 0 };
+
+function checkWinner(state) {
+  for (const [a, b, c] of WIN_LINES) {
+    if (state[a] && state[a] === state[b] && state[a] === state[c]) return state[a];
+  }
+  return state.every(Boolean) ? "D" : null;
+}
+
+function cpuMove() {
+  if (over) return;
+  const open = [];
+  for (let i = 0; i < board.length; i++) {
+    if (!board[i]) open.push(i);
+  }
+  if (open.length === 0) return;
+  let chosen = open[0];
+  for (const idx of open) {
+    const copy = board.slice();
+    copy[idx] = "O";
+    if (checkWinner(copy) === "O") { chosen = idx; break; }
+  }
+  if (chosen === open[0]) {
+    for (const idx of open) {
+      const copy = board.slice();
+      copy[idx] = "X";
+      if (checkWinner(copy) === "X") { chosen = idx; break; }
+    }
+  }
+  if (chosen === open[0] && board[4] === "") chosen = 4;
+  makeMove(chosen);
+}
+
+function makeMove(idx) {
+  if (over || board[idx]) return;
+  board[idx] = turn;
+  const res = checkWinner(board);
+  const statusEl = document.getElementById("gameStatus");
+  if (res) {
+    over = true;
+    scores[res] += 1;
+    document.getElementById("scoreX").textContent = String(scores.X);
+    document.getElementById("scoreO").textContent = String(scores.O);
+    document.getElementById("scoreD").textContent = String(scores.D);
+    statusEl.className = "msg ok";
+    statusEl.textContent = res === "D" ? "Oyun berabere bitti!" : "Kazanan: " + res + "!";
+    renderBoard();
+    return;
+  }
+  turn = turn === "X" ? "O" : "X";
+  statusEl.textContent = "Sıra: " + turn;
+  renderBoard();
+  if (!over && turn === "O" && document.getElementById("modeSelect").value === "cpu") {
+    cpuMove();
+  }
+}
+
+function renderBoard() {
+  const grid = document.getElementById("boardGrid");
+  grid.replaceChildren();
+  board.forEach((cell, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = cell ? "" : "secondary";
+    btn.style.height = "84px";
+    btn.style.fontSize = "1.5rem";
+    btn.style.fontWeight = "700";
+    btn.textContent = cell || "·";
+    btn.addEventListener("click", () => makeMove(idx));
+    grid.appendChild(btn);
+  });
+}
+
+function resetGame() {
+  board = Array(9).fill("");
+  turn = "X";
+  over = false;
+  document.getElementById("gameStatus").textContent = "Sıra: X";
+  renderBoard();
+}
+
+document.getElementById("resetGameBtn").addEventListener("click", resetGame);
+document.getElementById("modeSelect").addEventListener("change", resetGame);
+renderBoard();`;
+
+  return wrapHtml(opts.title, opts.darkTheme, body, script);
+}
+
+export function buildUniversalInteractiveHtml(opts: HtmlBuildOptions & { rawPrompt?: string }): string {
+  const promptClean = (opts.rawPrompt || opts.title || 'Özel Araç').trim();
+  const baseFields = opts.entities.length >= 2
+    ? opts.entities.slice(0, 4)
+    : ['Ana Değer', 'Ağırlık / Katsayı', 'Hedef Sınır', 'Açıklama'];
+
+  const inputRows = baseFields.map((label, idx) => {
+    const isNum = idx < 3 && !/ad|isim|başlık|açıklama|not|kategori/i.test(label);
+    const defaultVal = idx === 0 ? '100' : idx === 1 ? '1.25' : idx === 2 ? '80' : 'Örnek Senaryo';
+    return `        <div>
+          <label class="meta" for="param_${idx}">${escapeHtml(label)}</label>
+          <input id="param_${idx}" type="${isNum ? 'number' : 'text'}" step="any" value="${defaultVal}" data-label="${escapeHtml(label)}" data-kind="${isNum ? 'number' : 'text'}" />
+        </div>`;
+  }).join('\n');
+
+  const body = `    <div class="card">
+      <h1>${escapeHtml(opts.title)}</h1>
+      <p class="sub">İsteğinize özel oluşturulan etkileşimli çalışma stüdyosu: ${escapeHtml(promptClean.slice(0, 140))}</p>
+      <div class="grid" style="margin-bottom:12px">
+${inputRows}
+      </div>
+      <div class="row">
+        <button id="runCalcBtn" type="button">Hesapla ve Kaydet</button>
+        <button id="sampleBtn" type="button" class="secondary">Örnek Senaryo</button>
+        <button id="exportJsonBtn" type="button" class="secondary">JSON İndir</button>
+      </div>
+      <div id="studioMsg" class="msg"></div>
+      <div class="stats" style="margin-top:12px">
+        <div class="stat"><div class="stat-label">Hesaplanan Sonuç</div><div id="resScore" class="stat-val">0</div></div>
+        <div class="stat"><div class="stat-label">Durum Değerlendirmesi</div><div id="resStatus" class="stat-val" style="font-size:1rem">Hazır</div></div>
+        <div class="stat"><div class="stat-label">Kayıtlı Çalıştırma</div><div id="resCount" class="stat-val">0</div></div>
+      </div>
+    </div>
+    <div class="card">
+      <strong>Çalıştırma Geçmişi & Senaryo Karşılaştırma</strong>
+      <ul id="runHistory" class="list"></ul>
+    </div>`;
+
+  const script = `const FIELD_COUNT = ${baseFields.length};
+const runLogs = [];
+
+function evaluateScenario(saveToHistory) {
+  const inputs = [];
+  const nums = [];
+  for (let i = 0; i < FIELD_COUNT; i++) {
+    const el = document.getElementById("param_" + i);
+    const label = el.getAttribute("data-label") || ("Alan " + (i + 1));
+    const kind = el.getAttribute("data-kind") || "text";
+    const val = el.value.trim();
+    if (kind === "number") {
+      const n = Number(val);
+      if (Number.isFinite(n)) nums.push(n);
+      inputs.push({ label, value: Number.isFinite(n) ? n : 0 });
+    } else {
+      inputs.push({ label, value: val || "-" });
+    }
+  }
+
+  const primary = nums.length > 0 ? nums[0] : 0;
+  const factor = nums.length > 1 ? nums[1] : 1;
+  const target = nums.length > 2 ? nums[2] : 50;
+  const computed = Number((primary * factor).toFixed(2));
+  const passed = computed >= target;
+
+  document.getElementById("resScore").textContent = String(computed);
+  document.getElementById("resStatus").textContent = passed ? "Hedef Karşılandı" : "Hedef Altında";
+  const msg = document.getElementById("studioMsg");
+  msg.className = passed ? "msg ok" : "msg err";
+  msg.textContent = "Hesaplanan değer (" + computed + ") hedef sınıra (" + target + ") göre değerlendirildi.";
+
+  if (saveToHistory) {
+    runLogs.unshift({
+      computed,
+      target,
+      passed,
+      summary: inputs.map((x) => x.label + ": " + x.value).join(" · "),
+      at: new Date().toLocaleTimeString("tr-TR")
+    });
+    renderLogs();
+  }
+}
+
+function renderLogs() {
+  document.getElementById("resCount").textContent = String(runLogs.length);
+  const ul = document.getElementById("runHistory");
+  ul.replaceChildren();
+  if (runLogs.length === 0) {
+    const empty = document.createElement("li");
+    empty.className = "empty";
+    empty.textContent = "Henüz kaydedilmiş çalıştırma yok.";
+    ul.appendChild(empty);
+    return;
+  }
+  for (const log of runLogs) {
+    const li = document.createElement("li");
+    li.className = "item";
+    const left = document.createElement("div");
+    const t = document.createElement("div");
+    t.textContent = "Sonuç: " + log.computed + " (" + (log.passed ? "Uygun" : "Hedef Altı") + ")";
+    const m = document.createElement("div");
+    m.className = "meta";
+    m.textContent = log.summary + " · " + log.at;
+    left.appendChild(t);
+    left.appendChild(m);
+    li.appendChild(left);
+    ul.appendChild(li);
+  }
+}
+
+document.getElementById("runCalcBtn").addEventListener("click", () => evaluateScenario(true));
+document.getElementById("sampleBtn").addEventListener("click", () => {
+  for (let i = 0; i < FIELD_COUNT; i++) {
+    const el = document.getElementById("param_" + i);
+    if (el.getAttribute("data-kind") === "number") {
+      el.value = i === 0 ? "140" : i === 1 ? "1.4" : "120";
+    } else {
+      el.value = "Yüksek Verim Testi";
+    }
+  }
+  evaluateScenario(true);
+});
+document.getElementById("exportJsonBtn").addEventListener("click", () => {
+  const blob = new Blob([JSON.stringify(runLogs, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "calisma_sonuclari.json";
+  a.click();
+});
+evaluateScenario(true);`;
+
+  return wrapHtml(opts.title, opts.darkTheme, body, script);
+}
+
+

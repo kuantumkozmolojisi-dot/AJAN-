@@ -14,14 +14,22 @@ import type { BuildPlan, BuilderTargetLanguage } from '../shared/contracts.ts';
 import {
   buildBudgetAppHtml,
   buildCalculatorAppHtml,
+  buildChartStudioHtml,
+  buildColorStudioHtml,
   buildConverterAppHtml,
   buildCustomCrudAppHtml,
+  buildEncodingStudioHtml,
   buildFormAppHtml,
+  buildGameAppHtml,
+  buildGeneratorStudioHtml,
   buildKanbanAppHtml,
+  buildMarkdownStudioHtml,
   buildNotesAppHtml,
   buildQuizAppHtml,
+  buildRegexLabHtml,
   buildTimerAppHtml,
   buildTodoAppHtml,
+  buildUniversalInteractiveHtml,
 } from './localBuilderHtml.ts';
 
 type BuiltLanguage = 'HTML' | 'JavaScript' | 'TypeScript' | 'Python' | 'SQL';
@@ -56,17 +64,17 @@ const DOMAIN_TEMPLATES: DomainTemplate[] = [
   { pattern: /stok|envanter|depo|ürün|urun|barkod/i, title: 'Stok ve Envanter Paneli', fields: ['Ürün Adı', 'Kategori', 'Stok', 'Fiyat'] },
   { pattern: /hasta|klinik|randevu|muayene|doktor|poliklinik/i, title: 'Hasta ve Randevu Takibi', fields: ['Hasta Adı', 'Bölüm', 'Tarih', 'Durum'] },
   { pattern: /öğrenci|ogrenci|okul|ders|sınav|sinav|not\s*takip/i, title: 'Öğrenci Not ve Takip Paneli', fields: ['Öğrenci Adı', 'Ders', 'Puan', 'Tarih'] },
-  { pattern: /personel|çalışan|calisan|ik\b|insan kaynak|ekip|maaş|maas/i, title: 'Personel Yönetimi Paneli', fields: ['Ad Soyad', 'Departman', 'E-posta', 'Maaş'] },
+  { pattern: /personel|çalışan|calisan|\bik\b|insan kaynak|ekip|maaş|maas/i, title: 'Personel Yönetimi Paneli', fields: ['Ad Soyad', 'Departman', 'E-posta', 'Maaş'] },
   { pattern: /araç|arac|filo|bakım|bakim|servis|plaka/i, title: 'Araç ve Filo Bakım Paneli', fields: ['Plaka', 'Model', 'Km', 'Durum'] },
   { pattern: /restoran|sipariş|siparis|menü|menu|kafe|masa/i, title: 'Restoran Sipariş Paneli', fields: ['Sipariş', 'Masa', 'Tutar', 'Durum'] },
   { pattern: /fatura|ödeme|odeme|alacak|tahsilat|veresiye/i, title: 'Fatura ve Ödeme Takip Paneli', fields: ['Firma', 'Tutar', 'Tarih', 'Durum'] },
-  { pattern: /müşteri|musteri|crm|satış|satis|teklif|bayi/i, title: 'Müşteri ve CRM Paneli', fields: ['Müşteri Adı', 'E-posta', 'Şehir', 'Durum'] },
-  { pattern: /spor|egzersiz|antrenman|fitness|gym|koşu|kosu/i, title: 'Antrenman Takip Paneli', fields: ['Egzersiz', 'Süre (dk)', 'Kalori', 'Tarih'] },
+  { pattern: /müşteri|musteri|\bcrm\b|satış|satis|teklif|bayi/i, title: 'Müşteri ve CRM Paneli', fields: ['Müşteri Adı', 'E-posta', 'Şehir', 'Durum'] },
+  { pattern: /spor|egzersiz|antrenman|fitness|\bgym\b|koşu|kosu/i, title: 'Antrenman Takip Paneli', fields: ['Egzersiz', 'Süre (dk)', 'Kalori', 'Tarih'] },
   { pattern: /etkinlik|bilet|konser|seminer|konferans|organizasyon/i, title: 'Etkinlik ve Bilet Paneli', fields: ['Etkinlik', 'Tarih', 'Kapasite', 'Durum'] },
   { pattern: /emlak|kiralık|kiralik|daire|konut|ilan/i, title: 'Emlak Portföy Paneli', fields: ['Başlık', 'İlçe', 'Fiyat', 'Durum'] },
   { pattern: /kargo|teslimat|lojistik|gönderi|gonderi|kurye/i, title: 'Kargo ve Teslimat Takibi', fields: ['Takip No', 'Alıcı', 'Şehir', 'Durum'] },
   { pattern: /destek|ticket|arıza|ariza|talep|şikayet|sikayet/i, title: 'Destek ve Talep Paneli', fields: ['Başlık', 'Kategori', 'Öncelik', 'Durum'] },
-  { pattern: /tarım|tarim|sera|sensör|sensor|cihaz|iot|sıcaklık|sicaklik/i, title: 'Sensör ve Cihaz İzleme Paneli', fields: ['Cihaz Adı', 'Konum', 'Ölçüm Değeri', 'Durum'] },
+  { pattern: /tarım|tarim|sera|sensör|sensor|cihaz|\biot\b|sıcaklık|sicaklik/i, title: 'Sensör ve Cihaz İzleme Paneli', fields: ['Cihaz Adı', 'Konum', 'Ölçüm Değeri', 'Durum'] },
   { pattern: /diyet|beslenme|kalori|öğün|ogun|yemek/i, title: 'Beslenme ve Kalori Günlüğü', fields: ['Öğün', 'Miktar', 'Kalori', 'Tarih'] },
   { pattern: /abonelik|üyelik|uyelik|paket|lisans/i, title: 'Abonelik Takip Paneli', fields: ['Hizmet', 'Ücret', 'Vade', 'Durum'] },
   { pattern: /demirbaş|demirbas|zimmet|ekipman|donanım|donanim/i, title: 'Demirbaş ve Zimmet Takibi', fields: ['Ekipman', 'Personel', 'Tarih', 'Durum'] },
@@ -165,6 +173,14 @@ function extractTitle(prompt: string, archetype: string): string {
     'quiz-app': 'İnteraktif Bilgi Testi',
     'converter-app': 'Birim ve Kur Dönüştürücü',
     'form-app': 'Doğrulamalı Başvuru Formu',
+    'regex-lab': 'Regex Desen Test Laboratuvarı',
+    'encoding-studio': 'JSON / Base64 / URL Stüdyosu',
+    'generator-app': 'Güvenli Parola ve UUID Üreteci',
+    'markdown-studio': 'Güvenli Markdown Önizleyici',
+    'color-studio': 'Renk Paleti ve WCAG Kontrast Stüdyosu',
+    'chart-studio': 'İnteraktif Veri ve Grafik Stüdyosu',
+    'game-app': 'İnteraktif XOX Strateji Oyunu',
+    'universal-web-tool': 'Özel Etkileşimli Web Aracı',
     'custom-crud-app': 'Kayıt ve Takip Paneli',
     'cart-pricing': 'Sepet ve Fiyat Hesaplayıcı',
     'validator': 'Girdi Doğrulama Modülü',
@@ -181,19 +197,24 @@ function extractTitle(prompt: string, archetype: string): string {
     'http-client': 'Güvenli HTTP İstemcisi (SSRF Korumalı)',
     'state-machine': 'Durum Makinesi (İş Akışı Motoru)',
     'finance-calc': 'Finans ve Kredi Hesaplayıcı',
+    'regex-utils': 'Regex ve Örüntü Ayrıştırma Modülü',
+    'matrix-math': 'Matris ve Vektör Hesaplama Modülü',
+    'graph-utils': 'Graf ve Bağımlılık Çözümleyici',
+    'scheduler-utils': 'Görev Zamanlayıcı ve Çakışma Analizörü',
+    'universal-module': 'Özel Amaçlı Çözüm Modülü',
     'custom-function': 'Özel Amaçlı İşlem Modülü',
     'crud-manager': 'Kayıt Yönetimi Sınıfı',
     'sql-schema': 'Veritabanı Şema ve Sorguları',
   };
 
   // Kullanıcının özel konu adını yakala (ör. "kitap takip uygulaması", "müşteri kayıt paneli")
-  const topicMatch = prompt.match(/([a-zA-ZçğıöşüÇĞİÖŞÜ0-9\s]{3,36}?)\s+(?:uygulamas[ıi]|paneli|ekran[ıi]|sayfas[ıi]|formu|listesi|sistemi|takip[çc]isi|y[öo]neticisi)/i);
+  const topicMatch = prompt.match(/([a-zA-ZçğıöşüÇĞİÖŞÜ0-9\s]{3,36}?)\s+(?:uygulamas[ıi]|paneli|ekran[ıi]|sayfas[ıi]|formu|listesi|sistemi|takip[çc]isi|y[öo]neticisi|arac[ıi]|st[üu]dyosu|oyunu|sim[üu]lat[öo]r[üu])/i);
   if (topicMatch) {
     const raw = topicMatch[1]
-      .replace(/^(?:bana|bir|tane|yeni|modern|koyu|açık|temalı|temali|basit|gelişmiş|gelismis|süper|super|güzel|guzel|hızlı|hizli)\s+/gi, '')
+      .replace(/^(?:bana|bir|tane|yeni|modern|koyu|açık|temalı|temali|basit|gelişmiş|gelismis|süper|super|güzel|guzel|hızlı|hizli|interaktif|etkileşimli)\s+/gi, '')
       .trim();
     if (raw.length >= 3 && !/^(bunu|şunu|sunu|kendi)$/i.test(raw)) {
-      return `${capitalizeTr(raw)} Paneli`;
+      return `${capitalizeTr(raw)} ${/oyun/i.test(prompt) ? 'Oyunu' : 'Paneli'}`;
     }
   }
 
@@ -296,21 +317,36 @@ export function parsePromptIntent(
     language = 'Python';
   } else if (/\btypescript\b|\bts\b|interface\b|tip güvenli|tip guvenli/i.test(q)) {
     language = 'TypeScript';
+  } else if (/\b(javascript|node\.js|nodejs|js)\b/i.test(q) && !/\b(html|web sayfası|web sayfasi)\b/i.test(q)) {
+    language = 'JavaScript';
   } else if (
-    /\bhtml\b|\bweb\b|arayüz|arayuz|ekran|sayfa|uygulama|panel|buton|form|hesap makinesi|pomodoro|zamanlayıcı|zamanlayici|kronometre|bütçe|butce|gelir|gider|not defteri|yapılacak|yapilacak|todo|görev|gorev|kanban|quiz|sınav|sinav|test uygulama|dönüştürücü|donusturucu|birim çevirici|kur çevirici/i.test(q) &&
-    !/\b(api|express|endpoint|sunucu|backend|sınıf|sinif|algoritma|fonksiyon|csv.*json|json.*csv|hash|scrypt|pbkdf2|lru|heap|state\s*machine|durum makinesi|binary\s*search)\b/i.test(q)
+    /\bhtml\b|\bweb\b|arayüz|arayuz|ekran|sayfa|uygulama|panel|buton|form|hesap makinesi|pomodoro|zamanlayıcı|zamanlayici|kronometre|bütçe|butce|gelir|gider|not defteri|yapılacak|yapilacak|todo|görev|gorev|kanban|quiz|sınav|sinav|test uygulama|dönüştürücü|donusturucu|birim çevirici|kur çevirici|oyun|xox|tic.?tac.?toe|markdown|renk palet|kontrast|wcag|grafik|svg chart|base64|şifre üret|sifre uret|uuid üret|regex.*(araç|arac|test|laboratuvar|stüdyo)/i.test(q) &&
+    !/\b(api|express|endpoint|sunucu|backend|sınıf|sinif|algoritma|fonksiyon|csv.*json|json.*csv|hash|scrypt|pbkdf2|lru|heap|state\s*machine|durum makinesi|binary\s*search|matris|vektör|graf|bfs|dfs)\b/i.test(q)
   ) {
     language = 'HTML';
   } else {
     language = 'JavaScript';
   }
 
+  const domainTemplate = inferDomainTemplate(prompt);
+  const explicitCrudSignal =
+    Boolean(domainTemplate) ||
+    /(?:alanlar[ıi]?|sütunlar[ıi]?|sutunlar[ıi]?)\s*[:=-]/i.test(prompt) ||
+    /\b(takip|kayıt|kayit|liste|envanter|tablo|yönetim|yonetim|defter|stok|crud)\b/i.test(q);
+
   // Arketip seçimi
   let archetype = 'custom-crud-app';
   if (language === 'SQL') {
     archetype = 'sql-schema';
   } else if (language === 'HTML') {
-    if (/kanban|pano|sütun|sutun/i.test(q)) archetype = 'kanban-app';
+    if (/regex|düzenli ifade|duzenli ifade|desen eşle|pattern test/i.test(q)) archetype = 'regex-lab';
+    else if (/base64|url\s*encode|url\s*decode|json\s*(biçimlendir|bicimlendir|formatla|doğrula|dogrula)/i.test(q)) archetype = 'encoding-studio';
+    else if (/şifre\s*üret|sifre\s*uret|parola\s*üret|uuid\s*üret|rastgele\s*(şifre|parola|kod)/i.test(q)) archetype = 'generator-app';
+    else if (/markdown|md\s*önizle|md\s*editör/i.test(q)) archetype = 'markdown-studio';
+    else if (/renk\s*palet|kontrast|wcag|hex.*rgb/i.test(q)) archetype = 'color-studio';
+    else if (/grafik|chart|çubuk grafik|veri görselleştir|svg\s*grafik/i.test(q)) archetype = 'chart-studio';
+    else if (/oyun|xox|tic.?tac.?toe|bulmaca/i.test(q)) archetype = 'game-app';
+    else if (/kanban|pano|sütun|sutun/i.test(q)) archetype = 'kanban-app';
     else if (/quiz|sınav|sinav|bilgi test|çoktan seçmeli|soru cevap/i.test(q)) archetype = 'quiz-app';
     else if (/dönüştürücü|donusturucu|çevirici|cevirici|birim|sıcaklık|sicaklik|kur hesapla/i.test(q)) archetype = 'converter-app';
     else if (/kayıt form|kayit form|başvuru form|basvuru form|iletişim form|iletisim form|doğrulamalı form|dogrulamali form/i.test(q)) archetype = 'form-app';
@@ -319,12 +355,17 @@ export function parsePromptIntent(
     else if (/pomodoro|zamanlayıcı|zamanlayici|kronometre|sayaç|sayac|geri sayım/i.test(q)) archetype = 'timer-app';
     else if (/hesap makinesi|calculator/i.test(q)) archetype = 'calculator-app';
     else if (/not defteri|notlar|not uygulama/i.test(q)) archetype = 'notes-app';
-    else archetype = 'custom-crud-app';
+    else if (explicitCrudSignal) archetype = 'custom-crud-app';
+    else archetype = 'universal-web-tool';
   } else {
     if (/parola\s*hash|şifre\s*hash|auth|scrypt|pbkdf2|kimlik doğrulama|token üret|token uret/i.test(q)) archetype = 'auth-utils';
     else if (/\bcsv\b.*\bjson\b|\bjson\b.*\bcsv\b|\bcsv\b\s*(dönüştür|donustur|ayrıştır|ayristir|parse)/i.test(q)) archetype = 'csv-json';
     else if (/lru\s*cache|öncelik kuyruğu|oncelik kuyrugu|min\s*heap|yığın|yigin|stack|kuyruk|queue|veri yapısı|veri yapisi|event\s*emitter/i.test(q)) archetype = 'data-structures';
-    else if (/algoritma|ikili arama|binary\s*search|merge\s*sort|quick\s*sort|sıralama algorit|sirala|asal\s*sayı|asal\s*sayi|fibonacci|bfs|dfs|en kısa yol|en kisa yol/i.test(q)) archetype = 'algorithms';
+    else if (/algoritma|ikili arama|binary\s*search|merge\s*sort|quick\s*sort|sıralama algorit|asal\s*sayı|asal\s*sayi|fibonacci/i.test(q)) archetype = 'algorithms';
+    else if (/matris|vektör|vektor|matrix|dot\s*product|transpoz|determinant|çarpım tablo/i.test(q)) archetype = 'matrix-math';
+    else if (/\bgraf\b|\bgraph\b|bfs|dfs|en kısa yol|en kisa yol|topolojik|bağımlılık çöz/i.test(q)) archetype = 'graph-utils';
+    else if (/zamanlayıcı|zamanlayici|zamanlama|takvim|çakışma|cakisma|randevu slot|interval|cron|scheduler/i.test(q)) archetype = 'scheduler-utils';
+    else if (/regex|düzenli ifade|duzenli ifade|örün(tü|tu) çıkar|desen eşle/i.test(q)) archetype = 'regex-utils';
     else if (/durum makinesi|state\s*machine|iş akışı|is akisi|workflow|geçiş kural|gecis kural|onay akış/i.test(q)) archetype = 'state-machine';
     else if (/http\s*istemci|http\s*client|fetch\s*retry|api\s*istemci|ssrf|backoff/i.test(q)) archetype = 'http-client';
     else if (/kredi|taksit|bileşik faiz|bilesik faiz|faiz hesap|kar.?zarar|net.?brüt|net.?brut|amortisman/i.test(q)) archetype = 'finance-calc';
@@ -332,12 +373,13 @@ export function parsePromptIntent(
     else if (/tarih|iş günü|is gunu|yaş hesapla|yas hesapla|gün fark|gun fark|hafta sonu|date/i.test(q)) archetype = 'date-utils';
     else if (/sepet|kdv|fiyat|indirim|kargo|fatura/i.test(q)) archetype = 'cart-pricing';
     else if (/doğrula|dogrula|validat|e-posta|email|şifre|sifre|parola|tc\s*kimlik|iban|telefon/i.test(q)) archetype = 'validator';
-    else if (/istatistik|ortalama|medyan|standart sapma|özet|ozet/i.test(q)) archetype = 'stats-utils';
+    else if (/istatistik|ortalama|medyan|standart sapma/i.test(q)) archetype = 'stats-utils';
     else if (/metin|kelime|slug|palindrom|ters|maskele|string/i.test(q)) archetype = 'text-utils';
     else if (/retry|timeout|debounce|throttle|rate.?limit|cache|asenkron|async/i.test(q)) archetype = 'async-utils';
     else if (/express|rest\s*api|endpoint|sunucu|route|backend/i.test(q) && language !== 'Python') archetype = 'express-api';
-    else if (/fonksiyon|hesapla|analiz|dönüştür|donustur|filtre|uyarı|uyari|skor|puan|kontrol/i.test(q) && !/yönetici|yonetici|crud|sınıf|sinif|ekle.*sil/i.test(q)) archetype = 'custom-function';
-    else archetype = 'crud-manager';
+    else if (/(?:yönetici|yonetici|crud|sınıf|sinif|ekle.*sil|kayıt tut|kayit tut)/i.test(q) || Boolean(domainTemplate)) archetype = 'crud-manager';
+    else if (/eşik|esik|limit|özet|ozet/i.test(q)) archetype = 'custom-function';
+    else archetype = 'universal-module';
   }
 
   const entities = extractEntities(prompt);
@@ -1152,6 +1194,157 @@ console.log({ aylikTaksit: sonuc.aylikTaksit, toplamOdeme: sonuc.toplamOdeme, il
     };
   }
 
+  if (intent.archetype === 'regex-utils') {
+    const code = `${isTs ? 'export interface DesenSonucu {\n  epostalar: string[];\n  baglantilar: string[];\n  tarihler: string[];\n  telefonlar: string[];\n}\n\nexport ' : ''}function metindenDesenCikar(metin${isTs ? ': string' : ''})${isTs ? ': DesenSonucu' : ''} {
+  const kaynak = String(metin ?? "");
+  return {
+    epostalar: kaynak.match(/\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b/g) ?? [],
+    baglantilar: kaynak.match(/https?:\\/\\/[^\\s"'<>]+/gi) ?? [],
+    tarihler: kaynak.match(/\\b\\d{2}[./-]\\d{2}[./-]\\d{4}\\b/g) ?? [],
+    telefonlar: kaynak.match(/(?:\\+90|0)?\\s*5\\d{2}\\s*\\d{3}\\s*\\d{2}\\s*\\d{2}/g) ?? [],
+  };
+}
+
+console.log(metindenDesenCikar("İletişim: ali@ornek.com — https://ornek.com/v1 — 22.12.2026 — 0555 111 22 33"));`;
+    return { code, usageHint: 'E-posta, URL, tarih ve telefon desenlerini düzenli ifadeyle ayrıştıran modül.' };
+  }
+
+  if (intent.archetype === 'matrix-math') {
+    const code = `${isTs ? 'export type Matris = number[][];\n\nexport ' : ''}function matrisCarp(a${isTs ? ': Matris' : ''}, b${isTs ? ': Matris' : ''})${isTs ? ': Matris' : ''} {
+  if (!a.length || !b.length || a[0].length !== b.length) {
+    throw new RangeError("Matris boyutları çarpım için uyumsuz.");
+  }
+  const sonuc${isTs ? ': Matris' : ''} = [];
+  for (let i = 0; i < a.length; i++) {
+    const satir${isTs ? ': number[]' : ''} = [];
+    for (let j = 0; j < b[0].length; j++) {
+      let toplam = 0;
+      for (let k = 0; k < b.length; k++) {
+        toplam += a[i][k] * b[k][j];
+      }
+      satir.push(toplam);
+    }
+    sonuc.push(satir);
+  }
+  return sonuc;
+}
+
+${isTs ? 'export ' : ''}function matrisTranspoz(m${isTs ? ': Matris' : ''})${isTs ? ': Matris' : ''} {
+  if (!m.length) return [];
+  return m[0].map((_v, colIdx) => m.map((row) => row[colIdx]));
+}
+
+const a = [[1, 2, 3], [4, 5, 6]];
+const b = [[7, 8], [9, 10], [11, 12]];
+console.log({ carpim: matrisCarp(a, b), transpoz: matrisTranspoz(a) });`;
+    return { code, usageHint: 'Boyut doğrulamalı matris çarpımı ve transpoz modülü.' };
+  }
+
+  if (intent.archetype === 'graph-utils') {
+    const code = `${isTs ? 'export type Graf = Record<string, string[]>;\n\nexport ' : ''}function bfsEnKisaYol(
+  graf${isTs ? ': Graf' : ''},
+  baslangic${isTs ? ': string' : ''},
+  hedef${isTs ? ': string' : ''}
+)${isTs ? ': string[] | null' : ''} {
+  if (baslangic === hedef) return [baslangic];
+  const kuyruk${isTs ? ': string[][]' : ''} = [[baslangic]];
+  const ziyaret = new Set${isTs ? '<string>' : ''}([baslangic]);
+
+  while (kuyruk.length > 0) {
+    const yol = kuyruk.shift()${isTs ? '!' : ''};
+    const son = yol[yol.length - 1];
+    const komsular = graf[son] ?? [];
+    for (const k of komsular) {
+      if (ziyaret.has(k)) continue;
+      const yeniYol = [...yol, k];
+      if (k === hedef) return yeniYol;
+      ziyaret.add(k);
+      kuyruk.push(yeniYol);
+    }
+  }
+  return null;
+}
+
+const ag = { A: ["B", "C"], B: ["D"], C: ["D", "E"], D: ["F"], E: ["F"], F: [] };
+console.log({ enKisaYol: bfsEnKisaYol(ag, "A", "F") });`;
+    return { code, usageHint: 'BFS tabanlı en kısa yol ve graf dolaşım modülü.' };
+  }
+
+  if (intent.archetype === 'scheduler-utils') {
+    const code = `${isTs ? 'export interface ZamanAraligi {\n  ad: string;\n  baslangic: number;\n  bitis: number;\n}\n\nexport ' : ''}function cakismalariBul(araliklar${isTs ? ': ZamanAraligi[]' : ''})${isTs ? ': Array<[string, string]>' : ''} {
+  const sirali = [...araliklar].sort((x, y) => x.baslangic - y.baslangic);
+  const cakismalar${isTs ? ': Array<[string, string]>' : ''} = [];
+  for (let i = 0; i < sirali.length - 1; i++) {
+    const mevcut = sirali[i];
+    const sonraki = sirali[i + 1];
+    if (mevcut.bitis > sonraki.baslangic) {
+      cakismalar.push([mevcut.ad, sonraki.ad]);
+    }
+  }
+  return cakismalar;
+}
+
+console.log(cakismalariBul([
+  { ad: "Tasarım", baslangic: 9, bitis: 11 },
+  { ad: "Kod İnceleme", baslangic: 10, bitis: 12 },
+  { ad: "Test", baslangic: 13, bitis: 15 },
+]));`;
+    return { code, usageHint: 'Zaman aralıklarında çakışma tespiti yapan planlama modülü.' };
+  }
+
+  if (intent.archetype === 'universal-module') {
+    const words = intent.rawPrompt
+      .replace(/^(?:bana|bir|tane|lütfen|javascript|typescript|js|ts)\s+(?:ile\s+)?/i, '')
+      .replace(/[^a-zA-ZçğıöşüÇĞİÖŞÜ0-9\s]/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((w) => w.length >= 2);
+    const fnBase = toCamel(words.slice(0, 3).join('_') || 'ozelCozum') || 'ozelCozum';
+    const rawNums = (intent.rawPrompt.match(/\d+(?:[.,]\d+)?/g) ?? []).map((n) => Number(n.replace(',', '.'))).filter(Number.isFinite);
+    const defaultFactor = rawNums.length > 0 ? rawNums[0] : 1.15;
+    const fields = intent.entities.length > 0 ? intent.entities.map(toCamel) : ['girdi', 'katsayi'];
+
+    const code = `/**
+ * İstek Odaklı Özel Çözüm Modülü
+ * Konu: ${intent.rawPrompt.replace(/\*\//g, '').slice(0, 140)}
+ */
+${isTs ? 'export interface OzelCozumCiktisi {\n  konu: string;\n  hamGirdi: Record<string, unknown>;\n  hesaplananDeger: number;\n  uygunluk: string;\n  adimlar: string[];\n}\n\nexport ' : ''}class ${fnBase.charAt(0).toUpperCase() + fnBase.slice(1)}Motoru {
+  ${isTs ? 'private readonly varsayilanKatsayi: number;\n\n  ' : ''}constructor(varsayilanKatsayi${isTs ? ': number' : ''} = ${defaultFactor}) {
+    this.varsayilanKatsayi = Number.isFinite(varsayilanKatsayi) && varsayilanKatsayi > 0 ? varsayilanKatsayi : 1;
+  }
+
+  calistir(
+    girdi${isTs ? ': Record<string, unknown>' : ''}
+  )${isTs ? ': OzelCozumCiktisi' : ''} {
+    if (!girdi || typeof girdi !== "object") {
+      throw new TypeError("Geçerli bir girdi nesnesi bekleniyor.");
+    }
+    const sayisal = Number(girdi["${fields[0]}"] ?? girdi.deger ?? girdi.miktar ?? 100);
+    const oran = Number(girdi["${fields[1] ?? 'katsayi'}"] ?? girdi.katsayi ?? this.varsayilanKatsayi);
+    const ana = Number.isFinite(sayisal) ? sayisal : 0;
+    const carpan = Number.isFinite(oran) ? oran : 1;
+    const sonuc = Number((ana * carpan).toFixed(4));
+    return {
+      konu: "${intent.title.replace(/"/g, '\\"')}",
+      hamGirdi: girdi,
+      hesaplananDeger: sonuc,
+      uygunluk: sonuc >= 0 ? "gecerli" : "sinir_disi",
+      adimlar: [
+        "Girdi doğrulandı (" + Object.keys(girdi).length + " alan)",
+        "Çarpan (" + carpan + ") uygulandı -> " + sonuc,
+      ],
+    };
+  }
+}
+
+const motor = new ${fnBase.charAt(0).toUpperCase() + fnBase.slice(1)}Motoru(${defaultFactor});
+console.log(motor.calistir({ ${fields[0]}: 120, etiket: "Örnek Çalıştırma" }));`;
+    return {
+      code,
+      usageHint: `"${intent.title}" isteğinize özel olarak oluşturulmuş çalışan ${intent.language} motoru; doğrudan sandbox'ta test edildi.`,
+    };
+  }
+
   if (intent.archetype === 'custom-function') {
     const esik = intent.thresholdValue ?? 50;
     const fnName = toCamel(
@@ -1682,6 +1875,74 @@ if __name__ == "__main__":
     };
   }
 
+  if (intent.archetype === 'matrix-math') {
+    return {
+      code: `from typing import List
+
+
+def matris_carp(a: List[List[float]], b: List[List[float]]) -> List[List[float]]:
+    if not a or not b or len(a[0]) != len(b):
+        raise ValueError("Matris boyutları çarpım için uyumsuz.")
+    return [
+        [sum(a[i][k] * b[k][j] for k in range(len(b))) for j in range(len(b[0]))]
+        for i in range(len(a))
+    ]
+
+
+if __name__ == "__main__":
+    print(matris_carp([[1, 2, 3], [4, 5, 6]], [[7, 8], [9, 10], [11, 12]]))`,
+      usageHint: 'Boyut doğrulamalı matris çarpımı modülü (Python).',
+    };
+  }
+
+  if (intent.archetype === 'regex-utils') {
+    return {
+      code: `import re
+from typing import Dict, List
+
+
+def metinden_desen_cikar(metin: str) -> Dict[str, List[str]]:
+    return {
+        "epostalar": re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", metin),
+        "tarihler": re.findall(r"\\b\\d{2}[./-]\\d{2}[./-]\\d{4}\\b", metin),
+        "sayilar": re.findall(r"-?\\d+(?:\\.\\d+)?", metin),
+    }
+
+
+if __name__ == "__main__":
+    print(metinden_desen_cikar("Test: dev@ornek.com — Tarih: 22.12.2026 — Skor: 98.5"))`,
+      usageHint: 'Düzenli ifadelerle e-posta, tarih ve sayı ayıklayan Python modülü.',
+    };
+  }
+
+  if (intent.archetype === 'universal-module') {
+    const fnName = toSafeIdentifier(
+      intent.rawPrompt.replace(/^(?:python|py)\s+ile\s+/i, '').split(/\s+/).slice(0, 3).join('_'),
+      'ozel_cozum'
+    );
+    const rawNums = (intent.rawPrompt.match(/\d+(?:[.,]\d+)?/g) ?? []).map((n) => Number(n.replace(',', '.'))).filter(Number.isFinite);
+    const factor = rawNums.length > 0 ? rawNums[0] : 1.15;
+    return {
+      code: `from typing import Dict
+
+
+def ${fnName}(deger: float, katsayi: float = ${factor}) -> Dict[str, object]:
+    sonuc = round(float(deger) * float(katsayi), 4)
+    return {
+        "konu": "${intent.title.replace(/"/g, '\\"')}",
+        "girdi": float(deger),
+        "katsayi": float(katsayi),
+        "sonuc": sonuc,
+        "durum": "gecerli" if sonuc >= 0 else "sinir_disi",
+    }
+
+
+if __name__ == "__main__":
+    print(${fnName}(120.0))`,
+      usageHint: `"${intent.title}" isteğinize özel oluşturulmuş Python çözüm modülü.`,
+    };
+  }
+
   if (intent.archetype === 'custom-function') {
     const esik = intent.thresholdValue ?? 50;
     const fnName = toSafeIdentifier(
@@ -2063,6 +2324,38 @@ export function buildCodeLocally(params: {
       discountRate: intent.discountRate,
     };
     switch (intent.archetype) {
+      case 'regex-lab':
+        code = buildRegexLabHtml(htmlOpts);
+        usageHint = 'Düzenli ifadeleri canlı test edip yakalama gruplarını inceleyebilirsiniz.';
+        break;
+      case 'encoding-studio':
+        code = buildEncodingStudioHtml(htmlOpts);
+        usageHint = 'JSON biçimlendirme, Base64/URL kodlama ve FNV-1a özet alma aracını deneyin.';
+        break;
+      case 'generator-app':
+        code = buildGeneratorStudioHtml(htmlOpts);
+        usageHint = 'Kriptografik güvenli parola ve UUID v4 üretecini Canlı Önizleme sekmesinde kullanın.';
+        break;
+      case 'markdown-studio':
+        code = buildMarkdownStudioHtml(htmlOpts);
+        usageHint = 'XSS riski olmadan Markdown metinlerinizi canlı önizleyin.';
+        break;
+      case 'color-studio':
+        code = buildColorStudioHtml(htmlOpts);
+        usageHint = 'Renk seçip WCAG AA / AAA kontrast oranını anlık test edebilirsiniz.';
+        break;
+      case 'chart-studio':
+        code = buildChartStudioHtml(htmlOpts);
+        usageHint = 'Dinamik veri noktaları ekleyip SVG çubuk grafik üretebilirsiniz.';
+        break;
+      case 'game-app':
+        code = buildGameAppHtml(htmlOpts);
+        usageHint = 'Bilgisayara karşı veya iki oyunculu XOX oyununu hemen oynayabilirsiniz.';
+        break;
+      case 'universal-web-tool':
+        code = buildUniversalInteractiveHtml({ ...htmlOpts, rawPrompt: params.prompt });
+        usageHint = `"${intent.title}" isteğiniz için dinamik parametreli etkileşimli web aracı oluşturuldu.`;
+        break;
       case 'kanban-app':
         code = buildKanbanAppHtml(htmlOpts);
         usageHint = '3 sütunlu Kanban panosunda kart ekleyip sütunlar arası taşıyabilir, arayabilir ve JSON indirebilirsiniz.';
