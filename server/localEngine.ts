@@ -249,6 +249,26 @@ const RULE_KNOWLEDGE: Record<string, RuleKnowledge> = {
     impact: 'Dizi uzunluğu (`.length`) değişmez; silinen indeks `empty`/`undefined` boşluğuna dönüşerek döngü ve hesaplamaları bozar.',
     fixHint: 'Eleman çıkarmak için `dizi.splice(i, 1)` veya immutabilite için `dizi.filter(...)` kullanın.',
   },
+  'missing-await': {
+    rootCause: '`async` olarak tanımlanmış bir fonksiyon `async` bağlam içinden `await` kullanılmadan çağrılmış.',
+    impact: 'Fonksiyon sonucu yerine bekleyen bir `Promise` nesnesi döner; veritabanı veya ağ hatası yakalanamaz ve yarış durumları (race condition) oluşur.',
+    fixHint: 'Çağrının önüne `await` ekleyin veya `Promise` döndürmek istiyorsanız açıkça `return` kullanın.',
+  },
+  'ssrf-unvalidated-fetch': {
+    rootCause: 'HTTP isteğinden gelen URL veya hedef adres doğrulama/izin listesi olmadan doğrudan `fetch()` / `axios` çağrısına verilmiş.',
+    impact: 'Saldırgan sunucunun iç ağa (`127.0.0.1`, `169.254.169.254` metadata servisleri) istek göndermesini (SSRF) sağlayabilir.',
+    fixHint: 'URL\'i `new URL(...)` ile ayrıştırıp yalnızca `https:` protokolüne ve önceden tanımlı izin verilen alan adlarına izin verin.',
+  },
+  'open-redirect': {
+    rootCause: 'Kullanıcıdan alınan yönlendirme hedefi (`req.query` / `req.body`) kontrol edilmeden `res.redirect()` içine verilmiş.',
+    impact: 'Saldırgan güvenilir alan adınız üzerinden kullanıcıları sahte kimlik avı (phishing) sitelerine yönlendirebilir.',
+    fixHint: 'Yalnızca `/` ile başlayan göreli yollara izin verin veya izin verilen alan adı listesiyle doğrulayın.',
+  },
+  'jsx-dangerously-set-innerhtml': {
+    rootCause: 'React/JSX bileşeninde ham HTML enjekte eden `dangerouslySetInnerHTML` özelliği kullanılmış.',
+    impact: 'Girdi temizlenmeden (sanitize) verilirse kalıcı veya yansıtılmış XSS açığına neden olur.',
+    fixHint: 'Düz metin olarak JSX `{deger}` render edin ya da DOMPurify gibi güvenilir bir HTML temizleyici kullanın.',
+  },
   // Python kuralları
   'py-mutable-default': {
     rootCause: 'Python varsayılan argümanları (`sepet=[]`, `veri={}`) fonksiyon tanımlandığında YALNIZCA BİR KEZ oluşturulur ve tüm çağrılar arasında paylaşılır.',
@@ -334,6 +354,16 @@ const RULE_KNOWLEDGE: Record<string, RuleKnowledge> = {
     rootCause: '`open()` çağrısı bağlam yöneticisi (`with`) olmadan yapılmış.',
     impact: 'Dosya okuma/yazma sırasında istisna çıkarsa `close()` çalışmaz ve dosya tanıtıcısı (resource leak) açık kalır.',
     fixHint: '`with open(yol, "r", encoding="utf-8") as f:` yapısını kullanın.',
+  },
+  'py-requests-no-timeout': {
+    rootCause: '`requests` HTTP çağrısında `timeout` parametresi belirtilmemiş.',
+    impact: 'Yanıt vermeyen veya yavaş bir dış sunucu Python iş parçacığını/sürecini süresiz kilitleyerek hizmet aksamasına (DoS) yol açar.',
+    fixHint: '`requests.get(url, timeout=10)` biçiminde makul bir zaman aşımı ekleyin.',
+  },
+  'py-tempfile-mktemp': {
+    rootCause: '`tempfile.mktemp()` dosya adını oluşturur ancak dosyayı atomik olarak açmaz.',
+    impact: 'Ad üretimi ile dosya açımı arasındaki zaman aralığında saldırgan sembolik bağ (TOCTOU) yarış durumu oluşturabilir.',
+    fixHint: '`with tempfile.NamedTemporaryFile(...) as tmp:` veya `tempfile.mkdtemp()` kullanın.',
   },
   // SQL kuralları
   'sql-select-star': {

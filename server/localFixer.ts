@@ -8,6 +8,7 @@
  * reddettiği dönüşümlere karşı konservatif geri alma (rollback) stratejisi uygular.
  */
 
+import * as acorn from 'acorn';
 import type { A1Output, A2Output, A3Output } from '../shared/contracts.ts';
 
 interface PatchChange {
@@ -105,11 +106,48 @@ function fixSqlConcatLine(line: string): { updated: string; changed: boolean } {
   return { updated, changed: true };
 }
 
+function isValidJsSyntax(code: string): boolean {
+  try {
+    acorn.parse(code, { ecmaVersion: 'latest', sourceType: 'module' });
+    return true;
+  } catch {
+    try {
+      acorn.parse(code, { ecmaVersion: 'latest', sourceType: 'script' });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function fixSqlTemplateLine(line: string): { updated: string; varName: string; changed: boolean } {
+  const indent = line.match(/^(\s*)/)?.[1] ?? '';
+  const m = line.match(/^\s*(?:const|let|var)\s+([a-zA-Z_$][\w$]*)\s*=\s*`([\s\S]+)`\s*;?\s*$/);
+  if (!m) return { updated: line, varName: '', changed: false };
+  const varName = m[1];
+  const tpl = m[2];
+  if (!/\$\{[^}]+\}/.test(tpl) || !/(SELECT|INSERT|UPDATE|DELETE)/i.test(tpl)) {
+    return { updated: line, varName, changed: false };
+  }
+
+  const params: string[] = [];
+  let sql = tpl.replace(/'?\$\{([^}]+)\}'?/g, (_full, expr: string) => {
+    params.push(expr.trim());
+    return `$${params.length}`;
+  });
+  sql = sql.replace(/"/g, '\\"');
+  if (params.length === 0) return { updated: line, varName, changed: false };
+
+  const updated = `${indent}const ${varName} = "${sql}";\n${indent}const ${varName}Params = [${params.join(', ')}];`;
+  return { updated, varName, changed: true };
+}
+
 function fixJsTsCode(
   code: string,
   a1Output: A1Output,
   a2Output: A2Output,
-  feedback: string[]
+  feedback: string[],
+  lang: string
 ): { fixedCode: string; changes: PatchChange[] } {
   const lines = code.split('\n');
   const changes: PatchChange[] = [];
@@ -139,11 +177,14 @@ function fixJsTsCode(
   };
 
   // Satır içi doğrudan güvenli AST yamaları
+  let needCryptoImport = false;
   for (const f of a1Output.findings) {
     if (skipSet.has(f.ruleId)) continue;
     const idx = f.line - 1;
     if (idx < 0 || idx >= trackedLines.length) continue;
     const orig = trackedLines[idx];
+    const snapshotLines = trackedLines.slice();
+    const prevChangesLen = changes.length;
 
     switch (f.ruleId) {
       case 'off-by-one-length': {
@@ -263,6 +304,37 @@ function fixJsTsCode(
         }
         break;
       }
+      case 'sql-injection-template': {
+        const tplRes = fixSqlTemplateLine(orig);
+        if (tplRes.changed) {
+          const varName = tplRes.varName;
+          trackedLines[idx] = tplRes.updated;
+          for (let k = idx + 1; k < Math.min(trackedLines.length, idx + 5); k++) {
+            const callRe = new RegExp(`(\\.query\\s*\\(\\s*)${varName}(\\s*\\))`);
+            if (callRe.test(trackedLines[k])) {
+              trackedLines[k] = trackedLines[k].replace(callRe, `$1${varName}, ${varName}Params$2`);
+              break;
+            }
+          }
+          record(idx, f.id, 'SQL template literal (`${...}`) parametreli sorguya (`$1, $2`) çevrildi.', 'SQL enjeksiyonunu (SQLi) engeller.');
+        }
+        break;
+      }
+      case 'missing-await': {
+        if (!/\bawait\b/.test(orig) && !/\.then\s*\(/.test(orig)) {
+          let next = orig;
+          if (/=\s*(?!await\b)([a-zA-Z_$][\w$.]*\s*\()/.test(orig)) {
+            next = orig.replace(/=\s*(?!await\b)([a-zA-Z_$][\w$.]*\s*\()/, '= await $1');
+          } else if (/^(\s*)(?!await\b|return\b|const\b|let\b|var\b|if\b|while\b|for\b)([a-zA-Z_$][\w$.]*\s*\()/.test(orig)) {
+            next = orig.replace(/^(\s*)([a-zA-Z_$][\w$.]*\s*\()/, '$1await $2');
+          }
+          if (next !== orig) {
+            trackedLines[idx] = next;
+            record(idx, f.id, 'Asenkron fonksiyon çağrısının önüne `await` eklendi.', 'İşlemin tamamlanmadan sonraki satıra geçmesini ve yakalanmamış Promise hatalarını önler.');
+          }
+        }
+        break;
+      }
       case 'legacy-var': {
         const next = orig.replace(/\bvar\s+/, 'let ');
         if (next !== orig) {
@@ -301,6 +373,12 @@ function fixJsTsCode(
         if (m) {
           trackedLines[idx] = `${m[1]}let ${m[3]} = null;\n${m[1]}try { ${m[3]} = ${m[4]}; } catch { ${m[3]} = null; }`;
           record(idx, f.id, '`JSON.parse()` çağrısı `try/catch` ile korundu.', 'Bozuk JSON girdisinde uygulamanın çökmesini önler.');
+        } else {
+          const retMatch = orig.match(/^(\s*)return\s+(JSON\.parse\([^;]+\))\s*;?\s*$/);
+          if (retMatch) {
+            trackedLines[idx] = `${retMatch[1]}try { return ${retMatch[2]}; } catch { return null; }`;
+            record(idx, f.id, '`return JSON.parse()` çağrısı `try/catch` ile güvenli hâle getirildi.', 'Bozuk JSON girdisinde istisna fırlatılmasını önler.');
+          }
         }
         break;
       }
@@ -367,8 +445,52 @@ function fixJsTsCode(
         }
         break;
       }
+      case 'array-sort-lexicographic': {
+        const next = orig.replace(
+          /\.sort\(\s*\)/,
+          '.sort((a, b) => (typeof a === "number" && typeof b === "number" ? a - b : String(a).localeCompare(String(b))))'
+        );
+        if (next !== orig) {
+          trackedLines[idx] = next;
+          record(idx, f.id, 'Parametresiz `.sort()` tip güvenli karşılaştırıcı ile güncellendi.', 'Sayıların alfabetik sıraya göre yanlış dizilmesini (10 < 2) engeller.');
+        }
+        break;
+      }
+      case 'math-random-security': {
+        if (/Math\.random\(\)\.toString\([^)]*\)(?:\.(?:slice|substring|substr)\([^)]*\))?/.test(orig)) {
+          const next = orig.replace(
+            /Math\.random\(\)\.toString\([^)]*\)(?:\.(?:slice|substring|substr)\([^)]*\))?/g,
+            'crypto.randomBytes(16).toString("hex")'
+          );
+          if (next !== orig) {
+            trackedLines[idx] = next;
+            needCryptoImport = true;
+            record(idx, f.id, '`Math.random()` token üretimi kriptografik `crypto.randomBytes(16)` ile değiştirildi.', 'Tahmin edilebilir sözde rastgele sayı üretecinin güvenlik açıklarına yol açmasını önler.');
+          }
+        }
+        break;
+      }
       default:
         break;
+    }
+
+    // JavaScript dosyalarında her yamadan sonra Acorn sözdizimi doğrulaması yap; bozuksa yamayı geri al
+    if (lang === 'JavaScript' && changes.length > prevChangesLen) {
+      if (!isValidJsSyntax(trackedLines.join('\n'))) {
+        trackedLines.splice(0, trackedLines.length, ...snapshotLines);
+        changes.length = prevChangesLen;
+      }
+    }
+  }
+
+  if (needCryptoImport && !trackedLines.some((l) => /['"](?:node:)?crypto['"]/.test(l))) {
+    const usesRequire = trackedLines.some((l) => /\brequire\s*\(/.test(l));
+    const importLine = usesRequire
+      ? 'const crypto = require("node:crypto");'
+      : 'import crypto from "node:crypto";';
+    const candidate = [importLine, ...trackedLines].join('\n');
+    if (lang !== 'JavaScript' || isValidJsSyntax(candidate)) {
+      trackedLines.unshift(importLine);
     }
   }
 
@@ -520,6 +642,64 @@ function fixPythonCode(
         }
         break;
       }
+      case 'py-sql-fstring': {
+        const execMatch = orig.match(/^(\s*[a-zA-Z_][\w.]*\.execute\s*\(\s*)f(["'])(.+?)\2(\s*\)\s*)$/);
+        if (execMatch) {
+          const params: string[] = [];
+          const safeSql = execMatch[3].replace(/'?\{([^}]+)\}'?/g, (_m, expr: string) => {
+            params.push(expr.trim());
+            return '?';
+          });
+          if (params.length > 0) {
+            const paramTuple = params.length === 1 ? `(${params[0]},)` : `(${params.join(', ')})`;
+            lines[idx] = `${execMatch[1]}"${safeSql.replace(/"/g, '\\"')}", ${paramTuple}${execMatch[4]}`;
+            record(
+              idx,
+              f.id,
+              'SQL f-string sorgusu parametreli `cursor.execute(..., (...))` biçimine çevrildi.',
+              'Kullanıcı girdisinin SQL sözdizimine karışmasını (SQL enjeksiyonu) engeller.'
+            );
+          }
+        } else {
+          const assignMatch = orig.match(/^(\s*)([a-zA-Z_]\w*)\s*=\s*f(["'])(.+?)\3\s*$/);
+          if (assignMatch && /(SELECT|INSERT|UPDATE|DELETE)/i.test(assignMatch[4])) {
+            const params: string[] = [];
+            const safeSql = assignMatch[4].replace(/'?\{([^}]+)\}'?/g, (_m, expr: string) => {
+              params.push(expr.trim());
+              return '?';
+            });
+            if (params.length > 0) {
+              const paramTuple = params.length === 1 ? `(${params[0]},)` : `(${params.join(', ')})`;
+              lines[idx] = `${assignMatch[1]}${assignMatch[2]} = "${safeSql.replace(/"/g, '\\"')}"\n${assignMatch[1]}${assignMatch[2]}_params = ${paramTuple}`;
+              record(
+                idx,
+                f.id,
+                'SQL f-string ataması parametreli sorgu ve parametre demetine ayrıldı.',
+                'SQL enjeksiyonu riskini ortadan kaldırır.'
+              );
+            }
+          }
+        }
+        break;
+      }
+      case 'py-requests-no-timeout': {
+        if (!/\btimeout\s*=/.test(orig) && /\brequests\.(?:get|post|put|delete|patch|head|request)\s*\([^)]*\)/.test(orig)) {
+          const next = orig.replace(
+            /(\brequests\.(?:get|post|put|delete|patch|head|request)\s*\([^)]*?)(\))/,
+            '$1, timeout=10$2'
+          );
+          if (next !== orig) {
+            lines[idx] = next;
+            record(
+              idx,
+              f.id,
+              '`requests` çağrısına `timeout=10` eklendi.',
+              'Yanıt vermeyen uzak sunucularda işlemin süresiz kilitlenmesini önler.'
+            );
+          }
+        }
+        break;
+      }
       default:
         break;
     }
@@ -628,7 +808,7 @@ export function runLocalA3Fix(params: {
   let changes: PatchChange[] = [];
 
   if (lang === 'JavaScript' || lang === 'TypeScript') {
-    const res = fixJsTsCode(code, a1Output, a2Output, attempt > 1 ? feedback : []);
+    const res = fixJsTsCode(code, a1Output, a2Output, attempt > 1 ? feedback : [], lang);
     fixedCode = res.fixedCode;
     changes = res.changes;
   } else if (lang === 'Python') {

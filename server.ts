@@ -12,6 +12,7 @@ import {
   ExecuteRequestSchema,
   TerminalExecRequestSchema,
   TerminalSessionSyncSchema,
+  TerminalUploadRequestSchema,
   TerminalWriteFileSchema,
   type BuildResult,
   type StreamEvent,
@@ -33,11 +34,12 @@ import {
   getSandboxCapabilities,
 } from './server/sandbox.ts';
 import {
-  executeTermuxCommand,
+  executeTerminalCommand,
   getOrCreateWorkspaceSession,
   listSessionFiles,
+  uploadWorkspaceFiles,
   writeWorkspaceFile,
-} from './server/termuxWorkspace.ts';
+} from './server/shellWorkspace.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -86,6 +88,7 @@ function addLineNumbers(code: string): string {
 
 const app = express();
 app.disable('x-powered-by');
+app.use('/api/terminal/upload', express.json({ limit: '4mb' }));
 app.use(express.json({ limit: '256kb' }));
 
 app.get('/api/health', (_req: Request, res: Response) => {
@@ -510,6 +513,23 @@ app.post(
 );
 
 app.post(
+  '/api/terminal/upload',
+  (req, res, next) => enforceRateLimit(terminalLimiter, req, res, next),
+  (req: Request, res: Response) => {
+    const parsed = TerminalUploadRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz dosya yükleme isteği.' });
+      return;
+    }
+    const result = uploadWorkspaceFiles({
+      sessionId: parsed.data.sessionId,
+      files: parsed.data.files,
+    });
+    res.json(result);
+  }
+);
+
+app.post(
   '/api/terminal/exec',
   (req, res, next) => enforceRateLimit(terminalLimiter, req, res, next),
   async (req: Request, res: Response) => {
@@ -519,7 +539,7 @@ app.post(
       return;
     }
     try {
-      const result = await executeTermuxCommand({
+      const result = await executeTerminalCommand({
         sessionId: parsed.data.sessionId,
         command: parsed.data.command,
         activeEditorCode: parsed.data.activeEditorCode,

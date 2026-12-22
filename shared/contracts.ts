@@ -377,10 +377,10 @@ export interface BuildResult {
   verificationReport: FullAnalysisReport | null;
 }
 
-// --- Termux Tarzı İzole Çalışma Alanı ve Terminal Sözleşmeleri ---
+// --- İzole Geliştirici Kabuğu ve Çalışma Alanı Sözleşmeleri ---
 export const WorkspaceFileSchema = z.object({
-  path: z.string().min(1).max(160),
-  content: z.string().max(60_000),
+  path: z.string().min(1).max(200),
+  content: z.string().max(262_144),
   language: z.string().max(40),
   updatedAt: z.string(),
 });
@@ -388,23 +388,45 @@ export type WorkspaceFile = z.infer<typeof WorkspaceFileSchema>;
 
 export const TerminalSessionSyncSchema = z.object({
   sessionId: z.string().min(4).max(80).optional(),
-  activeEditorCode: z.string().max(60_000).optional(),
+  activeEditorCode: z.string().max(262_144).optional(),
   activeEditorLanguage: z.string().max(40).optional(),
 });
 
 export const TerminalExecRequestSchema = z.object({
   sessionId: z.string().min(4).max(80),
   command: z.string().min(1, 'Komut boş olamaz.').max(12_000, 'Komut çok uzun.'),
-  activeEditorCode: z.string().max(60_000).optional(),
+  activeEditorCode: z.string().max(262_144).optional(),
   activeEditorLanguage: z.string().max(40).optional(),
 });
 export type TerminalExecRequest = z.infer<typeof TerminalExecRequestSchema>;
 
 export const TerminalWriteFileSchema = z.object({
   sessionId: z.string().min(4).max(80),
-  path: z.string().min(1).max(160),
-  content: z.string().max(60_000),
+  path: z.string().min(1).max(200),
+  content: z.string().max(262_144),
 });
+
+export const TerminalUploadFileSchema = z.object({
+  relativePath: z.string().min(1).max(200),
+  content: z.string().max(262_144),
+});
+export type TerminalUploadFileInput = z.infer<typeof TerminalUploadFileSchema>;
+
+export const TerminalUploadRequestSchema = z.object({
+  sessionId: z.string().min(4).max(80).optional(),
+  files: z.array(TerminalUploadFileSchema).min(1, 'En az bir dosya seçilmelidir.').max(25, 'Tek seferde en fazla 25 dosya yüklenebilir.'),
+});
+export type TerminalUploadRequest = z.infer<typeof TerminalUploadRequestSchema>;
+
+export interface TerminalUploadResponse {
+  sessionId: string;
+  uploadedCount: number;
+  totalBytes: number;
+  durationMs: number;
+  uploadedPaths: string[];
+  rejected: Array<{ path: string; reason: string }>;
+  files: WorkspaceFile[];
+}
 
 export interface TerminalExecResponse {
   sessionId: string;
@@ -429,5 +451,4 @@ export interface TerminalExecResponse {
     html: string;
   } | null;
 }
-
 

@@ -364,6 +364,34 @@ function analyzeJsAst(
   const declaredVars: Array<{ name: string; line: number; kind: string }> = [];
   const referencedNames = new Set<string>();
   const assignedVars = new Set<string>();
+  const asyncFnNames = new Set<string>();
+
+  try {
+    walk.simple(ast, {
+      FunctionDeclaration(node) {
+        const n = node as unknown as GenericAstNode;
+        const id = n.id as GenericAstNode | undefined;
+        if (n.async === true && id?.type === 'Identifier' && typeof id.name === 'string') {
+          asyncFnNames.add(id.name);
+        }
+      },
+      VariableDeclarator(node) {
+        const n = node as unknown as GenericAstNode;
+        const id = n.id as GenericAstNode | undefined;
+        const init = n.init as GenericAstNode | undefined;
+        if (
+          id?.type === 'Identifier' &&
+          typeof id.name === 'string' &&
+          (init?.type === 'ArrowFunctionExpression' || init?.type === 'FunctionExpression') &&
+          init.async === true
+        ) {
+          asyncFnNames.add(id.name);
+        }
+      },
+    });
+  } catch {
+    // Ön tarama atlanırsa devam et
+  }
 
   const pushUnique = (item: StaticEvidenceItem) => {
     const key = `${item.ruleId}:${item.line}`;
@@ -446,6 +474,21 @@ function analyzeJsAst(
             : null;
         if (!keyName) continue;
         const line = prop.loc?.start.line ?? 1;
+        if (keyName === 'dangerouslySetInnerHTML') {
+          pushUnique({
+            id: `a1-jsx-danger-html-${line}`,
+            ruleId: 'jsx-dangerously-set-innerhtml',
+            analyzer: 'acorn_ast',
+            title: 'JSX içinde güvensiz `dangerouslySetInnerHTML` kullanımı',
+            severity: 'high',
+            category: 'security',
+            line,
+            snippet: getLineSnippet(originalLines, line),
+            evidence: '`dangerouslySetInnerHTML` doğrudan DOM’a ham HTML yazar; doğrulanmamış veride XSS açığı oluşturur.',
+            confidence: 'high',
+            isDeterministic: true,
+          });
+        }
         if (keys.has(keyName)) {
           pushUnique({
             id: `a1-dup-key-${line}`,
@@ -1000,6 +1043,69 @@ function analyzeJsAst(
         });
       }
 
+      // Eksik await kontrolü: aynı dosyada tanımlı async fonksiyon async bağlamda await/return/.then olmadan çağrılmışsa
+      if (callee?.type === 'Identifier' && asyncFnNames.has(String(callee.name))) {
+        const parent = ancestors[ancestors.length - 2] as unknown as GenericAstNode | undefined;
+        const isAwaited = parent?.type === 'AwaitExpression';
+        const isReturned = parent?.type === 'ReturnStatement' || parent?.type === 'ArrowFunctionExpression';
+        const isChained =
+          parent?.type === 'MemberExpression' &&
+          ['then', 'catch', 'finally'].includes(String((parent.property as GenericAstNode | undefined)?.name ?? ''));
+        const isInPromiseCombinator = ancestors.some((a) => {
+          const aNode = a as unknown as GenericAstNode;
+          const aCallee = aNode.callee as GenericAstNode | undefined;
+          return (
+            aNode.type === 'CallExpression' &&
+            aCallee?.type === 'MemberExpression' &&
+            (aCallee.object as GenericAstNode | undefined)?.name === 'Promise'
+          );
+        });
+        let enclosingAsync = false;
+        for (let idx = ancestors.length - 2; idx >= 0; idx--) {
+          const anc = ancestors[idx] as unknown as GenericAstNode;
+          if (
+            anc.type === 'FunctionDeclaration' ||
+            anc.type === 'FunctionExpression' ||
+            anc.type === 'ArrowFunctionExpression'
+          ) {
+            enclosingAsync = anc.async === true;
+            break;
+          }
+        }
+        if (enclosingAsync && !isAwaited && !isReturned && !isChained && !isInPromiseCombinator) {
+          pushUnique({
+            id: `a1-missing-await-${line}`,
+            ruleId: 'missing-await',
+            analyzer: 'acorn_ast',
+            title: `Asenkron \`${callee.name}()\` çağrısında eksik \`await\``,
+            severity: 'high',
+            category: 'logic',
+            line,
+            snippet: getLineSnippet(originalLines, line),
+            evidence: `\`${callee.name}\` bu dosyada \`async\` tanımlanmış ancak sonuç beklenmeden devam ediliyor (Promise nesnesi/yarış durumu).`,
+            confidence: 'high',
+            isDeterministic: true,
+          });
+        }
+      }
+
+      // SSRF: fetch(req.query.url) / fetch(req.body.url)
+      if (callee?.type === 'Identifier' && callee.name === 'fetch' && args.length > 0 && nodeReferencesReqInput(args[0])) {
+        pushUnique({
+          id: `a1-ssrf-fetch-${line}`,
+          ruleId: 'ssrf-unvalidated-fetch',
+          analyzer: 'acorn_ast',
+          title: 'Doğrulanmamış URL ile sunucu isteği (SSRF riski)',
+          severity: 'high',
+          category: 'security',
+          line,
+          snippet: getLineSnippet(originalLines, line),
+          evidence: 'Kullanıcı isteğinden (`req.*`) gelen URL doğrudan `fetch()` çağrısına iletilmiş (iç ağ/metadata erişim riski).',
+          confidence: 'high',
+          isDeterministic: true,
+        });
+      }
+
       if (callee?.type === 'Identifier' && callee.name === 'createHash' && args.length > 0) {
         const algo = args[0].type === 'Literal' ? String(args[0].value).toLowerCase() : '';
         if (algo === 'md5' || algo === 'sha1') {
@@ -1078,6 +1184,27 @@ function analyzeJsAst(
             line,
             snippet: getLineSnippet(originalLines, line),
             evidence: 'Kullanıcı kontrollü `req.*` değeri doğrudan dosya sistemi yoluna veriliyor (`../` dizin aşımı riski).',
+            confidence: 'high',
+            isDeterministic: true,
+          });
+        }
+
+        if (
+          objName === 'res' &&
+          propName === 'redirect' &&
+          args.length > 0 &&
+          (nodeReferencesReqInput(args[0]) || (args[1] && nodeReferencesReqInput(args[1])))
+        ) {
+          pushUnique({
+            id: `a1-open-redirect-${line}`,
+            ruleId: 'open-redirect',
+            analyzer: 'acorn_ast',
+            title: 'Doğrulanmamış yönlendirme hedefi (Open Redirect riski)',
+            severity: 'high',
+            category: 'security',
+            line,
+            snippet: getLineSnippet(originalLines, line),
+            evidence: '`res.redirect()` hedefi doğrudan `req.*` girdisinden alınıyor; izin listesiyle doğrulanmalıdır.',
             confidence: 'high',
             isDeterministic: true,
           });
@@ -1704,6 +1831,30 @@ for node in ast.walk(tree):
                     "evidence": "Loader=SafeLoader olmadan yaml.load() rastgele Python nesnesi oluşturabilir; yaml.safe_load() kullanılmalıdır.",
                     "confidence": "high"
                 })
+        # requests.get/post without timeout
+        if isinstance(node.func, ast.Attribute) and node.func.attr in ("get", "post", "put", "delete", "patch", "head", "request") and isinstance(node.func.value, ast.Name) and node.func.value.id == "requests":
+            has_timeout = any(kw.arg == "timeout" for kw in node.keywords)
+            if not has_timeout:
+                result["issues"].append({
+                    "ruleId": "py-requests-no-timeout",
+                    "title": f"Zaman aşımı olmayan HTTP isteği (requests.{node.func.attr})",
+                    "severity": "medium",
+                    "category": "bug",
+                    "line": int(node.lineno),
+                    "evidence": "timeout=... verilmediğinde yanıt vermeyen sunucular iş parçacığını süresiz kilitleyebilir.",
+                    "confidence": "high"
+                })
+        # tempfile.mktemp
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "mktemp" and isinstance(node.func.value, ast.Name) and node.func.value.id == "tempfile":
+            result["issues"].append({
+                "ruleId": "py-tempfile-mktemp",
+                "title": "Güvensiz geçici dosya (tempfile.mktemp)",
+                "severity": "high",
+                "category": "security",
+                "line": int(node.lineno),
+                "evidence": "tempfile.mktemp() yarış durumu (TOCTOU) oluşturur; tempfile.NamedTemporaryFile veya mkdtemp kullanılmalıdır.",
+                "confidence": "high"
+            })
 
 # 'with' bağlamında olmayan open() çağrıları
 with_open_ids = set()
@@ -2210,6 +2361,52 @@ export async function runA1StaticDiscovery(
       });
     }
     limitations.push('JSON veri formatıdır; A5 güvenli çalıştırma aşaması uygulanmaz.');
+  } else if (detectedLanguage === 'HTML') {
+    supportLevel = 'full_ast_and_exec';
+    supportNote = 'HTML içindeki <script> blokları Acorn AST ile ayrıştırılır ve satır içi XSS/güvenlik denetimi uygulanır (DOM çalıştırması Canlı Önizlemede yapılır).';
+    parsersUsed.push('html_script_ast', 'acorn_ast');
+    const scriptRegex = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+    let match: RegExpExecArray | null;
+    while ((match = scriptRegex.exec(code)) !== null) {
+      const attrs = match[1] || '';
+      const body = match[2] || '';
+      if (/type\s*=\s*["']application\/json["']/i.test(attrs) || !body.trim()) continue;
+      const startOffset = match.index + match[0].indexOf(body);
+      const lineOffset = code.slice(0, startOffset).split('\n').length - 1;
+      const scriptFindings: StaticEvidenceItem[] = [];
+      const scriptRes = analyzeJsAst(body, body.split('\n'), scriptFindings);
+      estimatedFunctions += scriptRes.functions;
+      estimatedBranches += scriptRes.branches;
+      maxNestingDepth = Math.max(maxNestingDepth, scriptRes.maxDepth);
+      if (!scriptRes.parsedOk) hasSyntaxError = true;
+      for (const sf of scriptFindings) {
+        const realLine = sf.line + lineOffset;
+        findings.push({
+          ...sf,
+          id: `${sf.id}-html-${realLine}`,
+          line: realLine,
+          snippet: getLineSnippet(lines, realLine),
+        });
+      }
+    }
+    lines.forEach((lineText, idx) => {
+      if (/<[a-zA-Z][^>]*\son[a-z]+\s*=/i.test(lineText)) {
+        findings.push({
+          id: `a1-html-inline-handler-${idx + 1}`,
+          ruleId: 'xss-innerhtml',
+          analyzer: 'heuristic_rule',
+          title: 'HTML etiketinde satır içi olay işleyici (`on*=`)',
+          severity: 'medium',
+          category: 'security',
+          line: idx + 1,
+          snippet: getLineSnippet(lines, idx + 1),
+          evidence: 'Satır içi olay nitelikleri CSP ile uyumsuzdur; `addEventListener` tercih edilmelidir.',
+          confidence: 'medium',
+          isDeterministic: true,
+        });
+      }
+    });
+    limitations.push('HTML/DOM betikleri sunucu Node sandbox yerine izole iframe Canlı Önizlemede çalıştırılır.');
   } else {
     supportLevel = 'heuristic_and_ai';
     supportNote = `${detectedLanguage} için bu sunucuda yerel AST ayrıştırıcı veya çalıştırıcı kurulu değildir. Sınırlı hedefli güvenlik ve sözdizimi kuralları uygulandı.`;

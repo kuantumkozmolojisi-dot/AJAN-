@@ -1,22 +1,28 @@
 /**
- * Termux Tarzı İzole Çalışma Alanı ve Etkileşimli Terminal Motoru
+ * İzole Geliştirici Kabuğu (Gerçek Linux Bash) ve Ajan Çalışma Alanı Motoru
  *
  * Güvenlik ve Dürüstlük Garantileri:
- * - Gerçek sunucu dosya sistemine erişmez; her oturum yalnızca kendi sanal dosya
- *   haritası (`/` kökü) ve çalıştırma anındaki geçici sandbox klasörü içinde yaşar.
- * - `..` ile kök dışına çıkma veya `/etc/`, `/proc/`, `/app/` gibi sistem yollarına
- *   erişme girişimleri anında reddedilir.
- * - Kullanıcı kodunu çalıştırmak için `bash -c` veya ham kabuk kullanmaz; yalnızca
- *   `executeInIsolatedSandbox` (`env: {}`, Node `--permission`, Python `-I -B`) kullanır.
- * - Sahte paket kurulumu (`apt install` taklidi) yapmaz; gerçek kurulu araçları dürüstçe listeler.
+ * - Her oturum `os.tmpdir()/ajan-ws-<sessionId>/` altında gerçek bir geçici klasörde yaşar;
+ *   süresi dolan oturumların klasörleri diskten temizlenir.
+ * - Genel kabuk komutları, boru hatları (`|`), zincirler (`&&`, `||`, `;`), yönlendirmeler (`>`, `>>`, `<`),
+ *   `git`, `npm`, `node`, `python3`, `grep`, `sed`, `awk`, `diff`, `tar` doğrudan gerçek `/usr/bin/bash` ile çalışır.
+ * - Host gizli anahtarları (`GEMINI_API_KEY`, `APP_URL`, `process.env`) alt süreçlere ASLA aktarılmaz.
+ * - Sistem dizinlerine (`/etc`, `/proc`, `/sys`, `/app`, `/root`, `/var`, `169.254.169.254`) erişim,
+ *   kök dışı `..` kaçışı ve kök dışına çıkan sembolik bağlar (symlink) engellenir.
+ * - Tümleşik `analiz`, `test`, `fix`, `insa`, `ast`, `tsc`, `edit`, `preview` komutları A1–A7 ajanlarıyla entegredir.
  */
 
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   BuildResult,
   FullAnalysisReport,
   TerminalExecResponse,
+  TerminalUploadFileInput,
+  TerminalUploadResponse,
   WorkspaceFile,
 } from '../shared/contracts.ts';
 import { detectLanguageServer, extractFunctionSignatures, runA1StaticDiscovery } from './astAnalyzer.ts';
@@ -28,26 +34,37 @@ import { runLocalA4DesignTests } from './localTestDesigner.ts';
 import { runLevel2Pipeline } from './orchestrator.ts';
 import { executeInIsolatedSandbox, runTestSuiteInSandbox } from './sandbox.ts';
 
-interface WorkspaceSession {
+export interface WorkspaceSession {
   id: string;
-  cwd: string; // POSIX path, örn: '/' veya '/ornekler'
-  dirs: Set<string>; // örn: '/', '/ornekler', '/projeler'
-  files: Map<string, WorkspaceFile>; // key = leading-slashless POSIX path, örn: 'README.md', 'ornekler/sepet.js'
+  fsRoot: string; // Gerçek geçici kök dizin: /tmp/ajan-ws-<id>
+  cwd: string; // Sanal POSIX yol: '/' veya '/ornekler'
+  dirs: Set<string>;
+  files: Map<string, WorkspaceFile>; // key = baştaki '/' olmayan POSIX göreli yol
   history: string[];
   lastAccess: number;
 }
 
 const SESSION_TTL_MS = 2 * 60 * 60 * 1000;
 const MAX_SESSIONS = 64;
-const MAX_FILES_PER_SESSION = 40;
-const MAX_FILE_BYTES = 60_000;
+const MAX_FILES_PER_SESSION = 150;
+const MAX_FILE_BYTES = 262_144; // 256 KB/dosya
+const MAX_OUTPUT_BYTES = 200_000;
 
 const sessions = new Map<string, WorkspaceSession>();
+
+function removeSessionDiskDir(fsRoot: string): void {
+  try {
+    fs.rmSync(fsRoot, { recursive: true, force: true });
+  } catch {
+    // Temizleme sırasında oluşabilecek yarış hatasını yoksay
+  }
+}
 
 function pruneSessions(): void {
   const now = Date.now();
   for (const [id, sess] of sessions.entries()) {
     if (now - sess.lastAccess > SESSION_TTL_MS) {
+      removeSessionDiskDir(sess.fsRoot);
       sessions.delete(id);
     }
   }
@@ -60,8 +77,13 @@ function pruneSessions(): void {
         oldestId = id;
       }
     }
-    if (oldestId) sessions.delete(oldestId);
-    else break;
+    if (oldestId) {
+      const target = sessions.get(oldestId);
+      if (target) removeSessionDiskDir(target.fsRoot);
+      sessions.delete(oldestId);
+    } else {
+      break;
+    }
   }
 }
 
@@ -73,7 +95,9 @@ function langFromFilename(filePath: string, content = ''): string {
   if (ext === '.sql') return 'SQL';
   if (ext === '.html' || ext === '.htm') return 'HTML';
   if (ext === '.json') return 'JSON';
-  if (ext === '.md' || ext === '.txt') return 'Markdown';
+  if (ext === '.sh' || ext === '.bash') return 'Bash';
+  if (ext === '.css' || ext === '.scss') return 'CSS';
+  if (ext === '.md' || ext === '.txt' || ext === '.csv' || ext === '.yml' || ext === '.yaml') return 'Markdown';
   return content.trim() ? detectLanguageServer(content, 'auto') : 'JavaScript';
 }
 
@@ -96,7 +120,7 @@ function extFromLanguage(lang: string): string {
 
 function seedStarterFiles(): { dirs: Set<string>; files: Map<string, WorkspaceFile> } {
   const now = new Date().toISOString();
-  const dirs = new Set<string>(['/', '/ornekler', '/projeler']);
+  const dirs = new Set<string>(['/', '/ornekler', '/projeler', '/yuklenenler']);
   const files = new Map<string, WorkspaceFile>();
 
   const seed = (filePath: string, language: string, content: string) => {
@@ -106,17 +130,21 @@ function seedStarterFiles(): { dirs: Set<string>; files: Map<string, WorkspaceFi
   seed(
     'README.md',
     'Markdown',
-    `# Termux-Ajan İzole Çalışma Alanı
+    `# İzole Geliştirici Kabuğu (Linux Bash + A1–A7 Ajanları)
 
-Bu terminal gerçek sunucu tarafı sandbox ve A1–A7 çoklu ajan denetim hattına bağlıdır.
+Bu terminal her oturum için ayrılmış gerçek bir Linux Bash çalışma klasöründe çalışır ve A1–A7 denetim hattıyla tümleşiktir.
 
-## Sık Kullanılan Komutlar
-- Dosya & Dizin: ls, cd, pwd, tree, cat, head, tail, wc, touch, mkdir, rm, cp, mv, grep, find
-- Yazma: echo "console.log(1+1)" > test.js  |  edit <dosya>
-- Çalıştırma: node <dosya.js>  |  ts <dosya.ts>  |  python <dosya.py>  |  tsc <dosya.ts>  |  ast <dosya>
-- Denetim & Test: analiz <dosya> [--focus=security|bugs|performance]  |  test <dosya>  |  fix <dosya> [--save]
-- Kod İnşa Etme: insa "JavaScript ile LRU cache yaz" [--lang=TS|Python|HTML|SQL] [--out=dosya]
-- Ortam: whoami, uname, env, pkg list, history, clear
+## Kabuk & Geliştirici Komutları (Gerçek Bash)
+- Dosya & Boru Hatları: ls -la, cd, pwd, cat, grep, sed, awk, sort, uniq, wc, diff, find, tar, |, &&, >, >>
+- Sürüm & Paket: git init / status / commit, npm init -y / test / run, node, python3
+- Harici Dosyalar: Üstteki "Dosya Yükle" / "Klasör Yükle" butonlarıyla izin vererek yüklediğiniz dosyalar \`/yuklenenler/\` içine kaydedilir.
+
+## Ajan Komutları
+- analiz <dosya> [--focus=security|bugs|performance]  (Tam A1–A7 denetimi)
+- test <dosya>                                       (A4 test tasarımı + A5 izole çalıştırma)
+- fix <dosya> [--save]                               (A3 minimal düzeltme yaması)
+- insa "<istek>" [--lang=HTML|JS|TS|Python|SQL]      (Doğal dilden kod üretimi)
+- ast <dosya> | tsc <dosya.ts> | edit <dosya> | preview <dosya.html>
 `
   );
 
@@ -202,19 +230,15 @@ export function resolveWorkspacePath(
     return { ok: false, error: 'Geçersiz yol karakteri.' };
   }
 
-  // Sistem dosyalarına veya çalışma alanı dışına çıkış denemelerini yakala
   const lower = input.toLowerCase();
-  if (
-    /^\/(?:etc|proc|sys|dev|var|usr|bin|sbin|root|home|app|tmp|boot|lib)\b/.test(lower) ||
-    /(?:^|\/)\.\.(?:\/|$)/.test(input)
-  ) {
-    // Göreceli `..` yalnızca kök `/` içinde kalıyorsa izinli, kökün dışına taşıyorsa veya sistem yoluysa reddet
-    if (/^\/(?:etc|proc|sys|dev|var|usr|bin|sbin|root|home|app|tmp|boot|lib)\b/.test(lower)) {
-      return {
-        ok: false,
-        error: `Güvenlik sınırı: Çalışma alanı dışındaki sistem yoluna (${input}) erişim engellendi.`,
-      };
-    }
+  if (/^\/(?:etc|proc|sys|dev|var|usr|bin|sbin|root|home|app|tmp|boot|lib)\b/.test(lower)) {
+    return {
+      ok: false,
+      error: `Güvenlik sınırı: Çalışma alanı dışındaki sistem yoluna (${input}) erişim engellendi.`,
+    };
+  }
+
+  if (/(?:^|\/)\.\.(?:\/|$)/.test(input)) {
     const baseParts = cwd === '/' ? [] : cwd.slice(1).split('/').filter(Boolean);
     const segs = input.startsWith('/') ? input.slice(1).split('/') : [...baseParts, ...input.split('/')];
     let depth = 0;
@@ -237,7 +261,6 @@ export function resolveWorkspacePath(
   const normalized = path.posix.resolve(cwd || '/', input);
   const relPath = normalized === '/' ? '' : normalized.slice(1);
 
-  // Fiziksel temp köküyle çakışma olmamasını ekstra doğrula
   const virtualRoot = '/workspace';
   const confined = path.posix.resolve(virtualRoot, relPath);
   if (confined !== virtualRoot && !confined.startsWith(`${virtualRoot}/`)) {
@@ -257,6 +280,104 @@ function ensureParentDirs(session: WorkspaceSession, relFilePath: string): void 
   }
 }
 
+function writeFileToSessionDisk(session: WorkspaceSession, relPath: string, content: string): void {
+  const safeAbs = path.resolve(session.fsRoot, relPath);
+  const realRoot = fs.realpathSync(session.fsRoot);
+  if (safeAbs !== realRoot && !safeAbs.startsWith(`${realRoot}${path.sep}`)) {
+    throw new Error('Güvenlik sınırı: Disk yolu kök dışına çıktı.');
+  }
+  fs.mkdirSync(path.dirname(safeAbs), { recursive: true });
+  fs.writeFileSync(safeAbs, content, 'utf8');
+}
+
+function syncSessionMapToDisk(session: WorkspaceSession): void {
+  fs.mkdirSync(session.fsRoot, { recursive: true });
+  for (const d of session.dirs) {
+    if (d === '/') continue;
+    const rel = d.slice(1);
+    const target = path.resolve(session.fsRoot, rel);
+    if (target.startsWith(`${session.fsRoot}${path.sep}`)) {
+      fs.mkdirSync(target, { recursive: true });
+    }
+  }
+  for (const f of session.files.values()) {
+    writeFileToSessionDisk(session, f.path, f.content);
+  }
+}
+
+const SKIP_SCAN_DIRS = new Set(['.git', 'node_modules', '.npm-cache']);
+
+function syncDiskToSessionMap(session: WorkspaceSession): void {
+  if (!fs.existsSync(session.fsRoot)) {
+    fs.mkdirSync(session.fsRoot, { recursive: true });
+  }
+  const realRoot = fs.realpathSync(session.fsRoot);
+  const nextDirs = new Set<string>(['/']);
+  const nextFiles = new Map<string, WorkspaceFile>();
+
+  const walk = (absDir: string, posixPrefix: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (entry.name.startsWith('.ajan_')) continue;
+      const absChild = path.join(absDir, entry.name);
+      const posixChild = posixPrefix ? `${posixPrefix}/${entry.name}` : entry.name;
+
+      // Sembolik bağ kontrolü — kök dışına işaret eden symlink varsa anında sil
+      if (entry.isSymbolicLink()) {
+        try {
+          const targetReal = fs.realpathSync(absChild);
+          if (targetReal !== realRoot && !targetReal.startsWith(`${realRoot}${path.sep}`)) {
+            fs.unlinkSync(absChild);
+            continue;
+          }
+        } catch {
+          try {
+            fs.unlinkSync(absChild);
+          } catch {
+            // yoksay
+          }
+          continue;
+        }
+      }
+
+      if (entry.isDirectory()) {
+        if (SKIP_SCAN_DIRS.has(entry.name)) continue;
+        nextDirs.add(`/${posixChild}`);
+        walk(absChild, posixChild);
+      } else if (entry.isFile()) {
+        if (nextFiles.size >= MAX_FILES_PER_SESSION) continue;
+        try {
+          const stat = fs.statSync(absChild);
+          if (stat.size > MAX_FILE_BYTES) continue;
+          const buf = fs.readFileSync(absChild);
+          if (buf.includes(0)) continue; // İkili dosya (binary) UI düzenleyicisine alma
+          const content = buf.toString('utf8');
+          const prev = session.files.get(posixChild);
+          const updatedAt = new Date(stat.mtimeMs).toISOString();
+          nextFiles.set(posixChild, {
+            path: posixChild,
+            content,
+            language: prev && prev.content === content ? prev.language : langFromFilename(posixChild, content),
+            updatedAt,
+          });
+        } catch {
+          // Okunamayan dosyayı atla
+        }
+      }
+    }
+  };
+
+  walk(session.fsRoot, '');
+  session.dirs = nextDirs;
+  session.files = nextFiles;
+}
+
 export function getOrCreateWorkspaceSession(params: {
   sessionId?: string;
   activeEditorCode?: string;
@@ -266,19 +387,24 @@ export function getOrCreateWorkspaceSession(params: {
   const id =
     params.sessionId && /^[a-zA-Z0-9_-]{4,80}$/.test(params.sessionId)
       ? params.sessionId
-      : `term-${crypto.randomUUID().slice(0, 12)}`;
+      : `shell-${crypto.randomUUID().slice(0, 12)}`;
 
   let session = sessions.get(id);
   if (!session) {
     const seeded = seedStarterFiles();
+    const fsRoot = path.join(os.tmpdir(), `ajan-ws-${id}`);
+    removeSessionDiskDir(fsRoot);
+    fs.mkdirSync(fsRoot, { recursive: true });
     session = {
       id,
+      fsRoot,
       cwd: '/',
       dirs: seeded.dirs,
       files: seeded.files,
       history: [],
       lastAccess: Date.now(),
     };
+    syncSessionMapToDisk(session);
     sessions.set(id, session);
   }
   session.lastAccess = Date.now();
@@ -290,18 +416,24 @@ export function getOrCreateWorkspaceSession(params: {
         : detectLanguageServer(params.activeEditorCode, 'auto');
     const ext = extFromLanguage(lang);
     const activeName = `aktif_kod.${ext}`;
-    // Aynı anda birden fazla eski aktif_kod.* kalmasın
     for (const key of Array.from(session.files.keys())) {
       if (key.startsWith('aktif_kod.') && key !== activeName) {
         session.files.delete(key);
+        try {
+          fs.rmSync(path.resolve(session.fsRoot, key), { force: true });
+        } catch {
+          // yoksay
+        }
       }
     }
-    session.files.set(activeName, {
+    const updatedFile: WorkspaceFile = {
       path: activeName,
       content: params.activeEditorCode,
       language: lang,
       updatedAt: new Date().toISOString(),
-    });
+    };
+    session.files.set(activeName, updatedFile);
+    writeFileToSessionDisk(session, activeName, params.activeEditorCode);
   }
 
   return session;
@@ -324,8 +456,12 @@ export function writeWorkspaceFile(
   if (session.dirs.has(resolved.posixPath)) {
     return { ok: false, error: `${resolved.posixPath} bir dizindir.` };
   }
-  if (content.length > MAX_FILE_BYTES) {
-    return { ok: false, error: `Dosya boyutu ${MAX_FILE_BYTES} karakter sınırını aşıyor.` };
+  const byteLen = Buffer.byteLength(content, 'utf8');
+  if (byteLen > MAX_FILE_BYTES) {
+    return { ok: false, error: `Dosya boyutu ${Math.round(MAX_FILE_BYTES / 1024)} KB sınırını aşıyor.` };
+  }
+  if (content.includes('\0')) {
+    return { ok: false, error: 'İkili (binary) içerik desteklenmiyor.' };
   }
   if (!session.files.has(resolved.relPath) && session.files.size >= MAX_FILES_PER_SESSION) {
     return { ok: false, error: `Oturum dosya limiti (${MAX_FILES_PER_SESSION}) doldu.` };
@@ -339,10 +475,78 @@ export function writeWorkspaceFile(
     updatedAt: new Date().toISOString(),
   };
   session.files.set(resolved.relPath, file);
+  writeFileToSessionDisk(session, resolved.relPath, content);
   return { ok: true, file };
 }
 
-function tokenizeCommand(raw: string): string[] {
+/**
+ * Harici kullanıcı dosya/klasörlerini toplu ve güvenli biçimde `yuklenenler/` altına yazar.
+ */
+export function uploadWorkspaceFiles(params: {
+  sessionId?: string;
+  files: TerminalUploadFileInput[];
+}): TerminalUploadResponse {
+  const start = Date.now();
+  const session = getOrCreateWorkspaceSession({ sessionId: params.sessionId });
+  const uploadedPaths: string[] = [];
+  const rejected: Array<{ path: string; reason: string }> = [];
+  let totalBytes = 0;
+
+  for (const item of params.files) {
+    const rawRel = item.relativePath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!rawRel || rawRel.includes('\0')) {
+      rejected.push({ path: item.relativePath, reason: 'Geçersiz dosya yolu.' });
+      continue;
+    }
+    if (
+      rawRel.split('/').some((seg) => seg === '..' || seg === '.') ||
+      /^(?:etc|proc|sys|dev|var|usr|bin|sbin|root|home|app|tmp|boot|lib)(?:\/|$)/i.test(rawRel)
+    ) {
+      rejected.push({
+        path: item.relativePath,
+        reason: 'Güvenlik sınırı: Yol geçişi (../) veya sistem yolu reddedildi.',
+      });
+      continue;
+    }
+
+    const targetRel = rawRel.startsWith('yuklenenler/') ? rawRel : `yuklenenler/${rawRel}`;
+    const bytes = Buffer.byteLength(item.content, 'utf8');
+    if (bytes > MAX_FILE_BYTES) {
+      rejected.push({
+        path: item.relativePath,
+        reason: `Dosya boyutu (${Math.round(bytes / 1024)} KB) 256 KB sınırını aşıyor.`,
+      });
+      continue;
+    }
+    if (item.content.includes('\0')) {
+      rejected.push({
+        path: item.relativePath,
+        reason: 'İkili (binary) dosya içeriği güvenlik gerekçesiyle reddedildi.',
+      });
+      continue;
+    }
+
+    const written = writeWorkspaceFile(session, `/${targetRel}`, item.content);
+    if (!written.ok) {
+      rejected.push({ path: item.relativePath, reason: written.error });
+      continue;
+    }
+    uploadedPaths.push(written.file.path);
+    totalBytes += bytes;
+  }
+
+  return {
+    sessionId: session.id,
+    uploadedCount: uploadedPaths.length,
+    totalBytes,
+    durationMs: Date.now() - start,
+    uploadedPaths,
+    rejected,
+    files: listSessionFiles(session),
+  };
+}
+
+function tokenizeSimpleCommand(raw: string): string[] {
   const tokens: string[] = [];
   let current = '';
   let quote: '"' | "'" | null = null;
@@ -351,9 +555,7 @@ function tokenizeCommand(raw: string): string[] {
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
     if (escaped) {
-      if (ch === 'n') current += '\n';
-      else if (ch === 't') current += '\t';
-      else current += ch;
+      current += ch === 'n' ? '\n' : ch === 't' ? '\t' : ch;
       escaped = false;
       continue;
     }
@@ -362,11 +564,8 @@ function tokenizeCommand(raw: string): string[] {
       continue;
     }
     if (quote) {
-      if (ch === quote) {
-        quote = null;
-      } else {
-        current += ch;
-      }
+      if (ch === quote) quote = null;
+      else current += ch;
       continue;
     }
     if (ch === '"' || ch === "'") {
@@ -380,31 +579,279 @@ function tokenizeCommand(raw: string): string[] {
       }
       continue;
     }
-    if (ch === '>' && raw[i + 1] === '>') {
-      if (current.length > 0) {
-        tokens.push(current);
-        current = '';
-      }
-      tokens.push('>>');
-      i += 1;
-      continue;
-    }
-    if (ch === '>') {
-      if (current.length > 0) {
-        tokens.push(current);
-        current = '';
-      }
-      tokens.push('>');
-      continue;
-    }
     current += ch;
   }
   if (current.length > 0) tokens.push(current);
   return tokens;
 }
 
+function hasShellControlSyntax(raw: string): boolean {
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '|' || ch === ';' || ch === '>' || ch === '<' || ch === '`') {
+      return true;
+    }
+    if (ch === '&' && raw[i + 1] === '&') {
+      return true;
+    }
+    if (ch === '$' && raw[i + 1] === '(') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Bash komutuna geçmeden önce sistem yollarına ve kök dışına çıkış denemelerine karşı güvenlik denetimi yapar.
+ */
+function validateShellCommandSecurity(
+  rawCmd: string,
+  session: WorkspaceSession
+): { ok: true; rewrittenCmd: string } | { ok: false; error: string } {
+  if (rawCmd.includes('\0')) {
+    return { ok: false, error: 'Güvenlik sınırı: Komutta geçersiz null karakter.' };
+  }
+
+  // Host sistem dizinlerine ve cloud metadata servisine erişim denemelerini engelle
+  const forbiddenAbsPattern =
+    /(?:^|[\s"'=:(><])(\/(?:etc|proc|sys|app|root|var|boot|home|tmp)(?:\/[^\s"'`;|&)]*)?)/i;
+  const absMatch = rawCmd.match(forbiddenAbsPattern);
+  if (absMatch) {
+    return {
+      ok: false,
+      error: `Güvenlik sınırı: Çalışma alanı dışındaki sistem yoluna (${absMatch[1]}) erişim engellendi.`,
+    };
+  }
+
+  // `/dev/tcp`, `/dev/udp`, `/dev/sd`, `/dev/mem` veya `169.254.169.254` engeli (yalnızca `/dev/null` serbest)
+  const devMatch = rawCmd.match(/\/dev\/([a-zA-Z0-9_-]+)/);
+  if (devMatch && devMatch[1] !== 'null') {
+    return {
+      ok: false,
+      error: `Güvenlik sınırı: /dev/${devMatch[1]} aygıt erişimi engellendi.`,
+    };
+  }
+  if (/169\.254\.169\.254|metadata\.google\.internal/i.test(rawCmd)) {
+    return {
+      ok: false,
+      error: 'Güvenlik sınırı: Bulut metadata adresine erişim engellendi.',
+    };
+  }
+
+  // Çalışma alanı dışına `ln -s` veya ham ağ araçları engeli
+  if (/(?:^|[;|&]\s*)(?:nc|ncat|socat|telnet|ssh|scp|sftp)\b/i.test(rawCmd)) {
+    return {
+      ok: false,
+      error: 'Güvenlik sınırı: İzin verilmeyen ağ/tünel komutu engellendi.',
+    };
+  }
+
+  // Göreceli `..` geçişlerinin sanal `/` dışına taşmadığını doğrula
+  const pathCandidates = rawCmd.match(/(?:^|\s)([^\s;|&><"'`]*\.\.[^\s;|&><"'`]*)/g) ?? [];
+  const baseParts = session.cwd === '/' ? [] : session.cwd.slice(1).split('/').filter(Boolean);
+  for (const rawCand of pathCandidates) {
+    const cand = rawCand.trim().replace(/\\/g, '/');
+    const segs = cand.startsWith('/') ? cand.slice(1).split('/') : [...baseParts, ...cand.split('/')];
+    let depth = 0;
+    for (const seg of segs) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        depth -= 1;
+        if (depth < 0) {
+          return {
+            ok: false,
+            error: 'Güvenlik sınırı: Kök dizin (/) dışına `..` ile çıkılamaz.',
+          };
+        }
+      } else {
+        depth += 1;
+      }
+    }
+  }
+
+  // `cd /ornekler` veya `cd /` gibi çalışma alanı içi POSIX kök yolunu fiziksel session.fsRoot yoluna eşle
+  let rewrittenCmd = rawCmd.replace(
+    /(^|\s|&&|\|\||;)\s*cd\s+\/(?=\s|$|;|&&|\|\|)/g,
+    `$1 cd "${session.fsRoot}"`
+  );
+  rewrittenCmd = rewrittenCmd.replace(
+    /(^|\s|&&|\|\||;)\s*cd\s+\/([^\s;|&]+)/g,
+    (_m, prefix: string, sub: string) => `${prefix} cd "${session.fsRoot}/${sub}"`
+  );
+
+  // `npm install` veya `npm i` çalıştırılırsa lifecycle betiklerini devre dışı bırak
+  if (/^\s*npm\s+(?:install|i|ci)\b/.test(rewrittenCmd) && !rewrittenCmd.includes('--ignore-scripts')) {
+    rewrittenCmd = rewrittenCmd.replace(
+      /^(\s*npm\s+(?:install|i|ci)\b)/,
+      '$1 --ignore-scripts --no-audit --no-fund'
+    );
+  }
+
+  return { ok: true, rewrittenCmd };
+}
+
+async function runBashInSessionWorkspace(
+  session: WorkspaceSession,
+  rawCmd: string
+): Promise<{
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  timedOut: boolean;
+}> {
+  const sec = validateShellCommandSecurity(rawCmd, session);
+  if (!sec.ok) {
+    return { stdout: '', stderr: sec.error, exitCode: 126, timedOut: false };
+  }
+
+  const realRoot = fs.realpathSync(session.fsRoot);
+  const absCwd = session.cwd === '/' ? realRoot : path.resolve(realRoot, session.cwd.slice(1));
+  if (!fs.existsSync(absCwd)) {
+    fs.mkdirSync(absCwd, { recursive: true });
+  }
+
+  const cwdMarkerPath = path.join(os.tmpdir(), `ajan-cwd-${crypto.randomUUID()}.txt`);
+  const npmCacheDir = path.join(realRoot, '.npm-cache');
+  fs.mkdirSync(npmCacheDir, { recursive: true });
+
+  // Kullanıcı betiğinin bulunduğu konumu korumak için EXIT tuzağı ile son dizini yakala
+  const wrappedScript = [
+    'set -o pipefail',
+    'ulimit -t 10 -f 40960 2>/dev/null || true',
+    'python() { /usr/bin/python3 "$@"; }',
+    `trap 'pwd -P > "${cwdMarkerPath}" 2>/dev/null || true' EXIT`,
+    sec.rewrittenCmd,
+  ].join('\n');
+
+  const isNpmCmd = /\bnpm\b/.test(rawCmd);
+  const timeoutMs = isNpmCmd ? 15_000 : 8_000;
+
+  return new Promise((resolve) => {
+    const cleanEnv: Record<string, string> = {
+      HOME: realRoot,
+      PWD: absCwd,
+      PATH: '/usr/local/bin:/usr/bin:/bin',
+      TERM: 'xterm-256color',
+      LANG: 'C.UTF-8',
+      npm_config_cache: npmCacheDir,
+      NPM_CONFIG_UPDATE_NOTIFIER: 'false',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_SYSTEM: '/dev/null',
+      GIT_AUTHOR_NAME: 'Geliştirici',
+      GIT_AUTHOR_EMAIL: 'dev@ajan.local',
+      GIT_COMMITTER_NAME: 'Geliştirici',
+      GIT_COMMITTER_EMAIL: 'dev@ajan.local',
+      PYTHONDONTWRITEBYTECODE: '1',
+    };
+
+    const child = spawn('/usr/bin/bash', ['--noprofile', '--norc', '-s'], {
+      cwd: absCwd,
+      env: cleanEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    let timedOut = false;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, timeoutMs);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (stdoutBuf.length < MAX_OUTPUT_BYTES) {
+        stdoutBuf += chunk.toString('utf8');
+      }
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (stderrBuf.length < MAX_OUTPUT_BYTES) {
+        stderrBuf += chunk.toString('utf8');
+      }
+    });
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      try {
+        fs.rmSync(cwdMarkerPath, { force: true });
+      } catch {
+        // yoksay
+      }
+      resolve({
+        stdout: stdoutBuf.trimEnd(),
+        stderr: `Kabuk başlatma hatası: ${err.message}`,
+        exitCode: 1,
+        timedOut: false,
+      });
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+
+      // Yeni çalışma dizinini doğrula ve kök içinde tut
+      try {
+        if (fs.existsSync(cwdMarkerPath)) {
+          const reported = fs.readFileSync(cwdMarkerPath, 'utf8').trim();
+          fs.rmSync(cwdMarkerPath, { force: true });
+          if (reported) {
+            const realNewCwd = fs.realpathSync(reported);
+            if (realNewCwd === realRoot) {
+              session.cwd = '/';
+            } else if (realNewCwd.startsWith(`${realRoot}${path.sep}`)) {
+              const rel = path.relative(realRoot, realNewCwd).split(path.sep).join('/');
+              session.cwd = `/${rel}`;
+            } else {
+              session.cwd = '/';
+            }
+          }
+        }
+      } catch {
+        session.cwd = '/';
+      }
+
+      // Diskteki dosya değişikliklerini oturum haritasına aktar (kök dışı sembolik bağları temizle)
+      syncDiskToSessionMap(session);
+
+      // Çıktılarda geçici /tmp/ajan-ws-<id> yolunu gizleyip temiz /workspace gösterimi sun
+      const cleanOut = stdoutBuf.replaceAll(realRoot, '/workspace').trimEnd();
+      let cleanErr = stderrBuf.replaceAll(realRoot, '/workspace').trimEnd();
+      if (timedOut) {
+        cleanErr = `${cleanErr ? `${cleanErr}\n` : ''}Zaman aşımı: Komut ${timeoutMs / 1000} saniye sınırını aştığı için sonlandırıldı.`;
+      }
+
+      resolve({
+        stdout: cleanOut.slice(0, MAX_OUTPUT_BYTES),
+        stderr: cleanErr.slice(0, MAX_OUTPUT_BYTES),
+        exitCode: timedOut ? 124 : code ?? 0,
+        timedOut,
+      });
+    });
+
+    child.stdin.write(`${wrappedScript}\n`);
+    child.stdin.end();
+  });
+}
+
 function formatTree(session: WorkspaceSession, startPosix: string): string {
-  const lines: string[] = [startPosix === '/' ? '/ (workspace)' : startPosix];
+  const lines: string[] = [startPosix === '/' ? '/ (çalışma alanı)' : startPosix];
   const prefix = startPosix === '/' ? '' : `${startPosix.slice(1)}/`;
 
   const subDirs = Array.from(session.dirs)
@@ -469,46 +916,31 @@ function formatAuditReportForTerminal(filePath: string, report: FullAnalysisRepo
   return out.join('\n');
 }
 
-const HELP_TEXT = `Termux-Ajan İzole Terminal Komutları
+const HELP_TEXT = `İzole Geliştirici Kabuğu & Ajan Komutları
 ============================================================
-DOSYA & DİZİN YÖNETİMİ
-  ls [-l] [dizin]        Dizin içeriğini listeler
-  cd [dizin]             Çalışma dizinini değiştirir (.. kökle sınırlıdır)
-  pwd                    Aktif çalışma dizinini gösterir
-  tree [dizin]           Çalışma alanı ağaç yapısını gösterir
-  cat <dosya>            Dosya içeriğini satır numaralı yazdırır
-  head [-n N] <dosya>    İlk N satırı (varsayılan 10) gösterir
-  tail [-n N] <dosya>    Son N satırı (varsayılan 10) gösterir
-  wc <dosya>             Satır, kelime ve byte sayımını gösterir
-  touch <dosya>          Boş dosya oluşturur
-  mkdir <dizin>          Yeni dizin oluşturur
-  rm <dosya|dizin>       Dosya veya boş dizini siler
-  cp <kaynak> <hedef>    Dosya kopyalar
-  mv <kaynak> <hedef>    Dosya taşır veya yeniden adlandırır
-  grep <desen> [dosya]   Dosyalarda metin/regex arar
-  find [terim]           Çalışma alanında dosya adı arar
-  echo <metin> > dosya   Dosyaya yazar (>> sona ekler)
-  edit <dosya>           Dosyayı Analiz editörüne yükler
-  preview <dosya.html>   HTML dosyasını Canlı Önizleme penceresinde açar
+GERÇEK LINUX BASH KOMUTLARI & BORU HATLARI
+  ls [-la], cd, pwd, cat, head, tail, wc, touch, mkdir, rm, cp, mv
+  grep, sed, awk, sort, uniq, diff, tar, stat, du, find, env, history
+  Boru ve zincir: cmd1 | cmd2   |   cmd1 && cmd2   |   echo "..." > dosya
+  Sürüm ve paket: git init / status / add / commit / log
+                  npm init -y / test / run / install <paket>
+                  node <dosya.js>  |  python3 <dosya.py>  |  bash <betik.sh>
 
-ÇALIŞTIRMA, DERLEME & AST (İZOLASYON: env: {}, ağ kapalı)
-  node <dosya.js>        JavaScript dosyasını Node --permission ile çalıştırır
-  ts <dosya.ts>          TypeScript dosyasını esbuild + Node ile çalıştırır
-  python <dosya.py>      Python dosyasını python3 -I -B ile çalıştırır
-  tsc <dosya.ts>         Gerçek TypeScript strict tip denetimi yapar
-  ast <dosya>            A1 Acorn/Python AST metrik ve fonksiyon imzalarını döker
-
-DENETİM, TEST, OTOMATİK DÜZELTME & İNŞA
+TÜMLEŞİK AJAN, DERLEME & EDİTÖR KOMUTLARI
   analiz <dosya>         Tam A1–A7 çoklu ajan denetimi çalıştırır
-  test <dosya>           A4 otomatik test tasarlar ve A5 izole ortamda koşar
-  fix <dosya> [--save]   A3 yamasını uygular (--save dosyayı doğrudan günceller)
-  insa "<istek>"         Türkçe komuttan kod üretip projeler/ altına kaydeder
-                         Örnek: insa "Python ile ikili arama yaz" --out=arama.py
+  test <dosya>           A4 test tasarlar ve A5 izole ortamda çalıştırır
+  fix <dosya> [--save]   A3 yamasını uygular (--save dosyayı günceller)
+  insa "<istek>"         Doğal dilden kod üretir [--lang=HTML|TS|Python|SQL] [--out=dosya]
+  ast <dosya>            A1 Acorn/Python AST metrik ve fonksiyon imzalarını döker
+  tsc <dosya.ts>         Gerçek TypeScript strict tip denetimi yapar
+  ts <dosya.ts>          TypeScript dosyasını esbuild + Node ile çalıştırır
+  edit <dosya>           Dosyayı Ana Kod Editörüne yükler
+  preview <dosya.html>   HTML dosyasını Canlı Önizleme penceresinde açar
+  tree [dizin]           Çalışma alanı ağaç yapısını gösterir
+  pkg list               Kurulu yerel araç ve çalışma zamanlarını listeler
+  clear                  Ekranı temizler`;
 
-ORTAM BİLGİSİ
-  whoami | uname | env | pkg list | history | clear`;
-
-export async function executeTermuxCommand(params: {
+export async function executeTerminalCommand(params: {
   sessionId: string;
   command: string;
   activeEditorCode?: string;
@@ -522,8 +954,10 @@ export async function executeTermuxCommand(params: {
   });
 
   const rawCmd = params.command.trim();
-  session.history.push(rawCmd);
-  if (session.history.length > 100) session.history.shift();
+  if (rawCmd) {
+    session.history.push(rawCmd);
+    if (session.history.length > 100) session.history.shift();
+  }
 
   const reply = (
     partial: Partial<TerminalExecResponse> & Pick<TerminalExecResponse, 'exitCode'>
@@ -538,164 +972,33 @@ export async function executeTermuxCommand(params: {
     ...partial,
   });
 
-  const tokens = tokenizeCommand(rawCmd);
-  if (tokens.length === 0) {
+  if (!rawCmd) {
     return reply({ exitCode: 0, stdout: '' });
   }
 
-  const cmd = tokens[0].toLowerCase();
+  const hasShellOps = hasShellControlSyntax(rawCmd);
+  const tokens = tokenizeSimpleCommand(rawCmd);
+  const cmd = tokens[0]?.toLowerCase() ?? '';
   const args = tokens.slice(1);
 
-  // `echo ... > file` veya `echo ... >> file`
-  const redirectIdx = tokens.findIndex((t) => t === '>' || t === '>>');
-  if (cmd === 'echo') {
-    if (redirectIdx >= 0) {
-      const mode = tokens[redirectIdx];
-      const targetArg = tokens[redirectIdx + 1];
-      if (!targetArg) {
-        return reply({ exitCode: 1, stderr: 'Yönlendirme için hedef dosya belirtilmedi.' });
-      }
-      const text = tokens.slice(1, redirectIdx).join(' ');
-      const resolved = resolveWorkspacePath(session.cwd, targetArg);
-      if (!resolved.ok) return reply({ exitCode: 1, stderr: resolved.error });
-      const prev = mode === '>>' ? session.files.get(resolved.relPath)?.content ?? '' : '';
-      const nextContent = prev ? `${prev.replace(/\n$/, '')}\n${text}\n` : `${text}\n`;
-      const written = writeWorkspaceFile(session, targetArg, nextContent);
-      if (!written.ok) return reply({ exitCode: 1, stderr: written.error });
-      return reply({
-        exitCode: 0,
-        stdout: `${written.file.path} (${written.file.content.length} B) güncellendi.`,
-        outputKind: 'files',
-      });
-    }
-    return reply({ exitCode: 0, stdout: args.join(' ') });
-  }
-
-  switch (cmd) {
-    case 'help':
-    case 'yardim':
-    case '?':
+  // Boru/zincir içermeyen özel çalışma alanı ve ajan komutları doğrudan tümleşik motorlara yönlenir
+  if (!hasShellOps) {
+    if (cmd === 'help' || cmd === 'yardim' || cmd === '?') {
       return reply({ exitCode: 0, stdout: HELP_TEXT });
+    }
 
-    case 'clear':
-    case 'cls':
+    if (cmd === 'clear' || cmd === 'cls') {
       return reply({ exitCode: 0, clearScreen: true, stdout: '' });
+    }
 
-    case 'pwd':
-      return reply({ exitCode: 0, stdout: session.cwd === '/' ? '/workspace' : `/workspace${session.cwd}` });
-
-    case 'whoami':
-      return reply({ exitCode: 0, stdout: 'ajan-sandbox (izole oturum kullanıcısı)' });
-
-    case 'uname':
-      return reply({
-        exitCode: 0,
-        stdout: `Termux-Ajan İzole Çalışma Ortamı · Node ${process.version} (--permission) · Python 3.11 (-I -B) · TypeScript strict`,
-      });
-
-    case 'env':
-      return reply({
-        exitCode: 0,
-        stdout: [
-          'HOME=/workspace',
-          `PWD=${session.cwd === '/' ? '/workspace' : `/workspace${session.cwd}`}`,
-          'TERM=xterm-256color',
-          'SANDBOX=isolated',
-          'NETWORK=disabled',
-          'SECRETS=stripped (API anahtarları alt süreçlere aktarılmaz)',
-        ].join('\n'),
-      });
-
-    case 'pkg':
-      if (args[0] === 'list' || args.length === 0) {
-        return reply({
-          exitCode: 0,
-          stdout: [
-            'Gerçek kurulu yerel araçlar ve motorlar (simüle paket indirme yok):',
-            `  nodejs-sandbox       ${process.version} (--permission, env: {})`,
-            '  python3-sandbox      3.11 (-I -B, ast.parse)',
-            '  typescript-tsc       7.x (--strict --noEmit)',
-            '  acorn-ast            JS/JSX derin AST yürütücü (35 kural)',
-            '  esbuild              TS/TSX/JSX dönüştürücü',
-            '  ajan-pipeline        A1–A7 yerel denetim + otomatik onarım',
-            '  yerel-insa-motoru    Sıfır API doğal dil → kod sentezleyicisi',
-          ].join('\n'),
-        });
-      }
-      return reply({
-        exitCode: 1,
-        stderr: 'Bu izole sandbox ortamında ağ kapalı olduğundan harici paket kurulumu yapılmaz. Kurulu araçları görmek için `pkg list` yazın.',
-      });
-
-    case 'history':
+    if (cmd === 'history') {
       return reply({
         exitCode: 0,
         stdout: session.history.map((h, i) => `${String(i + 1).padStart(3, ' ')}  ${h}`).join('\n'),
       });
-
-    case 'cd': {
-      const target = args[0] || '/';
-      const resolved = resolveWorkspacePath(session.cwd, target);
-      if (!resolved.ok) return reply({ exitCode: 1, stderr: resolved.error });
-      if (!session.dirs.has(resolved.posixPath)) {
-        return reply({ exitCode: 1, stderr: `Dizin bulunamadı: ${resolved.posixPath}` });
-      }
-      session.cwd = resolved.posixPath;
-      return reply({ exitCode: 0, stdout: '' });
     }
 
-    case 'ls':
-    case 'dir': {
-      const showLong = args.some((a) => a.startsWith('-') && a.includes('l'));
-      const targetArg = args.find((a) => !a.startsWith('-')) ?? '.';
-      const resolved = resolveWorkspacePath(session.cwd, targetArg);
-      if (!resolved.ok) return reply({ exitCode: 1, stderr: resolved.error });
-
-      // Tek dosya gösterimi
-      if (resolved.relPath && session.files.has(resolved.relPath)) {
-        const f = session.files.get(resolved.relPath)!;
-        return reply({
-          exitCode: 0,
-          stdout: showLong ? `-rw-r--r--  ${String(f.content.length).padStart(6, ' ')} B  ${f.language.padEnd(10, ' ')}  ${f.path}` : f.path,
-        });
-      }
-
-      if (!session.dirs.has(resolved.posixPath)) {
-        return reply({ exitCode: 1, stderr: `Bulunamadı: ${targetArg}` });
-      }
-
-      const prefix = resolved.posixPath === '/' ? '' : `${resolved.posixPath.slice(1)}/`;
-      const childDirs = new Set<string>();
-      for (const d of session.dirs) {
-        if (d === '/' || d === resolved.posixPath) continue;
-        if (resolved.posixPath === '/' || d.startsWith(`${resolved.posixPath}/`)) {
-          const rest = resolved.posixPath === '/' ? d.slice(1) : d.slice(resolved.posixPath.length + 1);
-          const first = rest.split('/')[0];
-          if (first) childDirs.add(`${first}/`);
-        }
-      }
-      const childFiles: WorkspaceFile[] = [];
-      for (const f of listSessionFiles(session)) {
-        if (prefix && !f.path.startsWith(prefix)) continue;
-        const rest = prefix ? f.path.slice(prefix.length) : f.path;
-        if (!rest.includes('/')) childFiles.push(f);
-      }
-
-      const dirList = Array.from(childDirs).sort();
-      if (showLong) {
-        const rows = [
-          ...dirList.map((d) => `drwxr-xr-x       0 B  Dizin       ${d}`),
-          ...childFiles.map(
-            (f) => `-rw-r--r--  ${String(f.content.length).padStart(6, ' ')} B  ${f.language.padEnd(10, ' ')}  ${path.posix.basename(f.path)}`
-          ),
-        ];
-        return reply({ exitCode: 0, stdout: rows.join('\n') || '(boş dizin)' });
-      }
-      const combined = [...dirList, ...childFiles.map((f) => path.posix.basename(f.path))];
-      return reply({ exitCode: 0, stdout: combined.join('   ') || '(boş dizin)' });
-    }
-
-    case 'tree': {
+    if (cmd === 'tree') {
       const targetArg = args[0] ?? session.cwd;
       const resolved = resolveWorkspacePath(session.cwd, targetArg);
       if (!resolved.ok) return reply({ exitCode: 1, stderr: resolved.error });
@@ -705,178 +1008,26 @@ export async function executeTermuxCommand(params: {
       return reply({ exitCode: 0, stdout: formatTree(session, resolved.posixPath) });
     }
 
-    case 'mkdir': {
-      const targetArg = args.find((a) => !a.startsWith('-'));
-      if (!targetArg) return reply({ exitCode: 1, stderr: 'Kullanım: mkdir <dizin>' });
-      const resolved = resolveWorkspacePath(session.cwd, targetArg);
-      if (!resolved.ok) return reply({ exitCode: 1, stderr: resolved.error });
-      const parts = resolved.relPath.split('/').filter(Boolean);
-      let cur = '';
-      for (const p of parts) {
-        cur += `/${p}`;
-        session.dirs.add(cur);
-      }
-      return reply({ exitCode: 0, stdout: `Dizin oluşturuldu: ${resolved.posixPath}` });
-    }
-
-    case 'touch': {
-      const targetArg = args[0];
-      if (!targetArg) return reply({ exitCode: 1, stderr: 'Kullanım: touch <dosya>' });
-      const resolved = resolveWorkspacePath(session.cwd, targetArg);
-      if (!resolved.ok) return reply({ exitCode: 1, stderr: resolved.error });
-      if (session.files.has(resolved.relPath)) {
-        const f = session.files.get(resolved.relPath)!;
-        f.updatedAt = new Date().toISOString();
-        return reply({ exitCode: 0, stdout: `${f.path} zaman damgası güncellendi.`, outputKind: 'files' });
-      }
-      const written = writeWorkspaceFile(session, targetArg, '');
-      if (!written.ok) return reply({ exitCode: 1, stderr: written.error });
-      return reply({ exitCode: 0, stdout: `Oluşturuldu: ${written.file.path}`, outputKind: 'files' });
-    }
-
-    case 'rm': {
-      const targetArg = args.find((a) => !a.startsWith('-'));
-      const recursive = args.some((a) => a.includes('r') || a.includes('f'));
-      if (!targetArg) return reply({ exitCode: 1, stderr: 'Kullanım: rm <dosya>' });
-      const resolved = resolveWorkspacePath(session.cwd, targetArg);
-      if (!resolved.ok) return reply({ exitCode: 1, stderr: resolved.error });
-      if (resolved.posixPath === '/') {
-        return reply({ exitCode: 1, stderr: 'Kök dizin (/) silinemez.' });
-      }
-      if (session.files.delete(resolved.relPath)) {
-        return reply({ exitCode: 0, stdout: `Silindi: ${resolved.relPath}`, outputKind: 'files' });
-      }
-      if (session.dirs.has(resolved.posixPath)) {
-        const dirPrefix = `${resolved.relPath}/`;
-        const insideFiles = Array.from(session.files.keys()).filter((k) => k.startsWith(dirPrefix));
-        if (insideFiles.length > 0 && !recursive) {
-          return reply({ exitCode: 1, stderr: 'Dizin boş değil. İçeriğiyle silmek için `rm -r <dizin>` kullanın.' });
-        }
-        insideFiles.forEach((k) => session.files.delete(k));
-        for (const d of Array.from(session.dirs)) {
-          if (d === resolved.posixPath || d.startsWith(`${resolved.posixPath}/`)) {
-            session.dirs.delete(d);
-          }
-        }
-        if (session.cwd === resolved.posixPath || session.cwd.startsWith(`${resolved.posixPath}/`)) {
-          session.cwd = '/';
-        }
-        return reply({ exitCode: 0, stdout: `Dizin silindi: ${resolved.posixPath}`, outputKind: 'files' });
-      }
-      return reply({ exitCode: 1, stderr: `Dosya bulunamadı: ${targetArg}` });
-    }
-
-    case 'cp':
-    case 'mv': {
-      if (args.length < 2) return reply({ exitCode: 1, stderr: `Kullanım: ${cmd} <kaynak> <hedef>` });
-      const src = resolveWorkspacePath(session.cwd, args[0]);
-      if (!src.ok) return reply({ exitCode: 1, stderr: src.error });
-      const srcFile = session.files.get(src.relPath);
-      if (!srcFile) return reply({ exitCode: 1, stderr: `Kaynak dosya bulunamadı: ${args[0]}` });
-
-      let dstArg = args[1];
-      const dstProbe = resolveWorkspacePath(session.cwd, dstArg);
-      if (!dstProbe.ok) return reply({ exitCode: 1, stderr: dstProbe.error });
-      if (session.dirs.has(dstProbe.posixPath)) {
-        dstArg = path.posix.join(dstProbe.posixPath, path.posix.basename(srcFile.path));
-      }
-      const written = writeWorkspaceFile(session, dstArg, srcFile.content);
-      if (!written.ok) return reply({ exitCode: 1, stderr: written.error });
-      if (cmd === 'mv' && written.file.path !== srcFile.path) {
-        session.files.delete(srcFile.path);
-      }
+    if (cmd === 'pkg' && (args[0] === 'list' || args.length === 0)) {
       return reply({
         exitCode: 0,
-        stdout: `${cmd === 'mv' ? 'Taşındı' : 'Kopyalandı'}: ${srcFile.path} -> ${written.file.path}`,
-        outputKind: 'files',
+        stdout: [
+          'Kurulu gerçek Linux kabuğu, derleyiciler ve ajan motorları:',
+          '  gnu-bash             5.2 (/usr/bin/bash --noprofile --norc, izole geçici kök)',
+          `  nodejs               ${process.version} (--permission sandbox + kabuk çalıştırıcısı)`,
+          '  npm                  10.x (--ignore-scripts güvenli kurulum)',
+          '  git                  2.x (yerel sürüm kontrolü)',
+          '  python3              3.11 (-I -B izole çalıştırma + ast.parse)',
+          '  typescript-tsc       7.x (--strict --noEmit)',
+          '  acorn-ast            JS/JSX/HTML <script> derin AST analizörü',
+          '  esbuild              TS/TSX/JSX dönüştürücü',
+          '  ajan-pipeline        A1–A7 yerel denetim + otomatik onarım',
+          '  yerel-insa-motoru    Sıfır API doğal dil → kod sentezleyicisi',
+        ].join('\n'),
       });
     }
 
-    case 'cat':
-    case 'head':
-    case 'tail':
-    case 'wc': {
-      let limit = 10;
-      const nonFlagArgs: string[] = [];
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === '-n' && args[i + 1] && /^\d+$/.test(args[i + 1])) {
-          limit = Math.max(1, Math.min(200, Number(args[i + 1])));
-          i += 1;
-        } else if (/^-\d+$/.test(args[i])) {
-          limit = Math.max(1, Math.min(200, Number(args[i].slice(1))));
-        } else {
-          nonFlagArgs.push(args[i]);
-        }
-      }
-      const targetArg = nonFlagArgs[0];
-      if (!targetArg) return reply({ exitCode: 1, stderr: `Kullanım: ${cmd} <dosya>` });
-      const resolved = resolveWorkspacePath(session.cwd, targetArg);
-      if (!resolved.ok) return reply({ exitCode: 1, stderr: resolved.error });
-      const f = session.files.get(resolved.relPath);
-      if (!f) return reply({ exitCode: 1, stderr: `Dosya bulunamadı: ${targetArg}` });
-
-      const lines = f.content.split('\n');
-      if (cmd === 'wc') {
-        const words = f.content.trim() ? f.content.trim().split(/\s+/).length : 0;
-        return reply({
-          exitCode: 0,
-          stdout: `  ${lines.length} satır   ${words} kelime   ${Buffer.byteLength(f.content, 'utf8')} bayt   ${f.path}`,
-        });
-      }
-      const slice =
-        cmd === 'head'
-          ? lines.slice(0, limit)
-          : cmd === 'tail'
-          ? lines.slice(Math.max(0, lines.length - limit))
-          : lines;
-      const startLine = cmd === 'tail' ? Math.max(1, lines.length - limit + 1) : 1;
-      return reply({
-        exitCode: 0,
-        stdout: slice.map((l, idx) => `${String(startLine + idx).padStart(3, ' ')} | ${l}`).join('\n'),
-      });
-    }
-
-    case 'grep': {
-      const pattern = args[0];
-      if (!pattern) return reply({ exitCode: 1, stderr: 'Kullanım: grep <aranan> [dosya]' });
-      let regex: RegExp;
-      try {
-        regex = new RegExp(pattern, 'i');
-      } catch {
-        regex = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-      }
-      let targets = listSessionFiles(session);
-      if (args[1]) {
-        const resolved = resolveWorkspacePath(session.cwd, args[1]);
-        if (!resolved.ok) return reply({ exitCode: 1, stderr: resolved.error });
-        const one = session.files.get(resolved.relPath);
-        if (!one) return reply({ exitCode: 1, stderr: `Dosya bulunamadı: ${args[1]}` });
-        targets = [one];
-      }
-      const hits: string[] = [];
-      for (const f of targets) {
-        const fLines = f.content.split('\n');
-        fLines.forEach((lineText, idx) => {
-          if (regex.test(lineText)) {
-            hits.push(`${f.path}:${idx + 1}: ${lineText.trim()}`);
-          }
-        });
-      }
-      return reply({
-        exitCode: hits.length > 0 ? 0 : 1,
-        stdout: hits.length > 0 ? hits.slice(0, 80).join('\n') : 'Eşleşme bulunamadı.',
-      });
-    }
-
-    case 'find': {
-      const term = (args[0] ?? '').toLowerCase();
-      const matched = listSessionFiles(session)
-        .filter((f) => !term || f.path.toLowerCase().includes(term))
-        .map((f) => `/${f.path}`);
-      return reply({ exitCode: 0, stdout: matched.join('\n') || 'Dosya bulunamadı.' });
-    }
-
-    case 'edit': {
+    if (cmd === 'edit') {
       const targetArg = args[0];
       if (!targetArg) return reply({ exitCode: 1, stderr: 'Kullanım: edit <dosya>' });
       const resolved = resolveWorkspacePath(session.cwd, targetArg);
@@ -895,7 +1046,7 @@ export async function executeTermuxCommand(params: {
       });
     }
 
-    case 'preview': {
+    if (cmd === 'preview') {
       const targetArg = args[0];
       if (!targetArg) return reply({ exitCode: 1, stderr: 'Kullanım: preview <dosya.html>' });
       const resolved = resolveWorkspacePath(session.cwd, targetArg);
@@ -912,39 +1063,22 @@ export async function executeTermuxCommand(params: {
       });
     }
 
-    case 'node':
-    case 'ts':
-    case 'python':
-    case 'python3':
-    case 'run': {
+    if (cmd === 'ts') {
       const targetArg = args[0];
-      if (!targetArg) return reply({ exitCode: 1, stderr: `Kullanım: ${cmd} <dosya>` });
+      if (!targetArg) return reply({ exitCode: 1, stderr: 'Kullanım: ts <dosya.ts>' });
       const resolved = resolveWorkspacePath(session.cwd, targetArg);
       if (!resolved.ok) return reply({ exitCode: 1, stderr: resolved.error });
       const f = session.files.get(resolved.relPath);
       if (!f) return reply({ exitCode: 1, stderr: `Dosya bulunamadı: ${targetArg}` });
 
-      const execLang =
-        cmd === 'python' || cmd === 'python3'
-          ? 'Python'
-          : cmd === 'ts'
-          ? 'TypeScript'
-          : cmd === 'node'
-          ? f.language === 'TypeScript'
-            ? 'TypeScript'
-            : 'JavaScript'
-          : f.language;
-
       const res = await executeInIsolatedSandbox({
         code: f.content,
-        language: execLang,
+        language: 'TypeScript',
         timeoutMs: 3000,
       });
-
       if (res.notRunReason) {
         return reply({ exitCode: 1, stderr: `Çalıştırılamadı: ${res.notRunReason}` });
       }
-
       const meta = `[${res.runtimeName} · çıkış: ${res.exitCode ?? '—'} · ${res.durationMs} ms]`;
       return reply({
         exitCode: res.ok ? 0 : res.exitCode ?? 1,
@@ -953,8 +1087,7 @@ export async function executeTermuxCommand(params: {
       });
     }
 
-    case 'tsc':
-    case 'ast': {
+    if (cmd === 'tsc' || cmd === 'ast') {
       const targetArg = args[0];
       if (!targetArg) return reply({ exitCode: 1, stderr: `Kullanım: ${cmd} <dosya>` });
       const resolved = resolveWorkspacePath(session.cwd, targetArg);
@@ -990,8 +1123,7 @@ export async function executeTermuxCommand(params: {
       });
     }
 
-    case 'analiz':
-    case 'audit': {
+    if (cmd === 'analiz' || cmd === 'audit') {
       const flagFocus = args.find((a) => a.startsWith('--focus='))?.split('=')[1];
       const focus =
         flagFocus === 'security' || flagFocus === 'bugs' || flagFocus === 'performance'
@@ -1020,7 +1152,7 @@ export async function executeTermuxCommand(params: {
       });
     }
 
-    case 'test': {
+    if (cmd === 'test') {
       const targetArg = args.find((a) => !a.startsWith('-'));
       if (!targetArg) return reply({ exitCode: 1, stderr: 'Kullanım: test <dosya>' });
       const resolved = resolveWorkspacePath(session.cwd, targetArg);
@@ -1070,8 +1202,7 @@ export async function executeTermuxCommand(params: {
       });
     }
 
-    case 'fix':
-    case 'duzelt': {
+    if (cmd === 'fix' || cmd === 'duzelt') {
       const saveInPlace = args.includes('--save');
       const targetArg = args.find((a) => !a.startsWith('-'));
       if (!targetArg) return reply({ exitCode: 1, stderr: 'Kullanım: fix <dosya> [--save]' });
@@ -1111,8 +1242,7 @@ export async function executeTermuxCommand(params: {
       });
     }
 
-    case 'insa':
-    case 'build': {
+    if (cmd === 'insa' || cmd === 'build') {
       let targetLanguage: 'auto' | 'HTML' | 'JavaScript' | 'TypeScript' | 'Python' | 'SQL' = 'auto';
       let outPathArg: string | null = null;
       const wantHybrid = args.includes('--hybrid') && isGeminiConfigured();
@@ -1192,24 +1322,18 @@ export async function executeTermuxCommand(params: {
         buildSummary = local.plan.summary;
       }
 
-      const targetSavePath = outPathArg
-        ? outPathArg
-        : `/projeler/${builtFile}`;
+      const targetSavePath = outPathArg ? outPathArg : `/projeler/${builtFile}`;
       const written = writeWorkspaceFile(session, targetSavePath, builtCode);
       if (!written.ok) return reply({ exitCode: 1, stderr: written.error });
 
-      // Üretilen kodu otomatik doğrula
       let verifyNote = 'Doğrulandı';
       let verifyReport: FullAnalysisReport | null = null;
       if (builtLang === 'HTML') {
-        const scriptMatch = builtCode.match(/<script>([\s\S]*?)<\/script>/i);
-        if (scriptMatch?.[1]) {
-          const a1 = await runA1StaticDiscovery(scriptMatch[1], 'JavaScript');
-          verifyNote =
-            a1.findings.length === 0 && !a1.metrics.hasSyntaxError
-              ? 'HTML JS A1 AST temiz (0 bulgu)'
-              : `${a1.findings.length} statik bulgu`;
-        }
+        const a1 = await runA1StaticDiscovery(builtCode, 'HTML');
+        verifyNote =
+          a1.findings.length === 0 && !a1.metrics.hasSyntaxError
+            ? 'HTML + <script> A1 AST temiz (0 bulgu)'
+            : `${a1.findings.length} statik bulgu`;
       } else {
         verifyReport = await runLevel2Pipeline({
           code: builtCode,
@@ -1253,7 +1377,7 @@ export async function executeTermuxCommand(params: {
         usageHint ? `Kullanım: ${usageHint}` : '',
         builtLang === 'HTML'
           ? `Önizlemek için: preview ${written.file.path}`
-          : `Çalıştırmak için: ${builtLang === 'Python' ? 'python' : builtLang === 'TypeScript' ? 'ts' : 'node'} ${written.file.path}`,
+          : `Çalıştırmak için: ${builtLang === 'Python' ? 'python3' : builtLang === 'TypeScript' ? 'ts' : 'node'} ${written.file.path}`,
       ].filter(Boolean);
 
       return reply({
@@ -1264,11 +1388,17 @@ export async function executeTermuxCommand(params: {
         previewHtml: builtLang === 'HTML' ? { path: written.file.path, html: builtCode } : null,
       });
     }
-
-    default:
-      return reply({
-        exitCode: 127,
-        stderr: `Bilinmeyen komut: \`${cmd}\`. Kullanılabilir komutları görmek için \`help\` yazın.`,
-      });
   }
+
+  // Tüm diğer Linux komutları, boru hatları, git, npm, grep, sed, awk, node, python3 gerçek Bash ile çalışır
+  const bashResult = await runBashInSessionWorkspace(session, rawCmd);
+  const fileMutating =
+    /(?:^|\s|&&|;)(?:touch|mkdir|rm|cp|mv|git|npm|tar|tee|cat\s+.*>|echo\s+.*>|>|>>)\b/.test(rawCmd);
+
+  return reply({
+    exitCode: bashResult.exitCode,
+    stdout: bashResult.stdout,
+    stderr: bashResult.stderr,
+    outputKind: fileMutating ? 'files' : 'text',
+  });
 }

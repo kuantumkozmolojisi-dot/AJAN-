@@ -1,11 +1,20 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type DragEvent,
+  type FormEvent,
+  type KeyboardEvent,
+} from 'react';
 import {
   Check,
   Code2,
   Eye,
   FilePlus2,
+  FolderInput,
   FolderOpen,
   Loader2,
+  Lock,
   Pencil,
   Play,
   RefreshCw,
@@ -13,12 +22,20 @@ import {
   ShieldCheck,
   Terminal as TerminalIcon,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
-import type { TerminalExecResponse, WorkspaceFile } from '../../shared/contracts';
+import type {
+  TerminalExecResponse,
+  TerminalUploadResponse,
+  WorkspaceFile,
+} from '../../shared/contracts';
 import type { TerminalLine } from '../types';
 
-const TERMUX_SESSION_STORAGE_KEY = 'ajan_termux_session_v1';
+const SHELL_SESSION_STORAGE_KEY = 'ajan_shell_session_v1';
+const MAX_UPLOAD_COUNT = 25;
+const MAX_UPLOAD_FILE_BYTES = 262_144;
+const SKIP_FOLDER_NAMES = new Set(['node_modules', '.git', '.next', 'dist', 'build', '__pycache__']);
 
 const TERMINAL_COMMANDS = [
   'help',
@@ -37,12 +54,27 @@ const TERMINAL_COMMANDS = [
   'cp',
   'mv',
   'grep',
+  'sed',
+  'awk',
+  'sort',
+  'uniq',
+  'tar',
+  'diff',
+  'stat',
+  'du',
   'find',
   'echo',
-  'edit',
-  'preview',
+  'printf',
+  'date',
+  'chmod',
+  'bash',
+  'sh',
+  'git',
+  'npm',
+  'npx',
   'node',
   'ts',
+  'python3',
   'python',
   'tsc',
   'ast',
@@ -50,6 +82,8 @@ const TERMINAL_COMMANDS = [
   'test',
   'fix',
   'insa',
+  'edit',
+  'preview',
   'whoami',
   'uname',
   'env',
@@ -89,6 +123,20 @@ interface ExecuteApiResponse {
   error?: string;
 }
 
+interface DirectoryPickerHandle {
+  kind: 'file' | 'directory';
+  name: string;
+  getFile?: () => Promise<File>;
+  values?: () => AsyncIterableIterator<DirectoryPickerHandle>;
+}
+
+type WindowWithPickers = Window & {
+  showOpenFilePicker?: (options?: {
+    multiple?: boolean;
+  }) => Promise<Array<{ getFile: () => Promise<File> }>>;
+  showDirectoryPicker?: (options?: { mode?: 'read' | 'readwrite' }) => Promise<DirectoryPickerHandle>;
+};
+
 function nowTimestamp(): string {
   return new Date().toLocaleTimeString('tr-TR', { hour12: false });
 }
@@ -107,7 +155,7 @@ export function TerminalPanel({
 }: TerminalPanelProps) {
   const [sessionId, setSessionId] = useState<string>(() => {
     try {
-      return localStorage.getItem(TERMUX_SESSION_STORAGE_KEY) || '';
+      return localStorage.getItem(SHELL_SESSION_STORAGE_KEY) || '';
     } catch {
       return '';
     }
@@ -127,8 +175,16 @@ export function TerminalPanel({
   const [showNewFileForm, setShowNewFileForm] = useState<boolean>(false);
   const [newFilePath, setNewFilePath] = useState<string>('projeler/deneme.js');
   const [newFileContent, setNewFileContent] = useState<string>(
-    'console.log("Merhaba Termux-Ajan");\n'
+    'console.log("Merhaba Ajan Kabuğu");\n'
   );
+
+  // Harici dosya/klasör erişim izni ve hızlı toplu yükleme durumları
+  const [filePermissionGranted, setFilePermissionGranted] = useState<boolean>(false);
+  const [permissionModalMode, setPermissionModalMode] = useState<'files' | 'folder' | 'drop' | null>(null);
+  const [pendingDropFiles, setPendingDropFiles] = useState<Array<{ relativePath: string; file: File }>>([]);
+  const [uploading, setUploading] = useState<boolean>(false);
+  const [isDraggingFiles, setIsDraggingFiles] = useState<boolean>(false);
+  const [lastUploadBadge, setLastUploadBadge] = useState<string | null>(null);
 
   const [editingFile, setEditingFile] = useState<{ path: string; content: string } | null>(null);
   const [savingFile, setSavingFile] = useState<boolean>(false);
@@ -137,6 +193,8 @@ export function TerminalPanel({
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
   const initializedRef = useRef<boolean>(false);
 
   const isSupportedLang =
@@ -151,17 +209,23 @@ export function TerminalPanel({
       ? 'TypeScript'
       : 'JavaScript';
 
-  // Yeni satır eklendikçe scrollback'i alta kaydır
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
   }, [lines.length]);
 
+  useEffect(() => {
+    if (folderInputRef.current) {
+      folderInputRef.current.setAttribute('webkitdirectory', '');
+      folderInputRef.current.setAttribute('directory', '');
+    }
+  }, []);
+
   const persistSessionId = (id: string) => {
     setSessionId(id);
     try {
-      localStorage.setItem(TERMUX_SESSION_STORAGE_KEY, id);
+      localStorage.setItem(SHELL_SESSION_STORAGE_KEY, id);
     } catch {
       // Depolama engelliyse sessizce geç
     }
@@ -220,7 +284,6 @@ export function TerminalPanel({
     }
   };
 
-  // İlk açılışta çalışma alanı oturumunu başlat ve hoş geldin satırı ekle
   useEffect(() => {
     if (!backendAvailable || initializedRef.current) return;
     initializedRef.current = true;
@@ -231,7 +294,7 @@ export function TerminalPanel({
           {
             id: `term-boot-${Date.now()}`,
             kind: 'system',
-            text: `Termux-Ajan izole oturumu hazır (${synced.files.length} dosya). Komut listesi için "help", analiz için "analiz ornekler/sepet_hatali.js" yazın.`,
+            text: `İzole Linux Bash & Ajan oturumu hazır (${synced.files.length} dosya). Komutlar için "help", analiz için "analiz ornekler/sepet_hatali.js" yazın.`,
             timestamp: nowTimestamp(),
           },
         ]);
@@ -240,7 +303,6 @@ export function TerminalPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [backendAvailable]);
 
-  // "İnşa Et" sekmesinden gönderilen dosyayı oturuma yaz
   useEffect(() => {
     if (!pendingFileToSync || !backendAvailable) return;
     void (async () => {
@@ -291,7 +353,228 @@ export function TerminalPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingFileToSync, backendAvailable]);
 
-  const runTermuxCommand = async (rawCommand: string) => {
+  const uploadBatchToWorkspace = async (items: Array<{ relativePath: string; file: File }>) => {
+    if (!backendAvailable || items.length === 0) return;
+    setUploading(true);
+    const t0 = performance.now();
+
+    try {
+      let sid = sessionId;
+      if (!sid) {
+        const synced = await syncWorkspaceSession(false);
+        sid = synced?.sessionId || '';
+      }
+      if (!sid) {
+        throw new Error('Çalışma alanı oturumu başlatılamadı.');
+      }
+
+      const capped = items.slice(0, MAX_UPLOAD_COUNT);
+      const clientRejected: Array<{ path: string; reason: string }> = [];
+      if (items.length > MAX_UPLOAD_COUNT) {
+        clientRejected.push({
+          path: 'Toplu seçim',
+          reason: `Tek seferde en fazla ${MAX_UPLOAD_COUNT} dosya yüklenir; ilk ${MAX_UPLOAD_COUNT} dosya işlendi.`,
+        });
+      }
+
+      const decoded = await Promise.all(
+        capped.map(async ({ relativePath, file }) => {
+          if (file.size > MAX_UPLOAD_FILE_BYTES) {
+            clientRejected.push({
+              path: relativePath,
+              reason: `Boyut (${Math.round(file.size / 1024)} KB) 256 KB sınırını aşıyor.`,
+            });
+            return null;
+          }
+          const buf = await file.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          if (bytes.includes(0)) {
+            clientRejected.push({
+              path: relativePath,
+              reason: 'İkili (binary) dosya içeriği güvenlik nedeniyle engellendi.',
+            });
+            return null;
+          }
+          const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+          return { relativePath, content: text };
+        })
+      );
+
+      const readyFiles = decoded.filter(
+        (x): x is { relativePath: string; content: string } => x !== null
+      );
+
+      if (readyFiles.length === 0) {
+        onAppendLines(
+          clientRejected.map((r, idx) => ({
+            id: `up-crej-${Date.now()}-${idx}`,
+            kind: 'stderr',
+            text: `Yüklenemedi (${r.path}): ${r.reason}`,
+            timestamp: nowTimestamp(),
+          }))
+        );
+        return;
+      }
+
+      const resp = await fetch('/api/terminal/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: sid,
+          files: readyFiles,
+        }),
+      });
+      const data = (await resp.json()) as TerminalUploadResponse & { error?: string };
+      if (!resp.ok) {
+        throw new Error(data.error || 'Dosya yükleme başarısız oldu.');
+      }
+
+      const elapsedMs = Math.max(1, Math.round(performance.now() - t0));
+      persistSessionId(data.sessionId);
+      setFiles(data.files);
+      if (data.uploadedPaths[0]) {
+        setSelectedFilePath(data.uploadedPaths[0]);
+      }
+
+      const kb = (data.totalBytes / 1024).toFixed(1);
+      setLastUploadBadge(`${data.uploadedCount} dosya · ${kb} KB · ${elapsedMs} ms`);
+
+      const logEntries: TerminalLine[] = [];
+      if (data.uploadedCount > 0) {
+        logEntries.push({
+          id: `up-ok-${Date.now()}`,
+          kind: 'audit',
+          text: `✔ İzinli yükleme tamamlandı: ${data.uploadedCount} dosya (${kb} KB, ${elapsedMs} ms) -> ${data.uploadedPaths.join(', ')}`,
+          timestamp: nowTimestamp(),
+        });
+      }
+      [...clientRejected, ...data.rejected].forEach((rej, idx) => {
+        logEntries.push({
+          id: `up-rej-${Date.now()}-${idx}`,
+          kind: 'stderr',
+          text: `Reddedildi (${rej.path}): ${rej.reason}`,
+          timestamp: nowTimestamp(),
+        });
+      });
+      if (logEntries.length > 0) {
+        onAppendLines(logEntries);
+      }
+    } catch (err) {
+      onAppendLines([
+        {
+          id: `up-err-${Date.now()}`,
+          kind: 'stderr',
+          text: `Dosya yükleme hatası: ${err instanceof Error ? err.message : String(err)}`,
+          timestamp: nowTimestamp(),
+        },
+      ]);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const openFilePickerWithPermission = async () => {
+    const win = window as WindowWithPickers;
+    if (typeof win.showOpenFilePicker === 'function') {
+      try {
+        const handles = await win.showOpenFilePicker({ multiple: true });
+        const picked = await Promise.all(
+          handles.slice(0, MAX_UPLOAD_COUNT).map(async (h) => {
+            const f = await h.getFile();
+            return { relativePath: f.name, file: f };
+          })
+        );
+        await uploadBatchToWorkspace(picked);
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        // Gömülü iframe kısıtlarında <input type="file"> yedeğine düş
+      }
+    }
+    fileInputRef.current?.click();
+  };
+
+  const openFolderPickerWithPermission = async () => {
+    const win = window as WindowWithPickers;
+    if (typeof win.showDirectoryPicker === 'function') {
+      try {
+        const rootHandle = await win.showDirectoryPicker({ mode: 'read' });
+        const collected: Array<{ relativePath: string; file: File }> = [];
+        const walk = async (handle: DirectoryPickerHandle, prefix: string) => {
+          if (!handle.values || collected.length >= MAX_UPLOAD_COUNT) return;
+          for await (const entry of handle.values()) {
+            if (collected.length >= MAX_UPLOAD_COUNT) break;
+            if (entry.kind === 'directory') {
+              if (SKIP_FOLDER_NAMES.has(entry.name)) continue;
+              await walk(entry, `${prefix}${entry.name}/`);
+            } else if (entry.kind === 'file' && entry.getFile) {
+              const f = await entry.getFile();
+              collected.push({ relativePath: `${prefix}${entry.name}`, file: f });
+            }
+          }
+        };
+        await walk(rootHandle, `${rootHandle.name}/`);
+        await uploadBatchToWorkspace(collected);
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        // Gömülü iframe kısıtlarında webkitdirectory <input> yedeğine düş
+      }
+    }
+    folderInputRef.current?.click();
+  };
+
+  const requestExternalUpload = (mode: 'files' | 'folder') => {
+    if (!backendAvailable || uploading) return;
+    if (filePermissionGranted) {
+      if (mode === 'files') void openFilePickerWithPermission();
+      else void openFolderPickerWithPermission();
+      return;
+    }
+    setPermissionModalMode(mode);
+  };
+
+  const handleConfirmPermission = () => {
+    const mode = permissionModalMode;
+    setPermissionModalMode(null);
+    setFilePermissionGranted(true);
+    if (mode === 'drop' && pendingDropFiles.length > 0) {
+      const items = pendingDropFiles;
+      setPendingDropFiles([]);
+      void uploadBatchToWorkspace(items);
+      return;
+    }
+    if (mode === 'files') {
+      void openFilePickerWithPermission();
+    } else if (mode === 'folder') {
+      void openFolderPickerWithPermission();
+    }
+  };
+
+  const handleCancelPermission = () => {
+    setPermissionModalMode(null);
+    setPendingDropFiles([]);
+  };
+
+  const handleDropFiles = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingFiles(false);
+    if (!backendAvailable || uploading) return;
+    const dropped = Array.from(e.dataTransfer.files || []).map((f) => ({
+      relativePath: f.webkitRelativePath || f.name,
+      file: f,
+    }));
+    if (dropped.length === 0) return;
+
+    if (filePermissionGranted) {
+      void uploadBatchToWorkspace(dropped);
+    } else {
+      setPendingDropFiles(dropped);
+      setPermissionModalMode('drop');
+    }
+  };
+
+  const runShellCommand = async (rawCommand: string) => {
     const trimmed = rawCommand.trim();
     if (!trimmed || running) return;
 
@@ -421,7 +704,6 @@ export function TerminalPanel({
     }
   };
 
-  // Analiz editöründeki orijinal / düzeltilmiş kodu doğrudan sandbox'ta koş
   const runEditorSnippetInSandbox = async (label: string, codeToRun: string) => {
     const ts = nowTimestamp();
     if (!backendAvailable || !codeToRun.trim() || running) return;
@@ -598,7 +880,7 @@ export function TerminalPanel({
     if (!commandInput.trim() || running) return;
     const cmd = commandInput;
     setCommandInput('');
-    void runTermuxCommand(cmd);
+    void runShellCommand(cmd);
   };
 
   const handleInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
@@ -633,7 +915,6 @@ export function TerminalPanel({
       const endsWithSpace = /\s$/.test(val);
       const currentToken = endsWithSpace ? '' : parts[parts.length - 1] || '';
 
-      // İlk kelime ise komut tamamla; değilse dosya yolu tamamla
       if (parts.length <= 1 && !endsWithSpace) {
         const matches = TERMINAL_COMMANDS.filter((c) => c.startsWith(currentToken.toLowerCase()));
         if (matches.length === 1) {
@@ -679,38 +960,151 @@ export function TerminalPanel({
       inputRef.current?.focus();
       return;
     }
-    void runTermuxCommand(`${verb} ${target}`);
+    void runShellCommand(`${verb} ${target}`);
   };
 
   const runByFileRuntime = (file: WorkspaceFile) => {
     if (file.language === 'Python') {
-      void runTermuxCommand(`python ${file.path}`);
+      void runShellCommand(`python3 ${file.path}`);
     } else if (file.language === 'TypeScript') {
-      void runTermuxCommand(`ts ${file.path}`);
+      void runShellCommand(`ts ${file.path}`);
     } else if (file.language === 'HTML') {
-      void runTermuxCommand(`preview ${file.path}`);
+      void runShellCommand(`preview ${file.path}`);
     } else if (file.language === 'JavaScript') {
-      void runTermuxCommand(`node ${file.path}`);
+      void runShellCommand(`node ${file.path}`);
     } else {
-      void runTermuxCommand(`analiz ${file.path}`);
+      void runShellCommand(`analiz ${file.path}`);
     }
   };
 
   return (
     <div className="flex flex-col gap-5">
+      {/* Gizli dosya / klasör seçiciler (tarayıcı izin fallback'i) */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept=".js,.jsx,.ts,.tsx,.py,.sql,.html,.htm,.css,.scss,.json,.md,.txt,.sh,.bash,.csv,.yml,.yaml,.xml"
+        className="hidden"
+        onChange={(e) => {
+          const selected = Array.from(e.target.files || []).map((f) => ({
+            relativePath: f.name,
+            file: f,
+          }));
+          e.target.value = '';
+          if (selected.length > 0) void uploadBatchToWorkspace(selected);
+        }}
+      />
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const selected = Array.from(e.target.files || [])
+            .filter((f) => {
+              const rel = f.webkitRelativePath || f.name;
+              return !rel.split('/').some((seg) => SKIP_FOLDER_NAMES.has(seg));
+            })
+            .map((f) => ({
+              relativePath: f.webkitRelativePath || f.name,
+              file: f,
+            }));
+          e.target.value = '';
+          if (selected.length > 0) void uploadBatchToWorkspace(selected);
+        }}
+      />
+
+      {/* Harici Dosya Erişim İzni Penceresi */}
+      {permissionModalMode && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="file-permission-title"
+        >
+          <div className="w-full max-w-md rounded-xl border border-[#E2E5EA] bg-white p-5 shadow-xl">
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#EFF6FF] text-[#1D4ED8]">
+                <Lock className="h-4 w-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 id="file-permission-title" className="text-sm font-semibold text-[#111827]">
+                  Harici Dosyalara Erişim İzni
+                </h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-[#4B5563]">
+                  {permissionModalMode === 'drop'
+                    ? `Bırakılan ${pendingDropFiles.length} dosya okunup yalnızca bu oturumun izole `
+                    : 'Seçeceğiniz dosya veya klasör yalnızca tarayıcınızdan salt okunur okunarak bu oturumun izole '}
+                  <span className="font-mono font-medium text-[#111827]">/yuklenenler/</span> dizinine
+                  aktarılacaktır.
+                </p>
+                <ul className="mt-3 space-y-1.5 rounded-lg border border-[#E2E5EA] bg-[#F8FAFC] p-3 text-[11px] text-[#334155]">
+                  <li>• Yalnızca seçtiğiniz dosyalar okunur; diğer klasörlere erişilmez.</li>
+                  <li>• Tek seferde en fazla {MAX_UPLOAD_COUNT} metin/kod dosyası (dosya başı 256 KB).</li>
+                  <li>• İkili (binary) dosyalar ve üst dizin (../) yolları otomatik engellenir.</li>
+                </ul>
+              </div>
+            </div>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={handleCancelPermission}
+                className="rounded-lg border border-[#CBD5E1] bg-white px-3.5 py-2 text-xs font-medium text-[#374151] hover:bg-[#F8FAFC]"
+              >
+                Vazgeç
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmPermission}
+                className="rounded-lg bg-[#1D4ED8] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1E40AF]"
+              >
+                {permissionModalMode === 'drop' ? 'İzin Ver ve Yükle' : 'İzin Ver ve Seç'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Üst Başlık ve Ana Eylemler */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E2E5EA] pb-4">
         <div>
           <h2 className="font-display text-xl font-semibold tracking-tight text-[#111827]">
-            Termux-Ajan İzole Çalışma Terminali
+            İzole Geliştirici Terminali (Linux Bash &amp; Ajanlar)
           </h2>
           <p className="mt-1 text-sm text-[#4B5563]">
-            Sanal dosya sistemi (<span className="font-mono">{cwd}</span>), AST/tip denetimi,
-            A1–A7 analiz, otomatik test-düzeltme ve doğal dille inşa bir arada; sırlar ve ağ kapalıdır.
+            Gerçek Linux Bash çalışma klasörü (<span className="font-mono">{cwd}</span>), boru
+            hatları (<span className="font-mono">|</span>), <span className="font-mono">git</span>,{' '}
+            <span className="font-mono">npm</span>, A1–A7 kod denetimi ve izinli harici dosya yükleme
+            bir arada.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={uploading || !backendAvailable}
+            onClick={() => requestExternalUpload('files')}
+            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
+          >
+            {uploading ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Upload className="h-3.5 w-3.5 text-[#1D4ED8]" />
+            )}
+            <span>Dosya Yükle</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={uploading || !backendAvailable}
+            onClick={() => requestExternalUpload('folder')}
+            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
+          >
+            <FolderInput className="h-3.5 w-3.5 text-[#1D4ED8]" />
+            <span>Klasör Yükle</span>
+          </button>
+
           <button
             type="button"
             disabled={syncing || !backendAvailable}
@@ -758,23 +1152,58 @@ export function TerminalPanel({
         </div>
       )}
 
-      {/* 2 Sütunlu Çalışma Alanı: Sol Dosya Gezgini + Sağ Termux Terminali */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-[276px_minmax(0,1fr)] items-start">
-        {/* SOL SÜTUN: Çalışma Alanı Dosya Gezgini */}
-        <aside className="rounded-xl border border-[#E2E5EA] bg-white overflow-hidden">
+      {/* 2 Sütunlu Çalışma Alanı: Sol Dosya Gezgini + Sağ Bash & Ajan Terminali */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-[290px_minmax(0,1fr)] items-start">
+        {/* SOL SÜTUN: Çalışma Alanı Dosya Gezgini + Sürükle-Bırak Yükleme */}
+        <aside
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!isDraggingFiles) setIsDraggingFiles(true);
+          }}
+          onDragLeave={() => setIsDraggingFiles(false)}
+          onDrop={handleDropFiles}
+          className={`rounded-xl border bg-white overflow-hidden transition-colors ${
+            isDraggingFiles ? 'border-[#1D4ED8] ring-2 ring-[#BFDBFE]' : 'border-[#E2E5EA]'
+          }`}
+        >
           <div className="flex items-center justify-between border-b border-[#E2E5EA] px-4 py-3">
             <div className="flex items-center gap-2 text-xs font-semibold text-[#111827]">
               <FolderOpen className="h-4 w-4 text-[#1D4ED8]" />
               <span>Dosyalar ({files.length})</span>
             </div>
-            <button
-              type="button"
-              onClick={() => setShowNewFileForm((v) => !v)}
-              className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-md border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#111827] hover:bg-[#F8FAFC]"
-            >
-              <FilePlus2 className="h-3.5 w-3.5" />
-              <span>Yeni Dosya</span>
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={uploading || !backendAvailable}
+                onClick={() => requestExternalUpload('files')}
+                className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-md border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#1D4ED8] hover:bg-[#EFF6FF] disabled:opacity-50"
+                title="Harici dosya yükle"
+              >
+                <Upload className="h-3 w-3" />
+                <span>Yükle</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowNewFileForm((v) => !v)}
+                className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-md border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#111827] hover:bg-[#F8FAFC]"
+              >
+                <FilePlus2 className="h-3.5 w-3.5" />
+                <span>Yeni</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between border-b border-[#F1F5F9] bg-[#F8FAFC] px-3.5 py-2 text-[11px] text-[#475569]">
+            <span className="truncate">
+              {filePermissionGranted
+                ? 'Dosya erişim izni verildi (salt okunur)'
+                : 'Dosya bırakın veya Yükle ile izin verin'}
+            </span>
+            {lastUploadBadge && (
+              <span className="shrink-0 font-mono text-[10px] text-[#15803D] tabular-nums">
+                {lastUploadBadge}
+              </span>
+            )}
           </div>
 
           {showNewFileForm && (
@@ -886,7 +1315,7 @@ export function TerminalPanel({
                         disabled={running}
                         onClick={() => {
                           setSelectedFilePath(file.path);
-                          void runTermuxCommand(`analiz ${file.path}`);
+                          void runShellCommand(`analiz ${file.path}`);
                         }}
                         className="inline-flex items-center gap-1 rounded border border-[#E2E5EA] bg-white px-2 py-0.5 text-[11px] text-[#1D4ED8] hover:border-[#BFDBFE]"
                         title="A1-A7 tam denetim"
@@ -908,7 +1337,7 @@ export function TerminalPanel({
                       <button
                         type="button"
                         disabled={running}
-                        onClick={() => void runTermuxCommand(`rm ${file.path}`)}
+                        onClick={() => void runShellCommand(`rm ${file.path}`)}
                         className="inline-flex items-center rounded border border-[#E2E5EA] bg-white px-1.5 py-0.5 text-[11px] text-[#DC2626] hover:border-[#FECACA]"
                         title="Dosyayı sil"
                         aria-label={`${file.path} dosyasını sil`}
@@ -923,14 +1352,14 @@ export function TerminalPanel({
           </div>
         </aside>
 
-        {/* SAĞ SÜTUN: Termux Komut Çubuğu + Terminal Ekranı + İsteğe Bağlı Düzenleyici / Önizleme */}
+        {/* SAĞ SÜTUN: Gerçek Bash & Ajan Komut Çubuğu + Terminal + Düzenleyici / Önizleme */}
         <div className="flex flex-col gap-4 min-w-0">
           <section className="overflow-hidden rounded-xl border border-[#1E293B] bg-[#0F172A] text-[#E2E8F0]">
             {/* Üst Durum Çubuğu */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] bg-[#0B1220] px-4 py-2.5 text-xs text-[#94A3B8]">
               <div className="flex items-center gap-2 font-mono">
                 <TerminalIcon className="h-3.5 w-3.5 text-[#38BDF8]" />
-                <span className="text-[#E2E8F0]">ajan@sandbox:{cwd}</span>
+                <span className="text-[#E2E8F0]">bash@izole:{cwd}</span>
                 {selectedFilePath && (
                   <span className="text-[#64748B]">· hedef: {selectedFilePath}</span>
                 )}
@@ -945,17 +1374,19 @@ export function TerminalPanel({
               </div>
             </div>
 
-            {/* Termux Hızlı Komut Çubuğu */}
+            {/* Linux Bash + Ajan Hızlı Komut Çubuğu */}
             <div className="flex flex-wrap items-center gap-1.5 border-b border-[#1E293B] bg-[#111C33] px-3 py-2">
               {[
-                { label: 'ls -l', run: () => void runTermuxCommand('ls -l') },
-                { label: 'tree', run: () => void runTermuxCommand('tree') },
+                { label: 'ls -la', run: () => void runShellCommand('ls -la') },
+                { label: 'git status', run: () => void runShellCommand('git status') },
+                { label: 'npm --version', run: () => void runShellCommand('npm --version') },
+                { label: 'tree', run: () => void runShellCommand('tree') },
                 { label: 'analiz', run: () => runQuickActionForFile('analiz') },
                 { label: 'test', run: () => runQuickActionForFile('test') },
                 { label: 'fix --save', run: () => runQuickActionForFile('fix --save') },
                 { label: 'ast', run: () => runQuickActionForFile('ast') },
                 { label: 'node', run: () => runQuickActionForFile('node') },
-                { label: 'python', run: () => runQuickActionForFile('python') },
+                { label: 'python3', run: () => runQuickActionForFile('python3') },
                 { label: 'tsc', run: () => runQuickActionForFile('tsc') },
                 {
                   label: 'insa',
@@ -966,8 +1397,8 @@ export function TerminalPanel({
                     inputRef.current?.focus();
                   },
                 },
-                { label: 'pkg list', run: () => void runTermuxCommand('pkg list') },
-                { label: 'help', run: () => void runTermuxCommand('help') },
+                { label: 'pkg list', run: () => void runShellCommand('pkg list') },
+                { label: 'help', run: () => void runShellCommand('help') },
               ].map((btn) => (
                 <button
                   key={btn.label}
@@ -988,8 +1419,10 @@ export function TerminalPanel({
             >
               {lines.length === 0 ? (
                 <div className="text-[#64748B]">
-                  Terminal hazır. Başlamak için aşağıya <span className="text-[#93C5FD]">help</span>{' '}
-                  veya <span className="text-[#93C5FD]">analiz ornekler/sepet_hatali.js</span> yazın.
+                  Linux Bash kabuğu hazır. Komut listesi için{' '}
+                  <span className="text-[#93C5FD]">help</span>, boru hattı için{' '}
+                  <span className="text-[#93C5FD]">ls -la | wc -l</span> veya analiz için{' '}
+                  <span className="text-[#93C5FD]">analiz ornekler/sepet_hatali.js</span> yazın.
                 </div>
               ) : (
                 <div className="flex flex-col gap-1">
@@ -1035,7 +1468,7 @@ export function TerminalPanel({
                 value={commandInput}
                 onChange={(e) => setCommandInput(e.target.value)}
                 onKeyDown={handleInputKeyDown}
-                placeholder='Komut yazın (ör. ls -l, analiz ornekler/sepet_hatali.js, test ..., insa "...") — Tab tamamlar, ↑/↓ geçmiş'
+                placeholder='Bash veya ajan komutu (ör. grep -rn SELECT ornekler | wc -l, git init, analiz ...)'
                 className="flex-1 rounded-md border border-[#334155] bg-[#0F172A] px-3 py-2 font-mono text-xs text-[#F8FAFC] placeholder:text-[#64748B] focus:border-[#3B82F6] focus:outline-none"
               />
               <button
@@ -1076,7 +1509,7 @@ export function TerminalPanel({
                     type="button"
                     onClick={async () => {
                       await handleSaveEditedFile();
-                      await runTermuxCommand(`analiz ${editingFile.path}`);
+                      await runShellCommand(`analiz ${editingFile.path}`);
                     }}
                     className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC]"
                   >
@@ -1134,10 +1567,10 @@ export function TerminalPanel({
           <div className="flex items-center gap-2 rounded-xl border border-[#E2E5EA] bg-white px-4 py-3 text-xs text-[#4B5563]">
             <ShieldCheck className="h-4 w-4 shrink-0 text-[#15803D]" />
             <span>
-              <strong>İzolasyon:</strong> Tüm dosya yolları sanal <span className="font-mono">/</span>{' '}
-              kökü içine hapsedilir; çalıştırma <span className="font-mono">env: &#123;&#125;</span>,
-              Node <span className="font-mono">--permission</span> ve Python{' '}
-              <span className="font-mono">-I -B</span> altında ağsız yürütülür.
+              <strong>İzolasyon:</strong> Her oturum geçici bir klasöre hapsedilir; sunucu sistem
+              yolları (<span className="font-mono">/etc</span>, <span className="font-mono">/app</span>
+              ), kök dışı <span className="font-mono">..</span> ve gizli anahtarlar (
+              <span className="font-mono">GEMINI_API_KEY</span>) kabuğa kesinlikle aktarılmaz.
             </span>
           </div>
         </div>

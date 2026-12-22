@@ -12,10 +12,11 @@ import { computeLineDiff } from '../src/engine/diffEngine.ts';
 import { CODE_SAMPLES } from '../src/engine/codeSamples.ts';
 import { runLocalA4DesignTests } from '../server/localTestDesigner.ts';
 import {
-  executeTermuxCommand,
+  executeTerminalCommand,
   getOrCreateWorkspaceSession,
   resolveWorkspacePath,
-} from '../server/termuxWorkspace.ts';
+  uploadWorkspaceFiles,
+} from '../server/shellWorkspace.ts';
 import { AnalyzeRequestSchema, BuildRequestSchema, ExecuteRequestSchema } from '../shared/contracts.ts';
 
 test('1. JavaScript sözdizimi hatasını gerçek Acorn AST ile yakalar', async () => {
@@ -741,7 +742,7 @@ function asenkronIs() {
   assert.ok(fullReport.fixedCode.includes('.splice('));
 });
 
-test('31. Termux sanal çalışma alanı sistem yollarını (/etc/passwd) ve kök dışı traversal denemelerini reddeder', async () => {
+test('31. İzole çalışma alanı sistem yollarını (/etc/passwd) ve kök dışı traversal denemelerini reddeder', async () => {
   const blockedSystem = resolveWorkspacePath('/', '/etc/passwd');
   assert.equal(blockedSystem.ok, false);
   const blockedProc = resolveWorkspacePath('/ornekler', '/proc/self/environ');
@@ -760,7 +761,7 @@ test('31. Termux sanal çalışma alanı sistem yollarını (/etc/passwd) ve kö
   if (allowedBack.ok) assert.equal(allowedBack.posixPath, '/');
 
   const sess = getOrCreateWorkspaceSession({ sessionId: 'test-sec-session' });
-  const catRes = await executeTermuxCommand({
+  const catRes = await executeTerminalCommand({
     sessionId: sess.id,
     command: 'cat /etc/passwd',
   });
@@ -768,24 +769,24 @@ test('31. Termux sanal çalışma alanı sistem yollarını (/etc/passwd) ve kö
   assert.ok(catRes.stderr.includes('Güvenlik sınırı'));
 });
 
-test('32. Termux CLI uçtan uca iş akışı (mkdir, echo, ls, node, analiz, fix --save, insa, python, env, pkg list)', async () => {
-  const sess = getOrCreateWorkspaceSession({ sessionId: 'test-e2e-termux' });
+test('32. Geliştirici kabuğu uçtan uca iş akışı (mkdir, echo, ls, node, analiz, fix --save, insa, python, env, pkg list)', async () => {
+  const sess = getOrCreateWorkspaceSession({ sessionId: 'test-e2e-shell' });
 
-  const mk = await executeTermuxCommand({ sessionId: sess.id, command: 'mkdir araclar' });
+  const mk = await executeTerminalCommand({ sessionId: sess.id, command: 'mkdir araclar' });
   assert.equal(mk.exitCode, 0);
 
-  const wr = await executeTermuxCommand({
+  const wr = await executeTerminalCommand({
     sessionId: sess.id,
     command: 'echo "console.log(21 * 2);" > araclar/carp.js',
   });
   assert.equal(wr.exitCode, 0);
 
-  const runJs = await executeTermuxCommand({ sessionId: sess.id, command: 'node araclar/carp.js' });
+  const runJs = await executeTerminalCommand({ sessionId: sess.id, command: 'node araclar/carp.js' });
   assert.equal(runJs.exitCode, 0);
   assert.ok(runJs.stdout.includes('42'));
 
   // Hatalı örnek üzerinde analiz + fix --save + tekrar test
-  const auditErr = await executeTermuxCommand({
+  const auditErr = await executeTerminalCommand({
     sessionId: sess.id,
     command: 'analiz ornekler/sepet_hatali.js',
   });
@@ -793,38 +794,176 @@ test('32. Termux CLI uçtan uca iş akışı (mkdir, echo, ls, node, analiz, fix
   assert.ok(auditErr.analysisReport);
   assert.ok(auditErr.analysisReport.findings.length >= 2);
 
-  const fixSave = await executeTermuxCommand({
+  const fixSave = await executeTerminalCommand({
     sessionId: sess.id,
     command: 'fix ornekler/sepet_hatali.js --save',
   });
   assert.equal(fixSave.exitCode, 0);
   assert.ok(fixSave.stdout.includes('Kaydedilen dosya:'));
 
-  const testFixed = await executeTermuxCommand({
+  const testFixed = await executeTerminalCommand({
     sessionId: sess.id,
     command: 'test ornekler/sepet_hatali.js',
   });
   assert.equal(testFixed.exitCode, 0);
 
-  // Doğal dilden Python algoritması inşa edip hemen sandbox'ta çalıştır
-  const builtPy = await executeTermuxCommand({
+  // Doğal dilden Python algoritması inşa edip hemen çalıştır
+  const builtPy = await executeTerminalCommand({
     sessionId: sess.id,
     command: 'insa "Python ile ikili arama ve asal sayı üretici yaz" --out=araclar/alg.py',
   });
   assert.equal(builtPy.exitCode, 0);
   assert.equal(builtPy.buildResult?.language, 'Python');
 
-  const runPy = await executeTermuxCommand({ sessionId: sess.id, command: 'python araclar/alg.py' });
+  const runPy = await executeTerminalCommand({ sessionId: sess.id, command: 'python araclar/alg.py' });
   assert.equal(runPy.exitCode, 0, runPy.stderr);
 
   // env gizli değişken sızdırmaz; pkg list gerçek araçları döndürür
-  const envRes = await executeTermuxCommand({ sessionId: sess.id, command: 'env' });
+  const envRes = await executeTerminalCommand({ sessionId: sess.id, command: 'env' });
   assert.equal(envRes.exitCode, 0);
   assert.ok(!envRes.stdout.includes('GEMINI_API_KEY='));
 
-  const pkgRes = await executeTermuxCommand({ sessionId: sess.id, command: 'pkg list' });
+  const pkgRes = await executeTerminalCommand({ sessionId: sess.id, command: 'pkg list' });
   assert.equal(pkgRes.exitCode, 0);
   assert.ok(pkgRes.stdout.includes('python3') || pkgRes.stdout.includes('node'));
 });
 
+test('33. Gerçek Linux Bash boru hatları, sed/awk, git, npm init ve kalıcı cd güvenlikle çalışır', async () => {
+  const sess = getOrCreateWorkspaceSession({ sessionId: 'test-real-bash' });
+
+  // Boru hattı + awk + grep
+  const pipeRes = await executeTerminalCommand({
+    sessionId: sess.id,
+    command: 'printf "elma 10\\narmut 25\\nelma 5\\n" | grep elma | awk \'{s+=$2} END {print s}\'',
+  });
+  assert.equal(pipeRes.exitCode, 0, pipeRes.stderr);
+  assert.equal(pipeRes.stdout.trim(), '15');
+
+  // Kalıcı cd + npm init -y + git init/add/commit
+  const cdRes = await executeTerminalCommand({ sessionId: sess.id, command: 'cd projeler && pwd' });
+  assert.equal(cdRes.exitCode, 0, cdRes.stderr);
+  assert.equal(cdRes.cwd, '/projeler');
+  assert.ok(cdRes.stdout.includes('/workspace/projeler'));
+
+  const npmInit = await executeTerminalCommand({ sessionId: sess.id, command: 'npm init -y' });
+  assert.equal(npmInit.exitCode, 0, npmInit.stderr);
+  assert.ok(npmInit.files.some((f) => f.path === 'projeler/package.json'));
+
+  const gitFlow = await executeTerminalCommand({
+    sessionId: sess.id,
+    command: 'git init && git add package.json && git commit -m "ilk" && git log --oneline -n 1',
+  });
+  assert.equal(gitFlow.exitCode, 0, gitFlow.stderr);
+  assert.ok(gitFlow.stdout.includes('ilk'));
+
+  // Güvenlik: sembolik bağ ile /etc/passwd okuma girişimi temizlenip reddedilmeli
+  const symRes = await executeTerminalCommand({
+    sessionId: sess.id,
+    command: 'ln -s /etc/passwd sizinti.txt && cat sizinti.txt',
+  });
+  assert.notEqual(symRes.exitCode, 0);
+  assert.ok(symRes.stderr.includes('Güvenlik sınırı'));
+});
+
+test('34. Harici dosya toplu yükleme (uploadWorkspaceFiles) traversal/binary engeller ve Bash + A1-A7 ile okunur', async () => {
+  const sess = getOrCreateWorkspaceSession({ sessionId: 'test-upload-batch' });
+  const uploadRes = uploadWorkspaceFiles({
+    sessionId: sess.id,
+    files: [
+      {
+        relativePath: 'modul/hesap.js',
+        content: 'function kare(x) { if (x == 0) return 0; return x * x; }\nconsole.log(kare(5));\n',
+      },
+      {
+        relativePath: '../../etc/shadow',
+        content: 'evil',
+      },
+      {
+        relativePath: 'binary.dat',
+        content: 'abc\0def',
+      },
+    ],
+  });
+
+  assert.equal(uploadRes.uploadedCount, 1);
+  assert.deepEqual(uploadRes.uploadedPaths, ['yuklenenler/modul/hesap.js']);
+  assert.equal(uploadRes.rejected.length, 2);
+
+  const catUploaded = await executeTerminalCommand({
+    sessionId: sess.id,
+    command: 'cat yuklenenler/modul/hesap.js | grep kare',
+  });
+  assert.equal(catUploaded.exitCode, 0, catUploaded.stderr);
+  assert.ok(catUploaded.stdout.includes('function kare'));
+
+  const auditUploaded = await executeTerminalCommand({
+    sessionId: sess.id,
+    command: 'analiz yuklenenler/modul/hesap.js',
+  });
+  assert.ok(auditUploaded.analysisReport);
+  assert.ok(auditUploaded.analysisReport.findings.some((f) => /==/.test(f.title) || /eşitlik/i.test(f.title)));
+});
+
+test('35. Yükseltilmiş HTML <script> AST analizi ile mantıklı A3 düzeltmeleri (missing-await, sql-template, sort, py timeout) çalışır', async () => {
+  const htmlWithBug = `<!doctype html>
+<html>
+<body>
+  <button onclick="calistir()">Tikla</button>
+  <script>
+    const notlar = [10, 2, 1];
+    notlar.sort();
+    const ad = "<strong>ali</strong>";
+    document.getElementById("out").innerHTML = ad;
+  </script>
+</body>
+</html>`;
+
+  const htmlA1 = await runA1StaticDiscovery(htmlWithBug, 'HTML');
+  assert.ok(htmlA1.metrics.parsersUsed.includes('acorn_ast'));
+  assert.ok(htmlA1.findings.some((f) => f.ruleId === 'array-sort-lexicographic'));
+  assert.ok(htmlA1.findings.some((f) => f.ruleId === 'xss-innerhtml'));
+
+  const jsBugs = `async function veriCek() {
+  return 1;
+}
+async function islem(db, id, sira) {
+  const sonuc = veriCek();
+  const q = \`SELECT * FROM users WHERE id = \${id}\`;
+  await db.query(q);
+  const liste = [10, 2, 5];
+  liste.sort();
+  return JSON.parse(sira);
+}`;
+
+  const report = await runLevel2Pipeline({
+    code: jsBugs,
+    languageHint: 'JavaScript',
+    focus: 'all',
+    engineMode: 'local',
+  });
+
+  assert.ok(report.fixedCode.includes('const sonuc = await veriCek()'), report.fixedCode);
+  assert.ok(report.fixedCode.includes('$1') && report.fixedCode.includes('qParams'), report.fixedCode);
+  assert.ok(report.fixedCode.includes('localeCompare'), report.fixedCode);
+  assert.ok(report.fixedCode.includes('try { return JSON.parse(sira); }'), report.fixedCode);
+
+  // Düzeltilen JS sözdizimi hatası içermemeli
+  const postA1 = await runA1StaticDiscovery(report.fixedCode, 'JavaScript');
+  assert.equal(postA1.metrics.hasSyntaxError, false);
+
+  const pyBug = `import requests
+
+def cek(db_cur, uid):
+    db_cur.execute(f"SELECT id FROM users WHERE id = {uid}")
+    return requests.get("https://example.com").text
+`;
+  const pyReport = await runLevel2Pipeline({
+    code: pyBug,
+    languageHint: 'Python',
+    focus: 'all',
+    engineMode: 'local',
+  });
+  assert.ok(pyReport.fixedCode.includes('timeout=10'), pyReport.fixedCode);
+  assert.ok(pyReport.fixedCode.includes('(uid,)'), pyReport.fixedCode);
+});
 
