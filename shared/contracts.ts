@@ -377,3 +377,57 @@ export interface BuildResult {
   verificationReport: FullAnalysisReport | null;
 }
 
+// --- Termux Tarzı İzole Çalışma Alanı ve Terminal Sözleşmeleri ---
+export const WorkspaceFileSchema = z.object({
+  path: z.string().min(1).max(160),
+  content: z.string().max(60_000),
+  language: z.string().max(40),
+  updatedAt: z.string(),
+});
+export type WorkspaceFile = z.infer<typeof WorkspaceFileSchema>;
+
+export const TerminalSessionSyncSchema = z.object({
+  sessionId: z.string().min(4).max(80).optional(),
+  activeEditorCode: z.string().max(60_000).optional(),
+  activeEditorLanguage: z.string().max(40).optional(),
+});
+
+export const TerminalExecRequestSchema = z.object({
+  sessionId: z.string().min(4).max(80),
+  command: z.string().min(1, 'Komut boş olamaz.').max(12_000, 'Komut çok uzun.'),
+  activeEditorCode: z.string().max(60_000).optional(),
+  activeEditorLanguage: z.string().max(40).optional(),
+});
+export type TerminalExecRequest = z.infer<typeof TerminalExecRequestSchema>;
+
+export const TerminalWriteFileSchema = z.object({
+  sessionId: z.string().min(4).max(80),
+  path: z.string().min(1).max(160),
+  content: z.string().max(60_000),
+});
+
+export interface TerminalExecResponse {
+  sessionId: string;
+  cwd: string;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  outputKind: 'text' | 'files' | 'analysis' | 'test' | 'fix' | 'build' | 'ast';
+  durationMs: number;
+  clearScreen?: boolean;
+  files: WorkspaceFile[];
+  analysisReport?: FullAnalysisReport | null;
+  buildResult?: BuildResult | null;
+  editorLoad?: {
+    path: string;
+    code: string;
+    language: string;
+    targetTab: 'analyze' | 'builder';
+  } | null;
+  previewHtml?: {
+    path: string;
+    html: string;
+  } | null;
+}
+
+

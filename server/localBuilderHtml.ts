@@ -692,27 +692,50 @@ export function buildCustomCrudAppHtml(opts: HtmlBuildOptions): string {
   const fieldDefs = fields.map((label, idx) => {
     const key = `f${idx}`;
     const lower = label.toLocaleLowerCase('tr-TR');
-    const inputType = /mail|posta/.test(lower)
+    const isStatus = /durum|statü|statu|aşama|asama/.test(lower);
+    const isPriority = /öncelik|oncelik|seviye|derece/.test(lower);
+    const inputType = isStatus
+      ? 'select'
+      : isPriority
+      ? 'select'
+      : /mail|posta/.test(lower)
       ? 'email'
       : /şifre|sifre|parola|password/.test(lower)
       ? 'password'
-      : /yaş|yas|fiyat|tutar|adet|miktar|stok|puan|sayı|sayi|numara/.test(lower)
+      : /yaş|yas|fiyat|tutar|adet|miktar|stok|puan|sayı|sayi|numara|sayfa|maaş|maas|kalori|süre|sure|km|mesafe|bakiye|ücret|ucret|kapasite/.test(lower)
       ? 'number'
-      : /tarih|date/.test(lower)
+      : /tarih|date|vade|randevu/.test(lower)
       ? 'date'
       : 'text';
-    return { key, label, inputType };
+    const options = isStatus
+      ? ['Aktif', 'Beklemede', 'Tamamlandı']
+      : isPriority
+      ? ['Normal', 'Yüksek', 'Düşük']
+      : [];
+    return { key, label, inputType, options };
   });
+
+  const firstNumField = fieldDefs.find((f) => f.inputType === 'number') ?? null;
+  const breakdownField =
+    fieldDefs.find((f) => f.inputType === 'select') ??
+    fieldDefs.find((f, i) => i > 0 && f.inputType === 'text') ??
+    null;
 
   const hasSearch = opts.features.has('search') || fields.length >= 2;
   const hasCsv = opts.features.has('exportCsv');
-  const hasJson = opts.features.has('exportJson') || hasCsv;
+  const hasJson = opts.features.has('exportJson') || hasCsv || true;
+  const showBreakdown = Boolean(breakdownField) || opts.features.has('stats');
 
   const inputsHtml = fieldDefs
-    .map(
-      (f) =>
-        `        <input id="${f.key}" type="${f.inputType}" placeholder="${escapeHtml(f.label)}" required />`
-    )
+    .map((f) => {
+      if (f.inputType === 'select') {
+        const optsHtml = f.options
+          .map((opt) => `<option value="${escapeHtml(opt)}">${escapeHtml(opt)}</option>`)
+          .join('');
+        return `        <select id="${f.key}" aria-label="${escapeHtml(f.label)}">${optsHtml}</select>`;
+      }
+      return `        <input id="${f.key}" type="${f.inputType}" ${f.inputType === 'number' ? 'step="any" ' : ''}placeholder="${escapeHtml(f.label)}" required />`;
+    })
     .join('\n');
 
   const headersHtml =
@@ -725,10 +748,12 @@ export function buildCustomCrudAppHtml(opts: HtmlBuildOptions): string {
 
   const body = `    <div class="card">
       <h1>${escapeHtml(opts.title)}</h1>
-      <p class="sub">Kayıt ekleme, düzenleme, sıralama, arama ve güvenli dışa aktarım destekli takip paneli.</p>
+      <p class="sub">Kayıt ekleme, düzenleme, sıralama, arama, özet metrikler ve CSV/JSON dışa aktarım paneli.</p>
       <div class="stats">
         <div class="stat"><div class="stat-label">Toplam Kayıt</div><div id="countTotal" class="stat-val">0</div></div>
         <div class="stat"><div class="stat-label">Alan Sayısı</div><div class="stat-val">${fieldDefs.length}</div></div>
+        ${firstNumField ? `<div class="stat"><div class="stat-label">Toplam (${escapeHtml(firstNumField.label)})</div><div id="numSumVal" class="stat-val">0</div></div>
+        <div class="stat"><div class="stat-label">Ortalama (${escapeHtml(firstNumField.label)})</div><div id="numAvgVal" class="stat-val">0</div></div>` : ''}
       </div>
       <form id="crudForm" class="grid">
 ${inputsHtml}
@@ -737,6 +762,13 @@ ${inputsHtml}
       </form>
       <div id="formMsg" class="msg"></div>
     </div>
+    ${showBreakdown && breakdownField ? `<div class="card">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px">
+        <strong>${escapeHtml(breakdownField.label)} Dağılımı</strong>
+        <span class="meta">Canlı özet</span>
+      </div>
+      <div id="breakdownBars" style="display:grid; gap:8px"></div>
+    </div>` : ''}
     <div class="card">
       <div class="row" style="justify-content:space-between">
         <strong>Kayıtlar</strong>
@@ -755,6 +787,8 @@ ${inputsHtml}
     </div>`;
 
   const script = `const FIELDS = ${JSON.stringify(fieldDefs)};
+const NUM_FIELD_KEY = ${JSON.stringify(firstNumField ? firstNumField.key : null)};
+const BREAKDOWN_KEY = ${JSON.stringify(showBreakdown && breakdownField ? breakdownField.key : null)};
 const STORAGE_KEY = "yerel_panel_${fieldDefs.map((f) => f.key).join('_')}_v1";
 let rows = [];
 let editingId = null;
@@ -778,14 +812,82 @@ function safeCsvCell(value) {
   return '"' + guarded.replace(/"/g, '""') + '"';
 }
 
+function renderBreakdown(list) {
+  if (!BREAKDOWN_KEY) return;
+  const host = document.getElementById("breakdownBars");
+  if (!host) return;
+  host.replaceChildren();
+  if (list.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "meta";
+    empty.textContent = "Dağılım grafiği için en az 1 kayıt ekleyin.";
+    host.appendChild(empty);
+    return;
+  }
+  const counts = {};
+  for (const r of list) {
+    const label = String(r[BREAKDOWN_KEY] || "Diğer");
+    if (label === "__proto__" || label === "constructor" || label === "prototype") continue;
+    counts[label] = (counts[label] || 0) + 1;
+  }
+  const entries = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 6);
+  const maxVal = Math.max(1, ...entries.map((e) => e[1]));
+  for (const [label, cnt] of entries) {
+    const row = document.createElement("div");
+    row.style.display = "grid";
+    row.style.gridTemplateColumns = "140px 1fr 48px";
+    row.style.alignItems = "center";
+    row.style.gap = "10px";
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "meta";
+    nameEl.textContent = label;
+
+    const track = document.createElement("div");
+    track.style.height = "8px";
+    track.style.borderRadius = "999px";
+    track.style.background = "var(--border)";
+    track.style.overflow = "hidden";
+
+    const fill = document.createElement("div");
+    fill.style.height = "100%";
+    fill.style.width = Math.round((cnt / maxVal) * 100) + "%";
+    fill.style.background = "var(--accent)";
+    track.appendChild(fill);
+
+    const numEl = document.createElement("span");
+    numEl.className = "meta";
+    numEl.style.textAlign = "right";
+    numEl.style.fontVariantNumeric = "tabular-nums";
+    numEl.textContent = String(cnt);
+
+    row.appendChild(nameEl);
+    row.appendChild(track);
+    row.appendChild(numEl);
+    host.appendChild(row);
+  }
+}
+
 function render() {
   document.getElementById("countTotal").textContent = String(rows.length);
+  if (NUM_FIELD_KEY) {
+    const nums = rows.map((r) => Number(r[NUM_FIELD_KEY])).filter((n) => Number.isFinite(n));
+    const sum = nums.reduce((a, b) => a + b, 0);
+    const avg = nums.length > 0 ? sum / nums.length : 0;
+    const sumEl = document.getElementById("numSumVal");
+    const avgEl = document.getElementById("numAvgVal");
+    if (sumEl) sumEl.textContent = sum.toLocaleString("tr-TR", { maximumFractionDigits: 2 });
+    if (avgEl) avgEl.textContent = avg.toLocaleString("tr-TR", { maximumFractionDigits: 2 });
+  }
+
   const searchEl = document.getElementById("searchInput");
   const q = searchEl ? searchEl.value.trim().toLocaleLowerCase("tr-TR") : "";
   const tbody = document.getElementById("tableBody");
   tbody.replaceChildren();
 
   let filtered = rows.filter((r) => !q || FIELDS.some((f) => String(r[f.key] || "").toLocaleLowerCase("tr-TR").includes(q)));
+  renderBreakdown(filtered);
+
   if (sortKey) {
     const field = FIELDS.find((f) => f.key === sortKey);
     filtered = filtered.slice().sort((a, b) => {

@@ -13,6 +13,7 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
+  Terminal,
   AlertTriangle,
 } from 'lucide-react';
 import type {
@@ -26,6 +27,7 @@ interface VoiceBuilderPanelProps {
   deepAvailable: boolean;
   defaultEngineMode: AnalysisEngineMode;
   onSendToAuditor: (code: string, language: string) => void;
+  onSendToTerminal?: (code: string, language: string, filename: string) => void;
 }
 
 interface SpeechRecognitionAlternativeLike {
@@ -105,6 +107,22 @@ const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
     label: 'Sepet + KDV + İndirim (JS)',
     prompt: 'JavaScript ile sepet hesaplama fonksiyonu yaz: %20 KDV, %15 indirim ve 750 TL üzeri ücretsiz kargo olsun.',
   },
+  {
+    label: 'Stok & Envanter (Web)',
+    prompt: 'Depo stok ve envanter takip paneli yap; alanları otomatik çıkar, arama ve CSV dışa aktarma olsun.',
+  },
+  {
+    label: 'LRU Cache (TypeScript)',
+    prompt: 'TypeScript ile O(1) çalışan kapasite sınırlı LRU Cache veri yapısı modülü yaz.',
+  },
+  {
+    label: 'Algoritma Paketi (Python)',
+    prompt: 'Python ile ikili arama, merge sort ve asal sayı üretici algoritmaları yaz.',
+  },
+  {
+    label: 'Kredi Ödeme Planı (JS)',
+    prompt: 'JavaScript ile aylık taksit, toplam faiz ve amortisman tablosu çıkaran kredi hesaplayıcı yaz.',
+  },
 ];
 
 const FOLLOWUP_SUGGESTIONS = [
@@ -130,6 +148,7 @@ export function VoiceBuilderPanel({
   deepAvailable,
   defaultEngineMode,
   onSendToAuditor,
+  onSendToTerminal,
 }: VoiceBuilderPanelProps) {
   const [prompt, setPrompt] = useState('');
   const [interimText, setInterimText] = useState('');
@@ -612,6 +631,16 @@ export function VoiceBuilderPanel({
                   <Download className="h-3.5 w-3.5" />
                   <span>{result.filename}</span>
                 </button>
+                {onSendToTerminal && (
+                  <button
+                    type="button"
+                    onClick={() => onSendToTerminal(result.code, result.language, result.filename)}
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-semibold text-[#111827] hover:bg-[#F8FAFC]"
+                  >
+                    <Terminal className="h-3.5 w-3.5 text-[#1D4ED8]" />
+                    <span>Terminale Aktar</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => onSendToAuditor(result.code, result.language)}

@@ -10,6 +10,9 @@ import {
   BuildRequestSchema,
   BuilderModelOutputSchema,
   ExecuteRequestSchema,
+  TerminalExecRequestSchema,
+  TerminalSessionSyncSchema,
+  TerminalWriteFileSchema,
   type BuildResult,
   type StreamEvent,
 } from './shared/contracts.ts';
@@ -29,6 +32,12 @@ import {
   executeInIsolatedSandbox,
   getSandboxCapabilities,
 } from './server/sandbox.ts';
+import {
+  executeTermuxCommand,
+  getOrCreateWorkspaceSession,
+  listSessionFiles,
+  writeWorkspaceFile,
+} from './server/termuxWorkspace.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -40,6 +49,7 @@ const analyzeLimiter = new SlidingWindowRateLimiter(12, 60_000);
 const buildLimiter = new SlidingWindowRateLimiter(20, 60_000);
 const executeLimiter = new SlidingWindowRateLimiter(30, 60_000);
 const askLimiter = new SlidingWindowRateLimiter(20, 60_000);
+const terminalLimiter = new SlidingWindowRateLimiter(60, 60_000);
 
 function clientKey(req: Request): string {
   const forwarded = req.headers['x-forwarded-for'];
@@ -448,6 +458,77 @@ Kurallar:
     } catch (err) {
       const status = err instanceof GeminiServiceError ? err.status : 500;
       const message = err instanceof Error ? err.message : 'Kod inşa edilirken beklenmeyen hata oluştu.';
+      res.status(status).json({ error: message });
+    }
+  }
+);
+
+app.post(
+  '/api/terminal/session',
+  (req, res, next) => enforceRateLimit(terminalLimiter, req, res, next),
+  (req: Request, res: Response) => {
+    const parsed = TerminalSessionSyncSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz oturum isteği.' });
+      return;
+    }
+    const session = getOrCreateWorkspaceSession({
+      sessionId: parsed.data.sessionId,
+      activeEditorCode: parsed.data.activeEditorCode,
+      activeEditorLanguage: parsed.data.activeEditorLanguage,
+    });
+    res.json({
+      sessionId: session.id,
+      cwd: session.cwd,
+      files: listSessionFiles(session),
+    });
+  }
+);
+
+app.post(
+  '/api/terminal/file',
+  (req, res, next) => enforceRateLimit(terminalLimiter, req, res, next),
+  (req: Request, res: Response) => {
+    const parsed = TerminalWriteFileSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz dosya yazma isteği.' });
+      return;
+    }
+    const session = getOrCreateWorkspaceSession({ sessionId: parsed.data.sessionId });
+    const written = writeWorkspaceFile(session, parsed.data.path, parsed.data.content);
+    if (!written.ok) {
+      res.status(400).json({ error: written.error });
+      return;
+    }
+    res.json({
+      sessionId: session.id,
+      cwd: session.cwd,
+      file: written.file,
+      files: listSessionFiles(session),
+    });
+  }
+);
+
+app.post(
+  '/api/terminal/exec',
+  (req, res, next) => enforceRateLimit(terminalLimiter, req, res, next),
+  async (req: Request, res: Response) => {
+    const parsed = TerminalExecRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz terminal komutu.' });
+      return;
+    }
+    try {
+      const result = await executeTermuxCommand({
+        sessionId: parsed.data.sessionId,
+        command: parsed.data.command,
+        activeEditorCode: parsed.data.activeEditorCode,
+        activeEditorLanguage: parsed.data.activeEditorLanguage,
+      });
+      res.json(result);
+    } catch (err) {
+      const status = err instanceof GeminiServiceError ? err.status : 500;
+      const message = err instanceof Error ? err.message : 'Terminal komutu çalıştırılamadı.';
       res.status(status).json({ error: message });
     }
   }

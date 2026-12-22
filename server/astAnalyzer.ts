@@ -1178,6 +1178,7 @@ function analyzeJsAst(
     NewExpression(node) {
       const n = node as unknown as GenericAstNode;
       const callee = n.callee as GenericAstNode | undefined;
+      const args = Array.isArray(n.arguments) ? (n.arguments as GenericAstNode[]) : [];
       if (callee?.type === 'Identifier' && callee.name === 'Function') {
         const line = n.loc?.start.line ?? 1;
         pushUnique({
@@ -1193,6 +1194,54 @@ function analyzeJsAst(
           confidence: 'high',
           isDeterministic: true,
         });
+      }
+      if (
+        callee?.type === 'Identifier' &&
+        callee.name === 'Promise' &&
+        args.length > 0 &&
+        (args[0].type === 'ArrowFunctionExpression' || args[0].type === 'FunctionExpression') &&
+        args[0].async === true
+      ) {
+        const line = n.loc?.start.line ?? 1;
+        pushUnique({
+          id: `a1-async-promise-exec-${line}`,
+          ruleId: 'async-promise-executor',
+          analyzer: 'acorn_ast',
+          title: '`new Promise(async ...)` yürütücü hatası',
+          severity: 'high',
+          category: 'bug',
+          line,
+          snippet: getLineSnippet(originalLines, line),
+          evidence: '`Promise` yapıcısına `async` yürütücü verilmiş; içindeki fırlatılan hatalar Promise tarafından yakalanmaz ve anti-pattern oluşturur.',
+          confidence: 'high',
+          isDeterministic: true,
+        });
+      }
+    },
+    UnaryExpression(node) {
+      const n = node as unknown as GenericAstNode;
+      const arg = n.argument as GenericAstNode | undefined;
+      if (n.operator === 'delete' && arg?.type === 'MemberExpression' && arg.computed === true) {
+        const prop = arg.property as GenericAstNode | undefined;
+        const isNumericIdx =
+          (prop?.type === 'Literal' && typeof prop.value === 'number') ||
+          (prop?.type === 'Identifier' && /^(i|j|k|idx|index|indeks|pos|sira|konum)$/i.test(String(prop.name ?? '')));
+        if (isNumericIdx) {
+          const line = n.loc?.start.line ?? 1;
+          pushUnique({
+            id: `a1-array-delete-${line}`,
+            ruleId: 'array-delete-operator',
+            analyzer: 'acorn_ast',
+            title: 'Dizi elemanı üzerinde `delete` operatörü kullanımı',
+            severity: 'medium',
+            category: 'bug',
+            line,
+            snippet: getLineSnippet(originalLines, line),
+            evidence: '`delete dizi[i]` dizi uzunluğunu küçültmez, geride `undefined` boşluğu bırakır; `.splice()` veya `.filter()` kullanılmalıdır.',
+            confidence: 'high',
+            isDeterministic: true,
+          });
+        }
       }
     },
     VariableDeclaration(node) {

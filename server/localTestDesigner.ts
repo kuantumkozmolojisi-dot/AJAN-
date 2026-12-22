@@ -191,7 +191,60 @@ assert.strictEqual(__ozet.length, 64, "SHA-256 hex çıktısı 64 karakter olmal
     }
   }
 
-  // 7) Genel smoke / sözdizimi + çalışma testi (her zaman en az 1 gerçek test olsun)
+  // 7) Genel amaçlı fonksiyon imza testi: bilinen şablonlar dışında kalan saf fonksiyonlar için otomatik normal + sınır testi üret
+  if (tests.length === 0 && sigs.length > 0) {
+    const inferJsArg = (param: string, isEdge: boolean): string => {
+      const p = param.toLowerCase();
+      if (/^(db|conn|client|req|res|next|app|el|dom|document|window|callback|cb|fn|islem)$/i.test(p)) return '__SKIP__';
+      if (/arr|dizi|liste|items|veriler|sayilar|numbers|nums/.test(p)) return isEdge ? '[]' : '[10, 20, 30]';
+      if (/mail|eposta|email/.test(p)) return isEdge ? '""' : '"ornek@alanadi.com"';
+      if (/sifre|parola|password/.test(p)) return isEdge ? '""' : '"Guclu123!"';
+      if (/tel|phone/.test(p)) return isEdge ? '""' : '"05551234567"';
+      if (/tarih|date|baslangic|bitis|dogum/.test(p)) return '"2026-01-15"';
+      if (/url|link/.test(p)) return '"https://example.com"';
+      if (/str|metin|text|kelime|csv|kod|anahtar|key|ad|name|sorgu|query/.test(p)) return isEdge ? '""' : '"ornek"';
+      if (/hedef|target/.test(p)) return '20';
+      if (/esik|limit|sinir|sayi|adet|fiyat|tutar|oran|gun|yas|anapara|faiz|vade|boyut|sayfa|n\b|a\b|b\b|x\b|y\b/.test(p)) {
+        return isEdge ? '0' : '10';
+      }
+      return isEdge ? 'null' : '10';
+    };
+
+    for (const sig of sigs.slice(0, 2)) {
+      if (sig.isAsync) continue;
+      if (/fetch|http|guvenliUrl/i.test(sig.name) && sig.params.some((p) => /secenek|opt/i.test(p))) continue;
+      const normalArgs = sig.params.map((p) => inferJsArg(p, false));
+      if (normalArgs.includes('__SKIP__')) continue;
+      const edgeArgs = sig.params.map((p) => inferJsArg(p, true));
+      tests.push({
+        id: `T${tests.length + 1}`,
+        name: `${sig.name} — otomatik normal girdi testi`,
+        kind: 'normal',
+        description: `${sig.name}(${sig.params.join(', ')}) fonksiyonunun tipik geçerli girdilerle hata vermeden anlamlı bir sonuç döndürdüğünü doğrular.`,
+        code: `const __autoRes = ${sig.name}(${normalArgs.join(', ')});
+assert.ok(__autoRes !== undefined, "${sig.name} tanımlı bir sonuç döndürmeli");
+if (typeof __autoRes === "number") assert.ok(!Number.isNaN(__autoRes), "${sig.name} NaN döndürmemeli");`,
+        expectedBehavior: 'Tanımlı ve NaN olmayan geçerli bir sonuç dönmeli.',
+      });
+      if (sig.params.length >= 1 && edgeArgs.join(',') !== normalArgs.join(',')) {
+        tests.push({
+          id: `T${tests.length + 1}`,
+          name: `${sig.name} — sınır girdi (boş/sıfır) kararlılık testi`,
+          kind: 'edge',
+          description: `${sig.name} fonksiyonunun boş/sıfır sınır girdilerinde yakalanmamış hata veya NaN üretmediğini test eder.`,
+          code: `try {
+  const __edgeRes = ${sig.name}(${edgeArgs.join(', ')});
+  if (typeof __edgeRes === "number") assert.ok(!Number.isNaN(__edgeRes), "Sınır girdide NaN dönmemeli");
+} catch (err) {
+  assert.ok(err instanceof Error, "Hata fırlatılacaksa kontrollü Error sınıfı olmalı");
+}`,
+          expectedBehavior: 'Çökmemeli; sayısal dönüyorsa NaN üretmemeli veya kontrollü doğrulama hatası fırlatmalı.',
+        });
+      }
+    }
+  }
+
+  // 8) Genel smoke / sözdizimi + çalışma testi (her zaman en az 1 gerçek test olsun)
   if (tests.length === 0) {
     tests.push({
       id: 'T1',
@@ -251,7 +304,53 @@ assert ${divFn.name}("abc") is None, "Geçersiz metin None döndürmeli"`,
     });
   }
 
-  // 3) Genel smoke test
+  // 3) Genel amaçlı Python fonksiyon imza testi
+  if (tests.length === 0 && sigs.length > 0) {
+    const inferPyArg = (param: string, isEdge: boolean): string => {
+      const p = param.toLowerCase();
+      if (/^(db|conn|req|yol|path|file|dosya)$/.test(p)) return '__SKIP__';
+      if (/dizi|liste|sayilar|items|kayitlar|urunler/.test(p)) return isEdge ? '[]' : '[10, 20, 30]';
+      if (/mail|eposta|email/.test(p)) return isEdge ? '""' : '"ornek@alanadi.com"';
+      if (/sifre|parola/.test(p)) return isEdge ? '""' : '"Guclu123!"';
+      if (/tarih|iso/.test(p)) return '"2026-01-15"';
+      if (/metin|str|csv|kod|sorgu|anahtar/.test(p)) return isEdge ? '""' : '"ornek"';
+      if (/hedef/.test(p)) return '20';
+      if (/esik|sinir|limit|sayi|adet|fiyat|tutar|oran|gun|anapara|faiz|vade|boyut|sayfa|n\b|x\b|y\b/.test(p)) {
+        return isEdge ? '0' : '10';
+      }
+      return isEdge ? '0' : '10';
+    };
+
+    for (const sig of sigs.slice(0, 2)) {
+      if (sig.name.startsWith('__') || sig.isAsync) continue;
+      const normalArgs = sig.params.map((p) => inferPyArg(p, false));
+      if (normalArgs.includes('__SKIP__')) continue;
+      tests.push({
+        id: `T${tests.length + 1}`,
+        name: `${sig.name} — otomatik Python çağrı testi`,
+        kind: 'normal',
+        description: `${sig.name}(${sig.params.join(', ')}) fonksiyonunun tipik girdilerle istisna fırlatmadan çalıştığını doğrular.`,
+        code: `__py_res = ${sig.name}(${normalArgs.join(', ')})
+assert __py_res is not None, "${sig.name} None döndürmemeli"`,
+        expectedBehavior: 'Fonksiyon hatasız çalışmalı ve None olmayan sonuç döndürmeli.',
+      });
+
+      const edgeArgs = sig.params.map((p) => inferPyArg(p, true));
+      if (!edgeArgs.includes('__SKIP__') && edgeArgs.join(', ') !== normalArgs.join(', ')) {
+        tests.push({
+          id: `T${tests.length + 1}`,
+          name: `${sig.name} — Python sınır durum (boş/sıfır) testi`,
+          kind: 'edge',
+          description: `${sig.name} fonksiyonunun boş dizi veya sıfır sınır girdilerinde çökmeden çalıştığını doğrular.`,
+          code: `__py_edge = ${sig.name}(${edgeArgs.join(', ')})
+assert __py_edge is not None or __py_edge == 0 or __py_edge == [] or __py_edge == ""`,
+          expectedBehavior: 'Sınır girdide işlenmeyen istisna oluşmamalı.',
+        });
+      }
+    }
+  }
+
+  // 4) Genel smoke test
   if (tests.length === 0) {
     tests.push({
       id: 'T1',

@@ -41,7 +41,36 @@ interface ParsedIntent {
   timerMinutes: number;
   extractedNumbers: string[];
   isModification: boolean;
+  rawPrompt: string;
+  thresholdValue: number | null;
 }
+
+interface DomainTemplate {
+  pattern: RegExp;
+  title: string;
+  fields: string[];
+}
+
+const DOMAIN_TEMPLATES: DomainTemplate[] = [
+  { pattern: /kitap|kütüphane|kutuphane|okuma|yazar|roman/i, title: 'Kitaplık Takip Paneli', fields: ['Kitap Adı', 'Yazar', 'Sayfa', 'Durum'] },
+  { pattern: /stok|envanter|depo|ürün|urun|barkod/i, title: 'Stok ve Envanter Paneli', fields: ['Ürün Adı', 'Kategori', 'Stok', 'Fiyat'] },
+  { pattern: /hasta|klinik|randevu|muayene|doktor|poliklinik/i, title: 'Hasta ve Randevu Takibi', fields: ['Hasta Adı', 'Bölüm', 'Tarih', 'Durum'] },
+  { pattern: /öğrenci|ogrenci|okul|ders|sınav|sinav|not\s*takip/i, title: 'Öğrenci Not ve Takip Paneli', fields: ['Öğrenci Adı', 'Ders', 'Puan', 'Tarih'] },
+  { pattern: /personel|çalışan|calisan|ik\b|insan kaynak|ekip|maaş|maas/i, title: 'Personel Yönetimi Paneli', fields: ['Ad Soyad', 'Departman', 'E-posta', 'Maaş'] },
+  { pattern: /araç|arac|filo|bakım|bakim|servis|plaka/i, title: 'Araç ve Filo Bakım Paneli', fields: ['Plaka', 'Model', 'Km', 'Durum'] },
+  { pattern: /restoran|sipariş|siparis|menü|menu|kafe|masa/i, title: 'Restoran Sipariş Paneli', fields: ['Sipariş', 'Masa', 'Tutar', 'Durum'] },
+  { pattern: /fatura|ödeme|odeme|alacak|tahsilat|veresiye/i, title: 'Fatura ve Ödeme Takip Paneli', fields: ['Firma', 'Tutar', 'Tarih', 'Durum'] },
+  { pattern: /müşteri|musteri|crm|satış|satis|teklif|bayi/i, title: 'Müşteri ve CRM Paneli', fields: ['Müşteri Adı', 'E-posta', 'Şehir', 'Durum'] },
+  { pattern: /spor|egzersiz|antrenman|fitness|gym|koşu|kosu/i, title: 'Antrenman Takip Paneli', fields: ['Egzersiz', 'Süre (dk)', 'Kalori', 'Tarih'] },
+  { pattern: /etkinlik|bilet|konser|seminer|konferans|organizasyon/i, title: 'Etkinlik ve Bilet Paneli', fields: ['Etkinlik', 'Tarih', 'Kapasite', 'Durum'] },
+  { pattern: /emlak|kiralık|kiralik|daire|konut|ilan/i, title: 'Emlak Portföy Paneli', fields: ['Başlık', 'İlçe', 'Fiyat', 'Durum'] },
+  { pattern: /kargo|teslimat|lojistik|gönderi|gonderi|kurye/i, title: 'Kargo ve Teslimat Takibi', fields: ['Takip No', 'Alıcı', 'Şehir', 'Durum'] },
+  { pattern: /destek|ticket|arıza|ariza|talep|şikayet|sikayet/i, title: 'Destek ve Talep Paneli', fields: ['Başlık', 'Kategori', 'Öncelik', 'Durum'] },
+  { pattern: /tarım|tarim|sera|sensör|sensor|cihaz|iot|sıcaklık|sicaklik/i, title: 'Sensör ve Cihaz İzleme Paneli', fields: ['Cihaz Adı', 'Konum', 'Ölçüm Değeri', 'Durum'] },
+  { pattern: /diyet|beslenme|kalori|öğün|ogun|yemek/i, title: 'Beslenme ve Kalori Günlüğü', fields: ['Öğün', 'Miktar', 'Kalori', 'Tarih'] },
+  { pattern: /abonelik|üyelik|uyelik|paket|lisans/i, title: 'Abonelik Takip Paneli', fields: ['Hizmet', 'Ücret', 'Vade', 'Durum'] },
+  { pattern: /demirbaş|demirbas|zimmet|ekipman|donanım|donanim/i, title: 'Demirbaş ve Zimmet Takibi', fields: ['Ekipman', 'Personel', 'Tarih', 'Durum'] },
+];
 
 function capitalizeTr(text: string): string {
   const clean = text.trim();
@@ -80,6 +109,13 @@ function detectIsModification(prompt: string, existingCode?: string): boolean {
   return modPattern.test(q) && !resetPattern.test(q.trim());
 }
 
+function inferDomainTemplate(prompt: string): DomainTemplate | null {
+  for (const tpl of DOMAIN_TEMPLATES) {
+    if (tpl.pattern.test(prompt)) return tpl;
+  }
+  return null;
+}
+
 function extractEntities(prompt: string): string[] {
   const results: string[] = [];
 
@@ -103,6 +139,14 @@ function extractEntities(prompt: string): string[] {
         .map((s) => s.trim())
         .filter((s) => s.length >= 2 && s.length <= 24 && !/^(uygulama|panel|form|tablo|sistem|ekran|sayfa)$/i.test(s));
       cleaned.forEach((it) => results.push(capitalizeTr(it)));
+    }
+  }
+
+  // Kalıp 3: Alan adı belirtilmemişse etki alanı sözlüğünden otomatik çıkar
+  if (results.length === 0) {
+    const inferred = inferDomainTemplate(prompt);
+    if (inferred) {
+      return inferred.fields.slice();
     }
   }
 
@@ -132,6 +176,12 @@ function extractTitle(prompt: string, archetype: string): string {
     'auth-utils': 'Güvenli Parola ve Oturum Modülü',
     'csv-json': 'CSV ve JSON Dönüştürücü',
     'express-api': 'REST API Sunucu Modülü',
+    'algorithms': 'Algoritma ve Arama Modülü',
+    'data-structures': 'Veri Yapıları (LRU Cache / Heap)',
+    'http-client': 'Güvenli HTTP İstemcisi (SSRF Korumalı)',
+    'state-machine': 'Durum Makinesi (İş Akışı Motoru)',
+    'finance-calc': 'Finans ve Kredi Hesaplayıcı',
+    'custom-function': 'Özel Amaçlı İşlem Modülü',
     'crud-manager': 'Kayıt Yönetimi Sınıfı',
     'sql-schema': 'Veritabanı Şema ve Sorguları',
   };
@@ -146,6 +196,9 @@ function extractTitle(prompt: string, archetype: string): string {
       return `${capitalizeTr(raw)} Paneli`;
     }
   }
+
+  const domain = inferDomainTemplate(prompt);
+  if (domain && archetype === 'custom-crud-app') return domain.title;
 
   if (/pomodoro/i.test(q)) return 'Pomodoro Zamanlayıcı';
   if (/kronometre/i.test(q)) return 'Kronometre';
@@ -218,6 +271,13 @@ export function parsePromptIntent(
     extractedNumbers.push(`Süre: ${timerMinutes} dk`);
   }
 
+  let thresholdValue: number | null = null;
+  const thresholdMatch = q.match(/(?:eşik|esik|limit|sınır|sinir|altında|altinda|üzerinde|uzerinde)\s*[:=]?\s*(-?\d+(?:[.,]\d+)?)/i);
+  if (thresholdMatch) {
+    thresholdValue = Number(thresholdMatch[1].replace(',', '.'));
+    extractedNumbers.push(`Eşik değeri: ${thresholdValue}`);
+  }
+
   // Dil tespiti
   let language: BuiltLanguage;
   if (targetLanguage !== 'auto') {
@@ -238,7 +298,7 @@ export function parsePromptIntent(
     language = 'TypeScript';
   } else if (
     /\bhtml\b|\bweb\b|arayüz|arayuz|ekran|sayfa|uygulama|panel|buton|form|hesap makinesi|pomodoro|zamanlayıcı|zamanlayici|kronometre|bütçe|butce|gelir|gider|not defteri|yapılacak|yapilacak|todo|görev|gorev|kanban|quiz|sınav|sinav|test uygulama|dönüştürücü|donusturucu|birim çevirici|kur çevirici/i.test(q) &&
-    !/\b(api|express|endpoint|sunucu|backend|sınıf|sinif|algoritma|fonksiyon|csv.*json|json.*csv|hash|scrypt|pbkdf2)\b/i.test(q)
+    !/\b(api|express|endpoint|sunucu|backend|sınıf|sinif|algoritma|fonksiyon|csv.*json|json.*csv|hash|scrypt|pbkdf2|lru|heap|state\s*machine|durum makinesi|binary\s*search)\b/i.test(q)
   ) {
     language = 'HTML';
   } else {
@@ -263,14 +323,20 @@ export function parsePromptIntent(
   } else {
     if (/parola\s*hash|şifre\s*hash|auth|scrypt|pbkdf2|kimlik doğrulama|token üret|token uret/i.test(q)) archetype = 'auth-utils';
     else if (/\bcsv\b.*\bjson\b|\bjson\b.*\bcsv\b|\bcsv\b\s*(dönüştür|donustur|ayrıştır|ayristir|parse)/i.test(q)) archetype = 'csv-json';
+    else if (/lru\s*cache|öncelik kuyruğu|oncelik kuyrugu|min\s*heap|yığın|yigin|stack|kuyruk|queue|veri yapısı|veri yapisi|event\s*emitter/i.test(q)) archetype = 'data-structures';
+    else if (/algoritma|ikili arama|binary\s*search|merge\s*sort|quick\s*sort|sıralama algorit|sirala|asal\s*sayı|asal\s*sayi|fibonacci|bfs|dfs|en kısa yol|en kisa yol/i.test(q)) archetype = 'algorithms';
+    else if (/durum makinesi|state\s*machine|iş akışı|is akisi|workflow|geçiş kural|gecis kural|onay akış/i.test(q)) archetype = 'state-machine';
+    else if (/http\s*istemci|http\s*client|fetch\s*retry|api\s*istemci|ssrf|backoff/i.test(q)) archetype = 'http-client';
+    else if (/kredi|taksit|bileşik faiz|bilesik faiz|faiz hesap|kar.?zarar|net.?brüt|net.?brut|amortisman/i.test(q)) archetype = 'finance-calc';
     else if (/pipeline|grupla|group\s*by|tekilleştir|tekillestir|sayfala|pagination|unique/i.test(q)) archetype = 'data-pipeline';
     else if (/tarih|iş günü|is gunu|yaş hesapla|yas hesapla|gün fark|gun fark|hafta sonu|date/i.test(q)) archetype = 'date-utils';
-    else if (/sepet|kdv|fiyat|indirim|kargo|fatura|faiz/i.test(q)) archetype = 'cart-pricing';
+    else if (/sepet|kdv|fiyat|indirim|kargo|fatura/i.test(q)) archetype = 'cart-pricing';
     else if (/doğrula|dogrula|validat|e-posta|email|şifre|sifre|parola|tc\s*kimlik|iban|telefon/i.test(q)) archetype = 'validator';
     else if (/istatistik|ortalama|medyan|standart sapma|özet|ozet/i.test(q)) archetype = 'stats-utils';
     else if (/metin|kelime|slug|palindrom|ters|maskele|string/i.test(q)) archetype = 'text-utils';
-    else if (/retry|timeout|debounce|throttle|rate.?limit|cache|lru|asenkron|async/i.test(q)) archetype = 'async-utils';
+    else if (/retry|timeout|debounce|throttle|rate.?limit|cache|asenkron|async/i.test(q)) archetype = 'async-utils';
     else if (/express|rest\s*api|endpoint|sunucu|route|backend/i.test(q) && language !== 'Python') archetype = 'express-api';
+    else if (/fonksiyon|hesapla|analiz|dönüştür|donustur|filtre|uyarı|uyari|skor|puan|kontrol/i.test(q) && !/yönetici|yonetici|crud|sınıf|sinif|ekle.*sil/i.test(q)) archetype = 'custom-function';
     else archetype = 'crud-manager';
   }
 
@@ -292,6 +358,8 @@ export function parsePromptIntent(
     timerMinutes,
     extractedNumbers,
     isModification,
+    rawPrompt: prompt,
+    thresholdValue,
   };
 }
 
@@ -823,6 +891,329 @@ console.log(jsonToCsv(ornek));`;
     };
   }
 
+  if (intent.archetype === 'algorithms') {
+    const code = `${isTs ? 'export ' : ''}function ikiliAra(siraliDizi${isTs ? ': number[]' : ''}, hedef${isTs ? ': number' : ''})${isTs ? ': number' : ''} {
+  let sol = 0;
+  let sag = siraliDizi.length - 1;
+  while (sol <= sag) {
+    const orta = sol + Math.floor((sag - sol) / 2);
+    if (siraliDizi[orta] === hedef) return orta;
+    if (siraliDizi[orta] < hedef) sol = orta + 1;
+    else sag = orta - 1;
+  }
+  return -1;
+}
+
+${isTs ? 'export ' : ''}function mergeSort(dizi${isTs ? ': number[]' : ''})${isTs ? ': number[]' : ''} {
+  if (dizi.length <= 1) return [...dizi];
+  const orta = Math.floor(dizi.length / 2);
+  const sol = mergeSort(dizi.slice(0, orta));
+  const sag = mergeSort(dizi.slice(orta));
+  const sonuc${isTs ? ': number[]' : ''} = [];
+  let i = 0;
+  let j = 0;
+  while (i < sol.length && j < sag.length) {
+    if (sol[i] <= sag[j]) sonuc.push(sol[i++]);
+    else sonuc.push(sag[j++]);
+  }
+  return sonuc.concat(sol.slice(i), sag.slice(j));
+}
+
+${isTs ? 'export ' : ''}function asalSayilar(ustSinir${isTs ? ': number' : ''})${isTs ? ': number[]' : ''} {
+  const limit = Math.floor(ustSinir);
+  if (limit < 2) return [];
+  const asalMi = new Array${isTs ? '<boolean>' : ''}(limit + 1).fill(true);
+  asalMi[0] = false;
+  asalMi[1] = false;
+  for (let p = 2; p * p <= limit; p++) {
+    if (!asalMi[p]) continue;
+    for (let k = p * p; k <= limit; k += p) {
+      asalMi[k] = false;
+    }
+  }
+  const sonuc${isTs ? ': number[]' : ''} = [];
+  for (let i = 2; i <= limit; i++) {
+    if (asalMi[i]) sonuc.push(i);
+  }
+  return sonuc;
+}
+
+const sirali = mergeSort([34, 7, 23, 32, 5, 62]);
+console.log({
+  sirali,
+  hedefIndeks: ikiliAra(sirali, 23),
+  asallar: asalSayilar(30),
+});`;
+    return {
+      code,
+      usageHint: 'O(n log n) Merge Sort, O(log n) Binary Search ve Eratosthenes Asal Eleği algoritmaları.',
+    };
+  }
+
+  if (intent.archetype === 'data-structures') {
+    const code = `${isTs ? 'export ' : ''}class LRUCache${isTs ? '<K, V>' : ''} {
+  ${isTs ? 'private readonly capacity: number;\n  private readonly store = new Map<K, V>();' : ''}
+
+  constructor(capacity${isTs ? ': number' : ''} = 100) {
+    if (!Number.isInteger(capacity) || capacity <= 0) {
+      throw new RangeError("Kapasite pozitif bir tam sayı olmalıdır.");
+    }
+    this.capacity = capacity;
+    ${isTs ? '' : 'this.store = new Map();'}
+  }
+
+  get(key${isTs ? ': K' : ''})${isTs ? ': V | undefined' : ''} {
+    if (!this.store.has(key)) return undefined;
+    const value = this.store.get(key)${isTs ? ' as V' : ''};
+    this.store.delete(key);
+    this.store.set(key, value);
+    return value;
+  }
+
+  put(key${isTs ? ': K' : ''}, value${isTs ? ': V' : ''})${isTs ? ': void' : ''} {
+    if (this.store.has(key)) {
+      this.store.delete(key);
+    } else if (this.store.size >= this.capacity) {
+      const oldestKey = this.store.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.store.delete(oldestKey);
+      }
+    }
+    this.store.set(key, value);
+  }
+
+  keys()${isTs ? ': K[]' : ''} {
+    return Array.from(this.store.keys());
+  }
+}
+
+const cache = new LRUCache${isTs ? '<string, number>' : ''}(2);
+cache.put("a", 1);
+cache.put("b", 2);
+cache.get("a");
+cache.put("c", 3);
+console.log("LRU anahtarlar (b çıkarılmış olmalı):", cache.keys());`;
+    return {
+      code,
+      usageHint: 'Map sıralama garantisiyle O(1) get/put çalışan bellek sınırlı LRU Cache veri yapısı.',
+    };
+  }
+
+  if (intent.archetype === 'http-client') {
+    const code = `${isTs ? 'export ' : ''}function guvenliUrlMi(rawUrl${isTs ? ': string' : ''})${isTs ? ': boolean' : ''} {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "0.0.0.0" ||
+      host === "::1" ||
+      host.startsWith("10.") ||
+      host.startsWith("192.168.") ||
+      host.startsWith("169.254.")
+    ) {
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn("Geçersiz URL:", err);
+    return false;
+  }
+}
+
+${isTs ? 'export ' : ''}async function guvenliFetch(
+  url${isTs ? ': string' : ''},
+  secenekler${isTs ? ': { timeoutMs?: number; maxRetries?: number }' : ''} = {}
+)${isTs ? ': Promise<unknown>' : ''} {
+  if (!guvenliUrlMi(url)) {
+    throw new Error("SSRF koruması: yerel veya geçersiz URL engellendi.");
+  }
+  const timeoutMs = secenekler.timeoutMs ?? 4000;
+  const maxRetries = Math.max(1, secenekler.maxRetries ?? 3);
+
+  let sonHata${isTs ? ': unknown' : ''} = null;
+  for (let deneme = 1; deneme <= maxRetries; deneme++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetch(url, { signal: controller.signal });
+      if (!resp.ok) {
+        throw new Error("HTTP " + resp.status);
+      }
+      return await resp.json();
+    } catch (err) {
+      sonHata = err;
+      if (deneme < maxRetries) {
+        await new Promise((r) => setTimeout(r, 150 * deneme));
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw sonHata;
+}
+
+console.log({
+  publicUrl: guvenliUrlMi("https://api.example.com/v1/items"),
+  ssrfBlocked: guvenliUrlMi("http://127.0.0.1:8080/admin"),
+});`;
+    return {
+      code,
+      usageHint: 'SSRF adres engelleme, AbortController zaman aşımı ve üstel geri çekilmeli güvenli HTTP istemcisi.',
+    };
+  }
+
+  if (intent.archetype === 'state-machine') {
+    const code = `${isTs ? 'export type SiparisDurum = "taslak" | "onay_bekliyor" | "onaylandi" | "kargoda" | "teslim" | "iptal";\n\nexport ' : ''}const GECIS_KURALLARI${isTs ? ': Record<SiparisDurum, SiparisDurum[]>' : ''} = {
+  taslak: ["onay_bekliyor", "iptal"],
+  onay_bekliyor: ["onaylandi", "iptal"],
+  onaylandi: ["kargoda", "iptal"],
+  kargoda: ["teslim"],
+  teslim: [],
+  iptal: [],
+};
+
+${isTs ? 'export ' : ''}class DurumMakinesi {
+  ${isTs ? 'private durum: SiparisDurum;\n  private gecmis: Array<{ onceki: SiparisDurum; yeni: SiparisDurum; neden: string }> = [];' : ''}
+
+  constructor(baslangic${isTs ? ': SiparisDurum' : ''} = "taslak") {
+    this.durum = baslangic;
+    ${isTs ? '' : 'this.gecmis = [];'}
+  }
+
+  gecisYap(hedef${isTs ? ': SiparisDurum' : ''}, neden${isTs ? ': string' : ''} = "")${isTs ? ': SiparisDurum' : ''} {
+    const izinli = GECIS_KURALLARI[this.durum] ?? [];
+    if (!izinli.includes(hedef)) {
+      throw new Error("Geçersiz durum geçişi: " + this.durum + " -> " + hedef);
+    }
+    this.gecmis.push({ onceki: this.durum, yeni: hedef, neden });
+    this.durum = hedef;
+    return this.durum;
+  }
+
+  ozet() {
+    return { guncelDurum: this.durum, gecmis: [...this.gecmis] };
+  }
+}
+
+const akis = new DurumMakinesi("taslak");
+akis.gecisYap("onay_bekliyor", "Müşteri siparişi gönderdi");
+akis.gecisYap("onaylandi", "Ödeme doğrulandı");
+console.log(akis.ozet());`;
+    return {
+      code,
+      usageHint: 'Geçiş matrisi doğrulamalı ve denetim geçmişi tutan deterministik durum makinesi.',
+    };
+  }
+
+  if (intent.archetype === 'finance-calc') {
+    const code = `${isTs ? 'export interface TaksitSatiri {\n  ay: number;\n  taksit: number;\n  anaPara: number;\n  faiz: number;\n  kalanBakiye: number;\n}\n\nexport ' : ''}function krediOdemePlani(
+  anapara${isTs ? ': number' : ''},
+  aylikFaizYuzde${isTs ? ': number' : ''},
+  vadeAy${isTs ? ': number' : ''}
+)${isTs ? ': { aylikTaksit: number; toplamOdeme: number; plan: TaksitSatiri[] }' : ''} {
+  if (!Number.isFinite(anapara) || anapara <= 0 || !Number.isInteger(vadeAy) || vadeAy <= 0) {
+    throw new RangeError("Anapara ve vade pozitif olmalıdır.");
+  }
+  const r = Math.max(0, aylikFaizYuzde) / 100;
+  const aylikTaksit = r === 0
+    ? anapara / vadeAy
+    : (anapara * (r * (1 + r) ** vadeAy)) / ((1 + r) ** vadeAy - 1);
+
+  let kalan = anapara;
+  const plan${isTs ? ': TaksitSatiri[]' : ''} = [];
+  for (let ay = 1; ay <= vadeAy; ay++) {
+    const faiz = kalan * r;
+    const anaParaOdeme = Math.min(kalan, aylikTaksit - faiz);
+    kalan = Math.max(0, kalan - anaParaOdeme);
+    plan.push({
+      ay,
+      taksit: Number(aylikTaksit.toFixed(2)),
+      anaPara: Number(anaParaOdeme.toFixed(2)),
+      faiz: Number(faiz.toFixed(2)),
+      kalanBakiye: Number(kalan.toFixed(2)),
+    });
+  }
+
+  return {
+    aylikTaksit: Number(aylikTaksit.toFixed(2)),
+    toplamOdeme: Number((aylikTaksit * vadeAy).toFixed(2)),
+    plan,
+  };
+}
+
+const sonuc = krediOdemePlani(100000, 3.2, 6);
+console.log({ aylikTaksit: sonuc.aylikTaksit, toplamOdeme: sonuc.toplamOdeme, ilkAy: sonuc.plan[0] });`;
+    return {
+      code,
+      usageHint: 'Sıfır faiz korumalı annüite formülü ile aylık taksit ve kalan bakiye tablosu üreten finans modülü.',
+    };
+  }
+
+  if (intent.archetype === 'custom-function') {
+    const esik = intent.thresholdValue ?? 50;
+    const fnName = toCamel(
+      intent.rawPrompt
+        .replace(/^(?:javascript|typescript|python|js|ts)\s+ile\s+/i, '')
+        .split(/\s+/)
+        .slice(0, 3)
+        .join('_')
+    ) || 'islemHesapla';
+    const fields = intent.entities.length > 0 ? intent.entities.map(toCamel) : ['deger'];
+    const code = `/**
+ * İstek özeti: ${intent.rawPrompt.replace(/\*\//g, '').slice(0, 140)}
+ */
+${isTs ? 'export interface DegerlendirmeSonucu {\n  toplam: number;\n  ortalama: number;\n  min: number;\n  max: number;\n  esikAsimiVar: boolean;\n  gecerliAdet: number;\n  uyarilar: string[];\n}\n\nexport ' : ''}function ${fnName}(
+  veriler${isTs ? ': Array<number | Record<string, unknown>>' : ''},
+  esikDegeri${isTs ? ': number' : ''} = ${esik}
+)${isTs ? ': DegerlendirmeSonucu' : ''} {
+  if (!Array.isArray(veriler)) {
+    throw new TypeError("Veri girişi bir dizi olmalıdır.");
+  }
+
+  const sayilar${isTs ? ': number[]' : ''} = [];
+  for (const oge of veriler) {
+    if (typeof oge === "number" && Number.isFinite(oge)) {
+      sayilar.push(oge);
+    } else if (oge && typeof oge === "object") {
+      const aday = Number((oge${isTs ? ' as Record<string, unknown>' : ''})["${fields[0]}"] ?? (oge${isTs ? ' as Record<string, unknown>' : ''})["deger"] ?? (oge${isTs ? ' as Record<string, unknown>' : ''})["tutar"]);
+      if (Number.isFinite(aday)) sayilar.push(aday);
+    }
+  }
+
+  if (sayilar.length === 0) {
+    return { toplam: 0, ortalama: 0, min: 0, max: 0, esikAsimiVar: false, gecerliAdet: 0, uyarilar: ["Geçerli sayısal veri bulunamadı."] };
+  }
+
+  const toplam = sayilar.reduce((acc, n) => acc + n, 0);
+  const ortalama = toplam / sayilar.length;
+  const min = Math.min(...sayilar);
+  const max = Math.max(...sayilar);
+  const uyarilar${isTs ? ': string[]' : ''} = [];
+  if (max > esikDegeri) {
+    uyarilar.push("Maksimum değer (" + max + ") eşik değerini (" + esikDegeri + ") aştı.");
+  }
+
+  return {
+    toplam: Number(toplam.toFixed(2)),
+    ortalama: Number(ortalama.toFixed(2)),
+    min,
+    max,
+    esikAsimiVar: uyarilar.length > 0,
+    gecerliAdet: sayilar.length,
+    uyarilar,
+  };
+}
+
+console.log(${fnName}([24, 38, ${esik + 12}, 19], ${esik}));`;
+    return {
+      code,
+      usageHint: `İsteğinizden çıkarılan eşik (${esik}) ve alanlarla güvenli sayısal/nesne değerlendirme fonksiyonu oluşturuldu.`,
+    };
+  }
+
   // Varsayılan: CRUD Yönetici Sınıfı
   const fields = intent.entities.length > 0 ? intent.entities : ['Ad', 'Kategori'];
   const keys = fields.map(toCamel);
@@ -1114,6 +1505,214 @@ if __name__ == "__main__":
     print(json_cikti)
     print(json_to_csv(json.loads(json_cikti)))`,
       usageHint: 'Standart csv ve json modülleriyle CSV formül enjeksiyonu korumalı dönüştürücü (Python).',
+    };
+  }
+
+  if (intent.archetype === 'algorithms') {
+    return {
+      code: `from typing import List
+
+
+def ikili_ara(sirali_dizi: List[int], hedef: int) -> int:
+    sol, sag = 0, len(sirali_dizi) - 1
+    while sol <= sag:
+        orta = sol + (sag - sol) // 2
+        if sirali_dizi[orta] == hedef:
+            return orta
+        if sirali_dizi[orta] < hedef:
+            sol = orta + 1
+        else:
+            sag = orta - 1
+    return -1
+
+
+def merge_sort(dizi: List[int]) -> List[int]:
+    if len(dizi) <= 1:
+        return list(dizi)
+    orta = len(dizi) // 2
+    sol = merge_sort(dizi[:orta])
+    sag = merge_sort(dizi[orta:])
+    sonuc: List[int] = []
+    i = j = 0
+    while i < len(sol) and j < len(sag):
+        if sol[i] <= sag[j]:
+            sonuc.append(sol[i])
+            i += 1
+        else:
+            sonuc.append(sag[j])
+            j += 1
+    sonuc.extend(sol[i:])
+    sonuc.extend(sag[j:])
+    return sonuc
+
+
+def asal_sayilar(ust_sinir: int) -> List[int]:
+    if ust_sinir < 2:
+        return []
+    asal_mi = [True] * (ust_sinir + 1)
+    asal_mi[0] = asal_mi[1] = False
+    p = 2
+    while p * p <= ust_sinir:
+        if asal_mi[p]:
+            for k in range(p * p, ust_sinir + 1, p):
+                asal_mi[k] = False
+        p += 1
+    return [i for i, ok in enumerate(asal_mi) if ok]
+
+
+if __name__ == "__main__":
+    sirali = merge_sort([34, 7, 23, 32, 5, 62])
+    print({"sirali": sirali, "indeks": ikili_ara(sirali, 23), "asallar": asal_sayilar(30)})`,
+      usageHint: 'Merge Sort, İkili Arama (Binary Search) ve Asal Eleği algoritmaları (Python).',
+    };
+  }
+
+  if (intent.archetype === 'data-structures') {
+    return {
+      code: `from collections import OrderedDict
+from typing import Generic, List, Optional, TypeVar
+
+K = TypeVar("K")
+V = TypeVar("V")
+
+
+class LRUCache(Generic[K, V]):
+    def __init__(self, capacity: int = 100) -> None:
+        if capacity <= 0:
+            raise ValueError("Kapasite pozitif bir tam sayı olmalıdır.")
+        self._capacity = capacity
+        self._store: OrderedDict[K, V] = OrderedDict()
+
+    def get(self, key: K) -> Optional[V]:
+        if key not in self._store:
+            return None
+        self._store.move_to_end(key)
+        return self._store[key]
+
+    def put(self, key: K, value: V) -> None:
+        if key in self._store:
+            self._store.move_to_end(key)
+        self._store[key] = value
+        if len(self._store) > self._capacity:
+            self._store.popitem(last=False)
+
+    def keys(self) -> List[K]:
+        return list(self._store.keys())
+
+
+if __name__ == "__main__":
+    cache: LRUCache[str, int] = LRUCache(2)
+    cache.put("a", 1)
+    cache.put("b", 2)
+    cache.get("a")
+    cache.put("c", 3)
+    print("LRU anahtarlar:", cache.keys())`,
+      usageHint: 'OrderedDict ile O(1) çalışan LRU Cache veri yapısı (Python).',
+    };
+  }
+
+  if (intent.archetype === 'state-machine') {
+    return {
+      code: `from typing import Dict, List
+
+
+GECISLER: Dict[str, List[str]] = {
+    "taslak": ["onay_bekliyor", "iptal"],
+    "onay_bekliyor": ["onaylandi", "iptal"],
+    "onaylandi": ["kargoda", "iptal"],
+    "kargoda": ["teslim"],
+    "teslim": [],
+    "iptal": [],
+}
+
+
+class DurumMakinesi:
+    def __init__(self, baslangic: str = "taslak") -> None:
+        self.durum = baslangic
+        self.gecmis: List[Dict[str, str]] = []
+
+    def gecis_yap(self, hedef: str, neden: str = "") -> str:
+        izinli = GECISLER.get(self.durum, [])
+        if hedef not in izinli:
+            raise ValueError(f"Geçersiz durum geçişi: {self.durum} -> {hedef}")
+        self.gecmis.append({"onceki": self.durum, "yeni": hedef, "neden": neden})
+        self.durum = hedef
+        return self.durum
+
+
+if __name__ == "__main__":
+    makine = DurumMakinesi()
+    makine.gecis_yap("onay_bekliyor", "Talep gönderildi")
+    makine.gecis_yap("onaylandi", "Onaylandı")
+    print({"durum": makine.durum, "gecmis": makine.gecmis})`,
+      usageHint: 'Geçiş kurallı ve denetim geçmişli durum makinesi (Python).',
+    };
+  }
+
+  if (intent.archetype === 'finance-calc') {
+    return {
+      code: `from typing import Dict, List
+
+
+def kredi_odeme_plani(anapara: float, aylik_faiz_yuzde: float, vade_ay: int) -> Dict[str, object]:
+    if anapara <= 0 or vade_ay <= 0:
+        raise ValueError("Anapara ve vade pozitif olmalıdır.")
+    r = max(0.0, aylik_faiz_yuzde) / 100.0
+    taksit = anapara / vade_ay if r == 0 else (anapara * (r * (1 + r) ** vade_ay)) / ((1 + r) ** vade_ay - 1)
+    kalan = anapara
+    plan: List[Dict[str, float]] = []
+    for ay in range(1, vade_ay + 1):
+        faiz = kalan * r
+        ana_odeme = min(kalan, taksit - faiz)
+        kalan = max(0.0, kalan - ana_odeme)
+        plan.append({
+            "ay": ay,
+            "taksit": round(taksit, 2),
+            "ana_para": round(ana_odeme, 2),
+            "faiz": round(faiz, 2),
+            "kalan_bakiye": round(kalan, 2),
+        })
+    return {"aylik_taksit": round(taksit, 2), "toplam_odeme": round(taksit * vade_ay, 2), "plan": plan}
+
+
+if __name__ == "__main__":
+    sonuc = kredi_odeme_plani(100000, 3.2, 6)
+    print({"aylik_taksit": sonuc["aylik_taksit"], "toplam_odeme": sonuc["toplam_odeme"]})`,
+      usageHint: 'Kredi taksit ve amortisman planı hesaplayıcı (Python).',
+    };
+  }
+
+  if (intent.archetype === 'custom-function') {
+    const esik = intent.thresholdValue ?? 50;
+    const fnName = toSafeIdentifier(
+      intent.rawPrompt.replace(/^(?:python|py)\s+ile\s+/i, '').split(/\s+/).slice(0, 3).join('_'),
+      'islem_hesapla'
+    );
+    return {
+      code: `from typing import Dict, List
+
+
+def ${fnName}(sayilar: List[float], esik_degeri: float = ${esik}) -> Dict[str, object]:
+    gecerli = [float(x) for x in sayilar if isinstance(x, (int, float))]
+    if not gecerli:
+        return {"toplam": 0.0, "ortalama": 0.0, "esik_asimi": False, "uyarilar": ["Geçerli veri yok."]}
+    toplam = sum(gecerli)
+    ortalama = toplam / len(gecerli)
+    maks = max(gecerli)
+    uyarilar = [f"Maksimum değer ({maks}) eşik değerini ({esik_degeri}) aştı."] if maks > esik_degeri else []
+    return {
+        "toplam": round(toplam, 2),
+        "ortalama": round(ortalama, 2),
+        "min": min(gecerli),
+        "max": maks,
+        "esik_asimi": len(uyarilar) > 0,
+        "uyarilar": uyarilar,
+    }
+
+
+if __name__ == "__main__":
+    print(${fnName}([24, 38, ${esik + 12}, 19], ${esik}))`,
+      usageHint: `İsteğinizden çıkarılan eşik (${esik}) ve kurallarla özel Python hesaplama modülü.`,
     };
   }
 

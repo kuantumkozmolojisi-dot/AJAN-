@@ -239,6 +239,16 @@ const RULE_KNOWLEDGE: Record<string, RuleKnowledge> = {
     impact: 'Toplam zaman karmaşıklığı O(n²) olur; büyük veri kümelerinde (10.000+ eleman) uygulama belirgin şekilde yavaşlar veya donar.',
     fixHint: 'Döngü öncesinde arama listesini `new Set(liste)` veya `new Map(...)` yapısına çevirerek O(1) arama elde edin.',
   },
+  'async-promise-executor': {
+    rootCause: '`new Promise(async (resolve, reject) => ...)` yapısında yürütücü fonksiyonun kendisi `async` işaretlenmiş.',
+    impact: 'Yürütücü içinde fırlatılan veya `await` sonrası reddedilen hatalar dış `Promise` zincirine geçmez ve sessiz/yakalanmamış redde yol açar.',
+    fixHint: 'Gereksiz `new Promise` sarmalayıcısını kaldırıp doğrudan `async function` kullanın veya hatayı `try/catch` ile `reject` edin.',
+  },
+  'array-delete-operator': {
+    rootCause: 'Dizi indeksi üzerinde `delete dizi[i]` çalıştırılmış.',
+    impact: 'Dizi uzunluğu (`.length`) değişmez; silinen indeks `empty`/`undefined` boşluğuna dönüşerek döngü ve hesaplamaları bozar.',
+    fixHint: 'Eleman çıkarmak için `dizi.splice(i, 1)` veya immutabilite için `dizi.filter(...)` kullanın.',
+  },
   // Python kuralları
   'py-mutable-default': {
     rootCause: 'Python varsayılan argümanları (`sepet=[]`, `veri={}`) fonksiyon tanımlandığında YALNIZCA BİR KEZ oluşturulur ve tüm çağrılar arasında paylaşılır.',

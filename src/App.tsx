@@ -24,7 +24,7 @@ import { FindingsPanel } from './components/FindingsPanel';
 import { TestResultsPanel } from './components/TestResultsPanel';
 import { TracePanel } from './components/TracePanel';
 import { DiffViewer } from './components/DiffViewer';
-import { TerminalPanel } from './components/TerminalPanel';
+import { TerminalPanel, type PendingTerminalFile } from './components/TerminalPanel';
 import { ArchitectureExplorer } from './components/ArchitectureExplorer';
 import { VoiceBuilderPanel } from './components/VoiceBuilderPanel';
 
@@ -94,6 +94,7 @@ export default function App() {
   const [report, setReport] = useState<FullAnalysisReport | null>(null);
   const [activeError, setActiveError] = useState<string | null>(null);
   const [terminalLines, setTerminalLines] = useState<TerminalLine[]>([]);
+  const [pendingTerminalFile, setPendingTerminalFile] = useState<PendingTerminalFile | null>(null);
   const [history, setHistory] = useState<AnalysisHistoryItem[]>(loadHistory);
 
   // Tarayıcı içi önizleme metrikleri (yalnızca anlık satır/dal sayısı için)
@@ -532,6 +533,15 @@ export default function App() {
               setAgents(createInitialAgents());
               setActiveTab('analyze');
             }}
+            onSendToTerminal={(builtCode, builtLang, filename) => {
+              const safeName = (filename || 'uretilen.txt').replace(/^\/+/, '');
+              setPendingTerminalFile({
+                path: `projeler/${safeName}`,
+                content: builtCode,
+                previewHtml: builtLang === 'HTML' ? builtCode : undefined,
+              });
+              setActiveTab('terminal');
+            }}
           />
         )}
 
@@ -567,9 +577,23 @@ export default function App() {
             detectedLanguage={previewMetrics.detectedLanguage}
             backendAvailable={backendAvailable}
             onAppendLines={(newLines) =>
-              setTerminalLines((prev) => [...newLines, ...prev].slice(0, 200))
+              setTerminalLines((prev) => [...prev, ...newLines].slice(-400))
             }
             onClearLines={() => setTerminalLines([])}
+            onLoadCodeToEditor={(loadedCode, loadedLang) => {
+              setCode(loadedCode);
+              setLanguage(loadedLang || 'auto');
+              setReport(null);
+              setLiveTrace([]);
+              setRetryEvents([]);
+              setRetryCount(0);
+              setActiveError(null);
+              setHighlightedLine(null);
+              setAgents(createInitialAgents());
+              setActiveTab('analyze');
+            }}
+            pendingFileToSync={pendingTerminalFile}
+            onConsumedPendingFile={() => setPendingTerminalFile(null)}
           />
         )}
 

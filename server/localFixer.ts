@@ -359,6 +359,14 @@ function fixJsTsCode(
         }
         break;
       }
+      case 'array-delete-operator': {
+        const next = orig.replace(/\bdelete\s+([a-zA-Z_$][\w$.]*)\[([^\]]+)\]/, '$1.splice($2, 1)');
+        if (next !== orig) {
+          trackedLines[idx] = next;
+          record(idx, f.id, '`delete arr[i]` yerine `arr.splice(i, 1)` kullanıldı.', 'Dizide undefined boşluk (sparse hole) kalmasını önler.');
+        }
+        break;
+      }
       default:
         break;
     }

@@ -10,6 +10,12 @@ import { SlidingWindowRateLimiter } from '../server/rateLimit.ts';
 import { runLevel2Pipeline } from '../server/orchestrator.ts';
 import { computeLineDiff } from '../src/engine/diffEngine.ts';
 import { CODE_SAMPLES } from '../src/engine/codeSamples.ts';
+import { runLocalA4DesignTests } from '../server/localTestDesigner.ts';
+import {
+  executeTermuxCommand,
+  getOrCreateWorkspaceSession,
+  resolveWorkspacePath,
+} from '../server/termuxWorkspace.ts';
 import { AnalyzeRequestSchema, BuildRequestSchema, ExecuteRequestSchema } from '../shared/contracts.ts';
 
 test('1. JavaScript sözdizimi hatasını gerçek Acorn AST ile yakalar', async () => {
@@ -618,4 +624,207 @@ test('28. İlişkisel 2 tablolu SQL şeması ve iteratif dil/şifre dönüşüml
   assert.equal(convertedPy.language, 'Python');
   assert.ok(convertedPy.code.includes('pbkdf2_hmac'));
 });
+
+test('29. Genel amaçlı NLU (domain şemaları + algorithms/data-structures/http-client/state-machine/finance-calc) sıfır A1 hatasıyla üretilir ve çalışır', async () => {
+  // Domain çıkarımı + KPI/breakdown içeren web panelleri
+  const webDomains = [
+    {
+      prompt: 'Depo stok ve envanter takip paneli yap, CSV dışa aktarma olsun.',
+      expectTokens: ['Ürün Adı', 'Stok', 'Fiyat', 'numSumVal', 'numAvgVal', 'renderBreakdown'],
+    },
+    {
+      prompt: 'Klinik hasta randevu ve takip paneli yap.',
+      expectTokens: ['Hasta Adı', 'Bölüm', 'Durum Dağılımı', 'renderBreakdown'],
+    },
+  ];
+  for (const item of webDomains) {
+    const built = buildCodeLocally({ prompt: item.prompt, targetLanguage: 'HTML' });
+    assert.equal(built.language, 'HTML');
+    for (const token of item.expectTokens) {
+      assert.ok(built.code.includes(token), `Beklenen alan/bileşen eksik (${item.prompt}): ${token}`);
+    }
+    const scriptMatch = built.code.match(/<script>([\s\S]*?)<\/script>/i);
+    assert.ok(scriptMatch);
+    const a1 = await runA1StaticDiscovery(scriptMatch[1], 'JavaScript');
+    assert.equal(a1.metrics.hasSyntaxError, false);
+    assert.equal(a1.findings.length, 0, a1.findings.map((f) => `${f.ruleId}@${f.line}`).join(', '));
+  }
+
+  // Genel amaçlı backend/algoritma modülleri
+  const modulePrompts = [
+    'TypeScript ile O(1) çalışan kapasite sınırlı LRU Cache veri yapısı modülü yaz.',
+    'Python ile ikili arama, merge sort ve asal sayı üretici algoritmaları yaz.',
+    'JavaScript ile SSRF korumalı, timeout ve retry destekli güvenli HTTP istemcisi yaz.',
+    'TypeScript ile sipariş yaşam döngüsü için State Machine (durum makinesi) modülü yaz.',
+    'JavaScript ile aylık taksit ve amortisman tablosu çıkaran kredi ödeme planı hesaplayıcı yaz.',
+    'JavaScript ile girdi değerlerini 50 eşiğine göre değerlendirip özet üreten yardımcı fonksiyon yaz.',
+  ];
+  for (const prompt of modulePrompts) {
+    const built = buildCodeLocally({ prompt, targetLanguage: 'auto' });
+    const a1 = await runA1StaticDiscovery(built.code, built.language);
+    assert.equal(a1.metrics.hasSyntaxError, false, `Syntax hatası: ${prompt}`);
+    assert.equal(a1.metrics.hasTypeError, false, `TypeScript hatası: ${prompt}`);
+    assert.equal(
+      a1.findings.length,
+      0,
+      `Beklenmeyen A1 bulgusu (${prompt}): ${a1.findings.map((f) => `${f.ruleId}@${f.line}`).join(', ')}`
+    );
+    const run = await executeInIsolatedSandbox({
+      code: built.code,
+      language: built.language as 'JavaScript' | 'TypeScript' | 'Python',
+      timeoutMs: 3000,
+    });
+    assert.equal(run.ok, true, `Sandbox hatası (${prompt}): ${run.stderr}`);
+  }
+});
+
+test('30. Genel A4 otomatik test sentezi ve yeni AST kuralları (async-promise-executor, array-delete-operator) çalışır', async () => {
+  const userJs = `function ortalamaHesapla(notlar) {
+  if (!Array.isArray(notlar) || notlar.length === 0) return 0;
+  return notlar.reduce((t, n) => t + Number(n || 0), 0) / notlar.length;
+}`;
+  const a1Js = await runA1StaticDiscovery(userJs, 'JavaScript');
+  const a2Js = runLocalA2RootCause(userJs, a1Js, 'all');
+  const a4Js = runLocalA4DesignTests(userJs, a1Js, a2Js);
+  assert.equal(a4Js.runnableLanguage, 'JavaScript');
+  assert.ok(a4Js.tests.length >= 2, 'Keyfi kullanıcı JS fonksiyonu için A4 testi üretilmeli');
+  const suiteJs = await runTestSuiteInSandbox({
+    language: 'JavaScript',
+    originalCode: userJs,
+    fixedCode: userJs,
+    tests: a4Js.tests,
+  });
+  assert.equal(suiteJs.executed, true);
+  assert.equal(suiteJs.originalFailed, 0, JSON.stringify(suiteJs.results));
+  assert.ok(suiteJs.originalPassed >= 2);
+
+  const userPy = `def liste_toplami(sayilar):
+    if not sayilar:
+        return 0
+    return sum(sayilar)`;
+  const a1Py = await runA1StaticDiscovery(userPy, 'Python');
+  const a2Py = runLocalA2RootCause(userPy, a1Py, 'all');
+  const a4Py = runLocalA4DesignTests(userPy, a1Py, a2Py);
+  assert.equal(a4Py.runnableLanguage, 'Python');
+  assert.ok(a4Py.tests.length >= 2, 'Keyfi kullanıcı Python fonksiyonu için A4 testi üretilmeli');
+  const suitePy = await runTestSuiteInSandbox({
+    language: 'Python',
+    originalCode: userPy,
+    fixedCode: userPy,
+    tests: a4Py.tests,
+  });
+  assert.equal(suitePy.executed, true);
+  assert.equal(suitePy.originalFailed, 0, JSON.stringify(suitePy.results));
+
+  // Yeni AST kuralları + A3 splice yaması + A6 onayı
+  const buggyAsyncAndDelete = `function ogeleriTemizle(liste, indeks) {
+  delete liste[indeks];
+  return liste;
+}
+function asenkronIs() {
+  return new Promise(async (resolve) => {
+    resolve(42);
+  });
+}`;
+  const a1Buggy = await runA1StaticDiscovery(buggyAsyncAndDelete, 'JavaScript');
+  assert.ok(a1Buggy.findings.some((f) => f.ruleId === 'array-delete-operator'));
+  assert.ok(a1Buggy.findings.some((f) => f.ruleId === 'async-promise-executor'));
+
+  const fullReport = await runLevel2Pipeline({
+    code: buggyAsyncAndDelete,
+    languageHint: 'JavaScript',
+    focus: 'all',
+    engineMode: 'local',
+  });
+  assert.ok(fullReport.findings.some((f) => /delete/i.test(f.title)));
+  assert.ok(fullReport.findings.some((f) => /Promise.*async/i.test(f.title)));
+  assert.ok(fullReport.fixedCode.includes('.splice('));
+});
+
+test('31. Termux sanal çalışma alanı sistem yollarını (/etc/passwd) ve kök dışı traversal denemelerini reddeder', async () => {
+  const blockedSystem = resolveWorkspacePath('/', '/etc/passwd');
+  assert.equal(blockedSystem.ok, false);
+  const blockedProc = resolveWorkspacePath('/ornekler', '/proc/self/environ');
+  assert.equal(blockedProc.ok, false);
+  const blockedTraversal = resolveWorkspacePath('/ornekler', '../../etc/passwd');
+  assert.equal(blockedTraversal.ok, false);
+  const blockedRootEscape = resolveWorkspacePath('/', '../secret');
+  assert.equal(blockedRootEscape.ok, false);
+
+  // Kök içi güvenli gezinti serbest kalmalı
+  const allowedSub = resolveWorkspacePath('/', 'ornekler');
+  assert.equal(allowedSub.ok, true);
+  if (allowedSub.ok) assert.equal(allowedSub.posixPath, '/ornekler');
+  const allowedBack = resolveWorkspacePath('/ornekler', '..');
+  assert.equal(allowedBack.ok, true);
+  if (allowedBack.ok) assert.equal(allowedBack.posixPath, '/');
+
+  const sess = getOrCreateWorkspaceSession({ sessionId: 'test-sec-session' });
+  const catRes = await executeTermuxCommand({
+    sessionId: sess.id,
+    command: 'cat /etc/passwd',
+  });
+  assert.notEqual(catRes.exitCode, 0);
+  assert.ok(catRes.stderr.includes('Güvenlik sınırı'));
+});
+
+test('32. Termux CLI uçtan uca iş akışı (mkdir, echo, ls, node, analiz, fix --save, insa, python, env, pkg list)', async () => {
+  const sess = getOrCreateWorkspaceSession({ sessionId: 'test-e2e-termux' });
+
+  const mk = await executeTermuxCommand({ sessionId: sess.id, command: 'mkdir araclar' });
+  assert.equal(mk.exitCode, 0);
+
+  const wr = await executeTermuxCommand({
+    sessionId: sess.id,
+    command: 'echo "console.log(21 * 2);" > araclar/carp.js',
+  });
+  assert.equal(wr.exitCode, 0);
+
+  const runJs = await executeTermuxCommand({ sessionId: sess.id, command: 'node araclar/carp.js' });
+  assert.equal(runJs.exitCode, 0);
+  assert.ok(runJs.stdout.includes('42'));
+
+  // Hatalı örnek üzerinde analiz + fix --save + tekrar test
+  const auditErr = await executeTermuxCommand({
+    sessionId: sess.id,
+    command: 'analiz ornekler/sepet_hatali.js',
+  });
+  assert.equal(auditErr.exitCode, 0);
+  assert.ok(auditErr.analysisReport);
+  assert.ok(auditErr.analysisReport.findings.length >= 2);
+
+  const fixSave = await executeTermuxCommand({
+    sessionId: sess.id,
+    command: 'fix ornekler/sepet_hatali.js --save',
+  });
+  assert.equal(fixSave.exitCode, 0);
+  assert.ok(fixSave.stdout.includes('Kaydedilen dosya:'));
+
+  const testFixed = await executeTermuxCommand({
+    sessionId: sess.id,
+    command: 'test ornekler/sepet_hatali.js',
+  });
+  assert.equal(testFixed.exitCode, 0);
+
+  // Doğal dilden Python algoritması inşa edip hemen sandbox'ta çalıştır
+  const builtPy = await executeTermuxCommand({
+    sessionId: sess.id,
+    command: 'insa "Python ile ikili arama ve asal sayı üretici yaz" --out=araclar/alg.py',
+  });
+  assert.equal(builtPy.exitCode, 0);
+  assert.equal(builtPy.buildResult?.language, 'Python');
+
+  const runPy = await executeTermuxCommand({ sessionId: sess.id, command: 'python araclar/alg.py' });
+  assert.equal(runPy.exitCode, 0, runPy.stderr);
+
+  // env gizli değişken sızdırmaz; pkg list gerçek araçları döndürür
+  const envRes = await executeTermuxCommand({ sessionId: sess.id, command: 'env' });
+  assert.equal(envRes.exitCode, 0);
+  assert.ok(!envRes.stdout.includes('GEMINI_API_KEY='));
+
+  const pkgRes = await executeTermuxCommand({ sessionId: sess.id, command: 'pkg list' });
+  assert.equal(pkgRes.exitCode, 0);
+  assert.ok(pkgRes.stdout.includes('python3') || pkgRes.stdout.includes('node'));
+});
+
 
