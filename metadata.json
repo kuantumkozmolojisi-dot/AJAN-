@@ -1,0 +1,6 @@
+{
+  "name": "Ajan Laboratuvarı",
+  "description": "Kural tabanlı çoklu ajan iletişimi, 1-0 ikili kod tersine mühendislik inceleyicisi ve canlı JavaScript çalıştırma terminali.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
