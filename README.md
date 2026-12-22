@@ -1,24 +1,30 @@
 # Ajan Laboratuvarı
 
-Bu depo, yapay zeka kullanmadan **tamamen deterministik kurallar, 1-0 (binary) veri paketleri ve gerçek JavaScript çalışma ortamı** ile birbiriyle konuşan çoklu ajan sistemini incelemeniz ve geliştirmeniz için hazırlanmıştır.
+**Canlı uygulama:** https://ajan-laboratuvari.vercel.app
+
+Bu depo, yapay zekâ modeli kullanmadan çalışan; deterministik kurallar, 1-0 (binary) veri paketleri ve tarayıcı içinde JavaScript çalıştırma üzerinden çoklu ajan iletişimini incelemek için hazırlanmış bir eğitim prototipidir.
 
 ## Sistem Nasıl Çalışır?
 
-İki ana senaryo içerir ve ikisinin de kaynak kodları açıkça bu depoda yer alır:
+İki ana senaryo ve bir binary inceleme aracı içerir:
 
 ### 1. Elma Bilgi Zinciri (Kural ve Denetim Modeli)
-- **Ajan A (Soran Ajan):** Tanımlanan kurala göre soruyu (`elma nedir?`) üretir ve 8-bit 1-0 (binary) paketine dönüştürür.
-- **Ajan B (Bilgi Ajanı — Elma):** İçindeki bilgi tablosunu (`src/engine/presets.ts`) tarar ve eşleşen kayıtları cevap olarak döner. Bilgilerden birini sildiğinizde eksik cevap üretir.
-- **Ajan C (Denetçi / Hata Bildirici Ajan):** Sorunun ve cevabın beklenen kurallara (`requiredKeywords`) ve bütünlük kontrolüne (`checksum`) uyup uymadığını kontrol eder. Uyumsuzluk varsa hata raporu üretir.
+- **Ajan A (Soran Ajan):** Tanımlanan soruyu üretir ve 8-bit 1-0 (binary) paketine dönüştürür.
+- **Ajan B (Bilgi Ajanı — Elma):** `src/engine/presets.ts` içindeki etkin bilgi kayıtlarını birleştirerek cevap üretir.
+- **Ajan C (Denetçi):** Soru ve cevapları yapılandırılmış denetim kuralları ile checksum bütünlüğüne göre kontrol eder.
 
-### 2. Kod Üretici → Terminal Yazıcı → Canlı Çalıştırıcı Zinciri
-- **Ajan A (Kod Yazan Ajan):** Seçilen göreve göre (veya sizin yazdığınız koda göre) çalıştırılabilir JavaScript kodu üretir ve paketler.
-- **Ajan B (Terminal Yazıcı Ajan):** Kodu teslim alır, sözdizimi ve tehlikeli çağrı kontrolünden geçirir, ardından sanal terminale yazar.
-- **Ajan C (Çalıştırıcı Terminal Ajanı):** Terminale ulaşan kodu tarayıcı içinde izole bir fonksiyonda (`src/engine/sandboxRuntime.ts`) **gerçekten çalıştırır**, `console.log` çıktılarını ve süresini yakalar.
-- **Ajan D (Doğrulayıcı Ajan):** Çıktının beklenen değerle eşleşip eşleşmediğini kontrol eder ve hata durumunda raporlar.
+Bu senaryoda bilgi tabanı önceden tanımlıdır. Ajan kendi kendine araştırma yapmaz veya yeni bilgi öğrenmez.
+
+### 2. Kod → Terminal Zinciri
+- **Ajan A (Kod Yazan):** Seçilen görev veya kullanıcı kodunu paketler.
+- **Ajan B (Terminal Yazıcı):** Kodu alır, terminale aktarır ve güvenlik desenlerini kontrol eder.
+- **Ajan C (Terminal Çalıştırıcı):** JavaScript kodunu tarayıcıda çalıştırır; `console.log` çıktısını, dönüş değerini ve çalışma süresini yakalar.
+- **Ajan D (Doğrulayıcı):** Çıktıyı beklenen ifadeler ve denetim kurallarıyla karşılaştırır.
+
+> **Güvenlik notu:** Terminal yürütücüsü eğitim amaçlı bir simülatördür; gerçek bir güvenlik sandbox'ı değildir. Desen tabanlı filtre tüm zararlı JavaScript'i engellemeyi garanti etmez. Güvenilmeyen kodları çalıştırmayın.
 
 ### 3. 1-0 (Binary) Tersine Mühendislik İnceleyici
-Her mesajın her karakteri UTF-8 byte dizisine ve 8-bit `0`/`1` kodlarına çevrilir (`src/engine/binaryCodec.ts`). İnceleyici sekmesinden **herhangi bir biti tek tıkla çevirebilir (bit flip)**, doğrulama toplamının (checksum) nasıl bozulduğunu ve denetçi ajanın bu bozulmayı nasıl yakaladığını görebilirsiniz.
+Her mesaj UTF-8 byte dizisine, ardından 8-bit `0`/`1` kodlarına dönüştürülür (`src/engine/binaryCodec.ts`). İnceleyicide bitleri elle değiştirebilir, checksum değişimini ve denetçinin bozulmayı nasıl tespit ettiğini gözlemleyebilirsiniz.
 
 ## Dosya Yapısı
 
@@ -26,39 +32,40 @@ Her mesajın her karakteri UTF-8 byte dizisine ve 8-bit `0`/`1` kodlarına çevr
 src/
 ├── types.ts                       # Ajan, paket, kural, terminal ve senaryo tipleri
 ├── engine/
-│   ├── binaryCodec.ts             # UTF-8 <-> 1-0 binary <-> Hex dönüşümü ve checksum
-│   ├── sandboxRuntime.ts          # Güvenli kod tarayıcısı ve canlı JS çalıştırıcı
-│   ├── presets.ts                 # Elma bilgi tablosu ve hazır kod görevleri
-│   └── agentEngine.ts             # Tüm ajan zincirlerini adım adım çalıştıran motor
+│   ├── binaryCodec.ts             # UTF-8, binary, hex ve checksum işlemleri
+│   ├── sandboxRuntime.ts          # Eğitim amaçlı JS çalıştırıcı ve desen filtresi
+│   ├── presets.ts                 # Elma bilgi tabanı ve hazır kod görevleri
+│   └── agentEngine.ts             # Ajan zincirlerini adım adım çalıştıran motor
 ├── components/
-│   ├── FlowStage.tsx              # Etkileşimli ajan diyagramı ve adım kontrolü
-│   ├── RuleInspector.tsx          # Seçili ajanın kural / bilgi / kod düzenleyicisi
-│   ├── BinaryInspector.tsx        # Bit bazlı 1-0 inceleyici ve bit bozma testi
-│   ├── TerminalPanel.tsx          # Gerçek çalışan sanal terminal ve komut satırı
-│   └── CodeExplorer.tsx           # Kaynak kod rehberi ve dosya haritası
-├── App.tsx                        # Ana uygulama kabuğu ve localStorage yönetimi
-└── index.css                      # Tailwind v4 tasarım kuralları ve yazı tipleri
-.github/workflows/deploy.yml       # GitHub Pages otomatik yayın akışı
+│   ├── FlowStage.tsx              # Etkileşimli ajan akışı
+│   ├── RuleInspector.tsx          # Bilgi, kural ve kod düzenleyicisi
+│   ├── BinaryInspector.tsx        # Bit inceleyici ve bit bozma testi
+│   ├── TerminalPanel.tsx          # Sanal terminal
+│   └── CodeExplorer.tsx           # Kaynak kod rehberi
+├── App.tsx                        # Ana uygulama ve localStorage yönetimi
+└── index.css                      # Tasarım kuralları
+.github/workflows/deploy.yml       # GitHub Actions derleme doğrulaması
 ```
 
-## Kendi Bilgisayarınızda Çalıştırma
+## Yerel Geliştirme
 
 ```bash
 npm install
 npm run dev
 ```
 
-Derlemek için:
+Üretim derlemesi:
 
 ```bash
 npm run build
 ```
 
-## GitHub Pages Üzerinde Yayınlama
+## Yayınlama
 
-1. Bu depoyu GitHub'a gönderin (`main` dalına push).
-2. GitHub deponuzda **Settings → Pages** bölümüne girin.
-3. **Build and deployment → Source** seçeneğini **GitHub Actions** yapın.
-4. `main` dalına yapılan her push sonrasında `.github/workflows/deploy.yml` otomatik çalışır ve siteniz yayınlanır.
+Uygulama Vercel üzerinde yayınlanır ve GitHub deposuna bağlıdır. `main` dalına gönderilen yeni commit'ler Vercel tarafından otomatik olarak üretim ortamına dağıtılır.
 
-`vite.config.ts` içinde `base: './'` ayarı yapıldığı için alt klasör URL'lerinde (`kullanici.github.io/depo-adi/`) ek bir ayar gerekmez.
+- **Canlı adres:** https://ajan-laboratuvari.vercel.app
+- **Kaynak depo:** https://github.com/kuantumkozmolojisi-dot/AJAN-
+- **Üretim dalı:** `main`
+
+GitHub Actions iş akışı derlemeyi doğrular; site dağıtımını Vercel Git entegrasyonu gerçekleştirir.
