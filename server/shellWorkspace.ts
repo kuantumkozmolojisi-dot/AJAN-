@@ -33,9 +33,28 @@ import { runLocalA3Fix } from './localFixer.ts';
 import { runLocalA4DesignTests } from './localTestDesigner.ts';
 import { runLevel2Pipeline } from './orchestrator.ts';
 import { executeInIsolatedSandbox, runTestSuiteInSandbox } from './sandbox.ts';
+import {
+  getDbSession,
+  getDbSessionFiles,
+  listUserDbSessions,
+  replaceDbSessionFiles,
+  updateDbSessionCwd,
+  upsertDbSession,
+  upsertDbSessionFile,
+  type DbWorkspaceSummary,
+} from './workspaceDb.ts';
+
+export class WorkspaceOwnershipError extends Error {
+  readonly status = 403;
+  constructor(message = 'Bu çalışma alanı oturumu başka bir kullanıcıya aittir.') {
+    super(message);
+    this.name = 'WorkspaceOwnershipError';
+  }
+}
 
 export interface WorkspaceSession {
   id: string;
+  ownerId: string;
   fsRoot: string; // Gerçek geçici kök dizin: /tmp/ajan-ws-<id>
   cwd: string; // Sanal POSIX yol: '/' veya '/ornekler'
   dirs: Set<string>;
@@ -378,34 +397,113 @@ function syncDiskToSessionMap(session: WorkspaceSession): void {
   session.files = nextFiles;
 }
 
+export function clearInMemorySessionsForTest(): void {
+  for (const sess of sessions.values()) {
+    removeSessionDiskDir(sess.fsRoot);
+  }
+  sessions.clear();
+}
+
+export function listOwnerWorkspaces(ownerId: string): DbWorkspaceSummary[] {
+  return listUserDbSessions(ownerId);
+}
+
 export function getOrCreateWorkspaceSession(params: {
   sessionId?: string;
+  ownerId: string;
   activeEditorCode?: string;
   activeEditorLanguage?: string;
+  restoreFiles?: WorkspaceFile[];
 }): WorkspaceSession {
+  if (!params.ownerId || !params.ownerId.trim()) {
+    throw new WorkspaceOwnershipError('Oturum için doğrulanmış kullanıcı kimliği gereklidir.');
+  }
+  const ownerId = params.ownerId.trim();
   pruneSessions();
+
   const id =
     params.sessionId && /^[a-zA-Z0-9_-]{4,80}$/.test(params.sessionId)
       ? params.sessionId
       : `shell-${crypto.randomUUID().slice(0, 12)}`;
 
   let session = sessions.get(id);
+  if (session && session.ownerId !== ownerId) {
+    throw new WorkspaceOwnershipError('Bu çalışma alanı oturumu başka bir kullanıcıya aittir.');
+  }
+
   if (!session) {
-    const seeded = seedStarterFiles();
-    const fsRoot = path.join(os.tmpdir(), `ajan-ws-${id}`);
-    removeSessionDiskDir(fsRoot);
-    fs.mkdirSync(fsRoot, { recursive: true });
-    session = {
-      id,
-      fsRoot,
-      cwd: '/',
-      dirs: seeded.dirs,
-      files: seeded.files,
-      history: [],
-      lastAccess: Date.now(),
-    };
-    syncSessionMapToDisk(session);
-    sessions.set(id, session);
+    const dbSession = getDbSession(id);
+    if (dbSession) {
+      if (dbSession.ownerId !== ownerId) {
+        throw new WorkspaceOwnershipError('Bu çalışma alanı oturumu başka bir kullanıcıya aittir.');
+      }
+      const dbFiles = getDbSessionFiles(id);
+      const dirs = new Set<string>(['/', '/ornekler', '/projeler', '/yuklenenler']);
+      const files = new Map<string, WorkspaceFile>();
+      for (const f of dbFiles) {
+        files.set(f.path, f);
+      }
+      const fsRoot = path.join(os.tmpdir(), `ajan-ws-${id}`);
+      removeSessionDiskDir(fsRoot);
+      fs.mkdirSync(fsRoot, { recursive: true });
+      session = {
+        id,
+        ownerId: dbSession.ownerId,
+        fsRoot,
+        cwd: dbSession.cwd || '/',
+        dirs,
+        files,
+        history: [],
+        lastAccess: Date.now(),
+      };
+      for (const f of files.values()) {
+        ensureParentDirs(session, f.path);
+      }
+      syncSessionMapToDisk(session);
+      sessions.set(id, session);
+    } else {
+      const now = new Date().toISOString();
+      const seeded = seedStarterFiles();
+      const fsRoot = path.join(os.tmpdir(), `ajan-ws-${id}`);
+      removeSessionDiskDir(fsRoot);
+      fs.mkdirSync(fsRoot, { recursive: true });
+      session = {
+        id,
+        ownerId,
+        fsRoot,
+        cwd: '/',
+        dirs: seeded.dirs,
+        files: seeded.files,
+        history: [],
+        lastAccess: Date.now(),
+      };
+
+      if (params.restoreFiles && params.restoreFiles.length > 0) {
+        for (const item of params.restoreFiles.slice(0, MAX_FILES_PER_SESSION)) {
+          const resolved = resolveWorkspacePath('/', item.path);
+          if (!resolved.ok || !resolved.relPath || item.content.includes('\0')) continue;
+          if (Buffer.byteLength(item.content, 'utf8') > MAX_FILE_BYTES) continue;
+          ensureParentDirs(session, resolved.relPath);
+          session.files.set(resolved.relPath, {
+            path: resolved.relPath,
+            content: item.content,
+            language: item.language || langFromFilename(resolved.relPath, item.content),
+            updatedAt: item.updatedAt || now,
+          });
+        }
+      }
+
+      syncSessionMapToDisk(session);
+      upsertDbSession({
+        id: session.id,
+        ownerId: session.ownerId,
+        cwd: session.cwd,
+        createdAt: now,
+        updatedAt: now,
+      });
+      replaceDbSessionFiles(session.id, listSessionFiles(session), now);
+      sessions.set(id, session);
+    }
   }
   session.lastAccess = Date.now();
 
@@ -434,6 +532,7 @@ export function getOrCreateWorkspaceSession(params: {
     };
     session.files.set(activeName, updatedFile);
     writeFileToSessionDisk(session, activeName, params.activeEditorCode);
+    replaceDbSessionFiles(session.id, listSessionFiles(session), updatedFile.updatedAt);
   }
 
   return session;
@@ -476,6 +575,7 @@ export function writeWorkspaceFile(
   };
   session.files.set(resolved.relPath, file);
   writeFileToSessionDisk(session, resolved.relPath, content);
+  upsertDbSessionFile(session.id, file);
   return { ok: true, file };
 }
 
@@ -484,10 +584,11 @@ export function writeWorkspaceFile(
  */
 export function uploadWorkspaceFiles(params: {
   sessionId?: string;
+  ownerId: string;
   files: TerminalUploadFileInput[];
 }): TerminalUploadResponse {
   const start = Date.now();
-  const session = getOrCreateWorkspaceSession({ sessionId: params.sessionId });
+  const session = getOrCreateWorkspaceSession({ sessionId: params.sessionId, ownerId: params.ownerId });
   const uploadedPaths: string[] = [];
   const rejected: Array<{ path: string; reason: string }> = [];
   let totalBytes = 0;
@@ -829,6 +930,9 @@ async function runBashInSessionWorkspace(
 
       // Diskteki dosya değişikliklerini oturum haritasına aktar (kök dışı sembolik bağları temizle)
       syncDiskToSessionMap(session);
+      const syncNow = new Date().toISOString();
+      updateDbSessionCwd(session.id, session.ownerId, session.cwd, syncNow);
+      replaceDbSessionFiles(session.id, listSessionFiles(session), syncNow);
 
       // Çıktılarda geçici /tmp/ajan-ws-<id> yolunu gizleyip temiz /workspace gösterimi sun
       const cleanOut = stdoutBuf.replaceAll(realRoot, '/workspace').trimEnd();
@@ -942,6 +1046,7 @@ TÜMLEŞİK AJAN, DERLEME & EDİTÖR KOMUTLARI
 
 export async function executeTerminalCommand(params: {
   sessionId: string;
+  ownerId: string;
   command: string;
   activeEditorCode?: string;
   activeEditorLanguage?: string;
@@ -949,6 +1054,7 @@ export async function executeTerminalCommand(params: {
   const start = Date.now();
   const session = getOrCreateWorkspaceSession({
     sessionId: params.sessionId,
+    ownerId: params.ownerId,
     activeEditorCode: params.activeEditorCode,
     activeEditorLanguage: params.activeEditorLanguage,
   });
@@ -1261,6 +1367,15 @@ export async function executeTerminalCommand(params: {
         } else if (a !== '--hybrid') {
           promptParts.push(a);
         }
+      }
+
+      if (targetLanguage === 'auto' && outPathArg) {
+        const ext = path.posix.extname(outPathArg).toLowerCase();
+        if (ext === '.html' || ext === '.htm') targetLanguage = 'HTML';
+        else if (ext === '.js' || ext === '.mjs') targetLanguage = 'JavaScript';
+        else if (ext === '.ts') targetLanguage = 'TypeScript';
+        else if (ext === '.py') targetLanguage = 'Python';
+        else if (ext === '.sql') targetLanguage = 'SQL';
       }
 
       if (targetLanguage === 'auto' && outPathArg) {

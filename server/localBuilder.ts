@@ -1345,6 +1345,157 @@ console.log(motor.calistir({ ${fields[0]}: 120, etiket: "Örnek Çalıştırma" 
     };
   }
 
+  if (intent.archetype === 'regex-utils') {
+    const code = `${isTs ? 'export interface DesenSonucu {\n  epostalar: string[];\n  baglantilar: string[];\n  tarihler: string[];\n  telefonlar: string[];\n}\n\nexport ' : ''}function metindenDesenCikar(metin${isTs ? ': string' : ''})${isTs ? ': DesenSonucu' : ''} {
+  const kaynak = String(metin ?? "");
+  return {
+    epostalar: kaynak.match(/\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b/g) ?? [],
+    baglantilar: kaynak.match(/https?:\\/\\/[^\\s"'<>]+/gi) ?? [],
+    tarihler: kaynak.match(/\\b\\d{2}[./-]\\d{2}[./-]\\d{4}\\b/g) ?? [],
+    telefonlar: kaynak.match(/(?:\\+90|0)?\\s*5\\d{2}\\s*\\d{3}\\s*\\d{2}\\s*\\d{2}/g) ?? [],
+  };
+}
+
+console.log(metindenDesenCikar("İletişim: ali@ornek.com — https://ornek.com/v1 — 22.12.2026 — 0555 111 22 33"));`;
+    return { code, usageHint: 'E-posta, URL, tarih ve telefon desenlerini düzenli ifadeyle ayrıştıran modül.' };
+  }
+
+  if (intent.archetype === 'matrix-math') {
+    const code = `${isTs ? 'export type Matris = number[][];\n\nexport ' : ''}function matrisCarp(a${isTs ? ': Matris' : ''}, b${isTs ? ': Matris' : ''})${isTs ? ': Matris' : ''} {
+  if (!a.length || !b.length || a[0].length !== b.length) {
+    throw new RangeError("Matris boyutları çarpım için uyumsuz.");
+  }
+  const sonuc${isTs ? ': Matris' : ''} = [];
+  for (let i = 0; i < a.length; i++) {
+    const satir${isTs ? ': number[]' : ''} = [];
+    for (let j = 0; j < b[0].length; j++) {
+      let toplam = 0;
+      for (let k = 0; k < b.length; k++) {
+        toplam += a[i][k] * b[k][j];
+      }
+      satir.push(toplam);
+    }
+    sonuc.push(satir);
+  }
+  return sonuc;
+}
+
+${isTs ? 'export ' : ''}function matrisTranspoz(m${isTs ? ': Matris' : ''})${isTs ? ': Matris' : ''} {
+  if (!m.length) return [];
+  return m[0].map((_v, colIdx) => m.map((row) => row[colIdx]));
+}
+
+const a = [[1, 2, 3], [4, 5, 6]];
+const b = [[7, 8], [9, 10], [11, 12]];
+console.log({ carpim: matrisCarp(a, b), transpoz: matrisTranspoz(a) });`;
+    return { code, usageHint: 'Boyut doğrulamalı matris çarpımı ve transpoz modülü.' };
+  }
+
+  if (intent.archetype === 'graph-utils') {
+    const code = `${isTs ? 'export type Graf = Record<string, string[]>;\n\nexport ' : ''}function bfsEnKisaYol(
+  graf${isTs ? ': Graf' : ''},
+  baslangic${isTs ? ': string' : ''},
+  hedef${isTs ? ': string' : ''}
+)${isTs ? ': string[] | null' : ''} {
+  if (baslangic === hedef) return [baslangic];
+  const kuyruk${isTs ? ': string[][]' : ''} = [[baslangic]];
+  const ziyaret = new Set${isTs ? '<string>' : ''}([baslangic]);
+
+  while (kuyruk.length > 0) {
+    const yol = kuyruk.shift()${isTs ? '!' : ''};
+    const son = yol[yol.length - 1];
+    const komsular = graf[son] ?? [];
+    for (const k of komsular) {
+      if (ziyaret.has(k)) continue;
+      const yeniYol = [...yol, k];
+      if (k === hedef) return yeniYol;
+      ziyaret.add(k);
+      kuyruk.push(yeniYol);
+    }
+  }
+  return null;
+}
+
+const ag = { A: ["B", "C"], B: ["D"], C: ["D", "E"], D: ["F"], E: ["F"], F: [] };
+console.log({ enKisaYol: bfsEnKisaYol(ag, "A", "F") });`;
+    return { code, usageHint: 'BFS tabanlı en kısa yol ve graf dolaşım modülü.' };
+  }
+
+  if (intent.archetype === 'scheduler-utils') {
+    const code = `${isTs ? 'export interface ZamanAraligi {\n  ad: string;\n  baslangic: number;\n  bitis: number;\n}\n\nexport ' : ''}function cakismalariBul(araliklar${isTs ? ': ZamanAraligi[]' : ''})${isTs ? ': Array<[string, string]>' : ''} {
+  const sirali = [...araliklar].sort((x, y) => x.baslangic - y.baslangic);
+  const cakismalar${isTs ? ': Array<[string, string]>' : ''} = [];
+  for (let i = 0; i < sirali.length - 1; i++) {
+    const mevcut = sirali[i];
+    const sonraki = sirali[i + 1];
+    if (mevcut.bitis > sonraki.baslangic) {
+      cakismalar.push([mevcut.ad, sonraki.ad]);
+    }
+  }
+  return cakismalar;
+}
+
+console.log(cakismalariBul([
+  { ad: "Tasarım", baslangic: 9, bitis: 11 },
+  { ad: "Kod İnceleme", baslangic: 10, bitis: 12 },
+  { ad: "Test", baslangic: 13, bitis: 15 },
+]));`;
+    return { code, usageHint: 'Zaman aralıklarında çakışma tespiti yapan planlama modülü.' };
+  }
+
+  if (intent.archetype === 'universal-module') {
+    const words = intent.rawPrompt
+      .replace(/^(?:bana|bir|tane|lütfen|javascript|typescript|js|ts)\s+(?:ile\s+)?/i, '')
+      .replace(/[^a-zA-ZçğıöşüÇĞİÖŞÜ0-9\s]/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((w) => w.length >= 2);
+    const fnBase = toCamel(words.slice(0, 3).join('_') || 'ozelCozum') || 'ozelCozum';
+    const rawNums = (intent.rawPrompt.match(/\d+(?:[.,]\d+)?/g) ?? []).map((n) => Number(n.replace(',', '.'))).filter(Number.isFinite);
+    const defaultFactor = rawNums.length > 0 ? rawNums[0] : 1.15;
+    const fields = intent.entities.length > 0 ? intent.entities.map(toCamel) : ['girdi', 'katsayi'];
+
+    const code = `/**
+ * İstek Odaklı Özel Çözüm Modülü
+ * Konu: ${intent.rawPrompt.replace(/\*\//g, '').slice(0, 140)}
+ */
+${isTs ? 'export interface OzelCozumCiktisi {\n  konu: string;\n  hamGirdi: Record<string, unknown>;\n  hesaplananDeger: number;\n  uygunluk: string;\n  adimlar: string[];\n}\n\nexport ' : ''}class ${fnBase.charAt(0).toUpperCase() + fnBase.slice(1)}Motoru {
+  ${isTs ? 'private readonly varsayilanKatsayi: number;\n\n  ' : ''}constructor(varsayilanKatsayi${isTs ? ': number' : ''} = ${defaultFactor}) {
+    this.varsayilanKatsayi = Number.isFinite(varsayilanKatsayi) && varsayilanKatsayi > 0 ? varsayilanKatsayi : 1;
+  }
+
+  calistir(
+    girdi${isTs ? ': Record<string, unknown>' : ''}
+  )${isTs ? ': OzelCozumCiktisi' : ''} {
+    if (!girdi || typeof girdi !== "object") {
+      throw new TypeError("Geçerli bir girdi nesnesi bekleniyor.");
+    }
+    const sayisal = Number(girdi["${fields[0]}"] ?? girdi.deger ?? girdi.miktar ?? 100);
+    const oran = Number(girdi["${fields[1] ?? 'katsayi'}"] ?? girdi.katsayi ?? this.varsayilanKatsayi);
+    const ana = Number.isFinite(sayisal) ? sayisal : 0;
+    const carpan = Number.isFinite(oran) ? oran : 1;
+    const sonuc = Number((ana * carpan).toFixed(4));
+    return {
+      konu: "${intent.title.replace(/"/g, '\\"')}",
+      hamGirdi: girdi,
+      hesaplananDeger: sonuc,
+      uygunluk: sonuc >= 0 ? "gecerli" : "sinir_disi",
+      adimlar: [
+        "Girdi doğrulandı (" + Object.keys(girdi).length + " alan)",
+        "Çarpan (" + carpan + ") uygulandı -> " + sonuc,
+      ],
+    };
+  }
+}
+
+const motor = new ${fnBase.charAt(0).toUpperCase() + fnBase.slice(1)}Motoru(${defaultFactor});
+console.log(motor.calistir({ ${fields[0]}: 120, etiket: "Örnek Çalıştırma" }));`;
+    return {
+      code,
+      usageHint: `"${intent.title}" isteğinize özel olarak oluşturulmuş çalışan ${intent.language} motoru; doğrudan sandbox'ta test edildi.`,
+    };
+  }
+
   if (intent.archetype === 'custom-function') {
     const esik = intent.thresholdValue ?? 50;
     const fnName = toCamel(
@@ -1943,6 +2094,74 @@ if __name__ == "__main__":
     };
   }
 
+  if (intent.archetype === 'matrix-math') {
+    return {
+      code: `from typing import List
+
+
+def matris_carp(a: List[List[float]], b: List[List[float]]) -> List[List[float]]:
+    if not a or not b or len(a[0]) != len(b):
+        raise ValueError("Matris boyutları çarpım için uyumsuz.")
+    return [
+        [sum(a[i][k] * b[k][j] for k in range(len(b))) for j in range(len(b[0]))]
+        for i in range(len(a))
+    ]
+
+
+if __name__ == "__main__":
+    print(matris_carp([[1, 2, 3], [4, 5, 6]], [[7, 8], [9, 10], [11, 12]]))`,
+      usageHint: 'Boyut doğrulamalı matris çarpımı modülü (Python).',
+    };
+  }
+
+  if (intent.archetype === 'regex-utils') {
+    return {
+      code: `import re
+from typing import Dict, List
+
+
+def metinden_desen_cikar(metin: str) -> Dict[str, List[str]]:
+    return {
+        "epostalar": re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", metin),
+        "tarihler": re.findall(r"\\b\\d{2}[./-]\\d{2}[./-]\\d{4}\\b", metin),
+        "sayilar": re.findall(r"-?\\d+(?:\\.\\d+)?", metin),
+    }
+
+
+if __name__ == "__main__":
+    print(metinden_desen_cikar("Test: dev@ornek.com — Tarih: 22.12.2026 — Skor: 98.5"))`,
+      usageHint: 'Düzenli ifadelerle e-posta, tarih ve sayı ayıklayan Python modülü.',
+    };
+  }
+
+  if (intent.archetype === 'universal-module') {
+    const fnName = toSafeIdentifier(
+      intent.rawPrompt.replace(/^(?:python|py)\s+ile\s+/i, '').split(/\s+/).slice(0, 3).join('_'),
+      'ozel_cozum'
+    );
+    const rawNums = (intent.rawPrompt.match(/\d+(?:[.,]\d+)?/g) ?? []).map((n) => Number(n.replace(',', '.'))).filter(Number.isFinite);
+    const factor = rawNums.length > 0 ? rawNums[0] : 1.15;
+    return {
+      code: `from typing import Dict
+
+
+def ${fnName}(deger: float, katsayi: float = ${factor}) -> Dict[str, object]:
+    sonuc = round(float(deger) * float(katsayi), 4)
+    return {
+        "konu": "${intent.title.replace(/"/g, '\\"')}",
+        "girdi": float(deger),
+        "katsayi": float(katsayi),
+        "sonuc": sonuc,
+        "durum": "gecerli" if sonuc >= 0 else "sinir_disi",
+    }
+
+
+if __name__ == "__main__":
+    print(${fnName}(120.0))`,
+      usageHint: `"${intent.title}" isteğinize özel oluşturulmuş Python çözüm modülü.`,
+    };
+  }
+
   if (intent.archetype === 'custom-function') {
     const esik = intent.thresholdValue ?? 50;
     const fnName = toSafeIdentifier(
@@ -2324,6 +2543,38 @@ export function buildCodeLocally(params: {
       discountRate: intent.discountRate,
     };
     switch (intent.archetype) {
+      case 'regex-lab':
+        code = buildRegexLabHtml(htmlOpts);
+        usageHint = 'Düzenli ifadeleri canlı test edip yakalama gruplarını inceleyebilirsiniz.';
+        break;
+      case 'encoding-studio':
+        code = buildEncodingStudioHtml(htmlOpts);
+        usageHint = 'JSON biçimlendirme, Base64/URL kodlama ve FNV-1a özet alma aracını deneyin.';
+        break;
+      case 'generator-app':
+        code = buildGeneratorStudioHtml(htmlOpts);
+        usageHint = 'Kriptografik güvenli parola ve UUID v4 üretecini Canlı Önizleme sekmesinde kullanın.';
+        break;
+      case 'markdown-studio':
+        code = buildMarkdownStudioHtml(htmlOpts);
+        usageHint = 'XSS riski olmadan Markdown metinlerinizi canlı önizleyin.';
+        break;
+      case 'color-studio':
+        code = buildColorStudioHtml(htmlOpts);
+        usageHint = 'Renk seçip WCAG AA / AAA kontrast oranını anlık test edebilirsiniz.';
+        break;
+      case 'chart-studio':
+        code = buildChartStudioHtml(htmlOpts);
+        usageHint = 'Dinamik veri noktaları ekleyip SVG çubuk grafik üretebilirsiniz.';
+        break;
+      case 'game-app':
+        code = buildGameAppHtml(htmlOpts);
+        usageHint = 'Bilgisayara karşı veya iki oyunculu XOX oyununu hemen oynayabilirsiniz.';
+        break;
+      case 'universal-web-tool':
+        code = buildUniversalInteractiveHtml({ ...htmlOpts, rawPrompt: params.prompt });
+        usageHint = `"${intent.title}" isteğiniz için dinamik parametreli etkileşimli web aracı oluşturuldu.`;
+        break;
       case 'regex-lab':
         code = buildRegexLabHtml(htmlOpts);
         usageHint = 'Düzenli ifadeleri canlı test edip yakalama gruplarını inceleyebilirsiniz.';

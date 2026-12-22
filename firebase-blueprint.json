@@ -1,0 +1,157 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Kimliği doğrulanmış geliştirici kullanıcısının profil kaydı (PII yalnızca kendi sahibiyle sınırlıdır).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth kullanıcı kimliği.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Doğrulanmış e-posta adresi.",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Kullanıcının görünen adı.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Sunucu zaman damgası ile oluşturma tarihi."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Sunucu zaman damgası ile son güncelleme tarihi."
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Kullanıcıya ait kalıcı geliştirici çalışma alanı oturumu.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Çalışma alanı oturum kimliği.",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Oturum sahibi kullanıcı kimliği.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Çalışma alanı başlığı.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Son aktif sanal POSIX dizin yolu.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Sunucu zaman damgası ile oluşturma tarihi."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Sunucu zaman damgası ile son güncelleme tarihi."
+        }
+      },
+      "required": ["id", "ownerId", "name", "cwd", "createdAt", "updatedAt"]
+    },
+    "WorkspaceFileRecord": {
+      "title": "WorkspaceFileRecord",
+      "description": "Bir çalışma alanı oturumu içinde kalıcı olarak tutulan kaynak kod dosyası.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Dosya yolundan türetilmiş güvenli belge kimliği.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Dosya sahibi kullanıcı kimliği.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "description": "Üst çalışma alanı kimliği.",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "path": {
+          "type": "string",
+          "description": "Çalışma alanı içindeki POSIX dosya yolu.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "content": {
+          "type": "string",
+          "description": "UTF-8 metin dosya içeriği.",
+          "minLength": 0,
+          "maxLength": 262144
+        },
+        "language": {
+          "type": "string",
+          "description": "Dosyanın tespit edilen programlama dili.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Sunucu zaman damgası ile oluşturma tarihi."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Sunucu zaman damgası ile son güncelleme tarihi."
+        }
+      },
+      "required": ["id", "ownerId", "workspaceId", "path", "content", "language", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Kullanıcı profil belgeleri (yalnızca ilgili kullanıcı tarafından okunup güncellenebilir)."
+    },
+    "/users/{userId}/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/Workspace" },
+      "description": "Kullanıcıya özel kalıcı çalışma alanı oturumları."
+    },
+    "/users/{userId}/workspaces/{workspaceId}/files/{fileId}": {
+      "schema": { "$ref": "#/entities/WorkspaceFileRecord" },
+      "description": "Çalışma alanı içindeki kalıcı dosyalar."
+    }
+  }
+}

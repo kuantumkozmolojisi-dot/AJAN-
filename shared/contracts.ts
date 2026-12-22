@@ -390,6 +390,7 @@ export const TerminalSessionSyncSchema = z.object({
   sessionId: z.string().min(4).max(80).optional(),
   activeEditorCode: z.string().max(262_144).optional(),
   activeEditorLanguage: z.string().max(40).optional(),
+  restoreFiles: z.array(WorkspaceFileSchema).max(150).optional(),
 });
 
 export const TerminalExecRequestSchema = z.object({

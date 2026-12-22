@@ -1,5 +1,11 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createApp } from '../server.ts';
+import type { TokenVerifier } from '../server/auth.ts';
 import { runA1StaticDiscovery } from '../server/astAnalyzer.ts';
 import { buildCodeLocally } from '../server/localBuilder.ts';
 import { runLocalA6Audit } from '../server/localAuditor.ts';
@@ -12,12 +18,17 @@ import { computeLineDiff } from '../src/engine/diffEngine.ts';
 import { CODE_SAMPLES } from '../src/engine/codeSamples.ts';
 import { runLocalA4DesignTests } from '../server/localTestDesigner.ts';
 import {
+  clearInMemorySessionsForTest,
   executeTerminalCommand,
   getOrCreateWorkspaceSession,
   resolveWorkspacePath,
   uploadWorkspaceFiles,
+  WorkspaceOwnershipError,
 } from '../server/shellWorkspace.ts';
+import { resetWorkspaceDbForTests } from '../server/workspaceDb.ts';
 import { AnalyzeRequestSchema, BuildRequestSchema, ExecuteRequestSchema } from '../shared/contracts.ts';
+
+resetWorkspaceDbForTests(':memory:');
 
 test('1. JavaScript sözdizimi hatasını gerçek Acorn AST ile yakalar', async () => {
   const res = await runA1StaticDiscovery('function bozuk(a, b {\n  return a + b;\n}', 'JavaScript');
@@ -760,9 +771,10 @@ test('31. İzole çalışma alanı sistem yollarını (/etc/passwd) ve kök dı�
   assert.equal(allowedBack.ok, true);
   if (allowedBack.ok) assert.equal(allowedBack.posixPath, '/');
 
-  const sess = getOrCreateWorkspaceSession({ sessionId: 'test-sec-session' });
+  const sess = getOrCreateWorkspaceSession({ sessionId: 'test-sec-session', ownerId: 'test-owner-sec' });
   const catRes = await executeTerminalCommand({
     sessionId: sess.id,
+    ownerId: 'test-owner-sec',
     command: 'cat /etc/passwd',
   });
   assert.notEqual(catRes.exitCode, 0);
@@ -770,24 +782,27 @@ test('31. İzole çalışma alanı sistem yollarını (/etc/passwd) ve kök dı�
 });
 
 test('32. Geliştirici kabuğu uçtan uca iş akışı (mkdir, echo, ls, node, analiz, fix --save, insa, python, env, pkg list)', async () => {
-  const sess = getOrCreateWorkspaceSession({ sessionId: 'test-e2e-shell' });
+  const ownerId = 'test-owner-e2e';
+  const sess = getOrCreateWorkspaceSession({ sessionId: 'test-e2e-shell', ownerId });
 
-  const mk = await executeTerminalCommand({ sessionId: sess.id, command: 'mkdir araclar' });
+  const mk = await executeTerminalCommand({ sessionId: sess.id, ownerId, command: 'mkdir araclar' });
   assert.equal(mk.exitCode, 0);
 
   const wr = await executeTerminalCommand({
     sessionId: sess.id,
+    ownerId,
     command: 'echo "console.log(21 * 2);" > araclar/carp.js',
   });
   assert.equal(wr.exitCode, 0);
 
-  const runJs = await executeTerminalCommand({ sessionId: sess.id, command: 'node araclar/carp.js' });
+  const runJs = await executeTerminalCommand({ sessionId: sess.id, ownerId, command: 'node araclar/carp.js' });
   assert.equal(runJs.exitCode, 0);
   assert.ok(runJs.stdout.includes('42'));
 
   // Hatalı örnek üzerinde analiz + fix --save + tekrar test
   const auditErr = await executeTerminalCommand({
     sessionId: sess.id,
+    ownerId,
     command: 'analiz ornekler/sepet_hatali.js',
   });
   assert.equal(auditErr.exitCode, 0);
@@ -796,6 +811,7 @@ test('32. Geliştirici kabuğu uçtan uca iş akışı (mkdir, echo, ls, node, a
 
   const fixSave = await executeTerminalCommand({
     sessionId: sess.id,
+    ownerId,
     command: 'fix ornekler/sepet_hatali.js --save',
   });
   assert.equal(fixSave.exitCode, 0);
@@ -803,6 +819,7 @@ test('32. Geliştirici kabuğu uçtan uca iş akışı (mkdir, echo, ls, node, a
 
   const testFixed = await executeTerminalCommand({
     sessionId: sess.id,
+    ownerId,
     command: 'test ornekler/sepet_hatali.js',
   });
   assert.equal(testFixed.exitCode, 0);
@@ -810,47 +827,51 @@ test('32. Geliştirici kabuğu uçtan uca iş akışı (mkdir, echo, ls, node, a
   // Doğal dilden Python algoritması inşa edip hemen çalıştır
   const builtPy = await executeTerminalCommand({
     sessionId: sess.id,
+    ownerId,
     command: 'insa "Python ile ikili arama ve asal sayı üretici yaz" --out=araclar/alg.py',
   });
   assert.equal(builtPy.exitCode, 0);
   assert.equal(builtPy.buildResult?.language, 'Python');
 
-  const runPy = await executeTerminalCommand({ sessionId: sess.id, command: 'python araclar/alg.py' });
+  const runPy = await executeTerminalCommand({ sessionId: sess.id, ownerId, command: 'python araclar/alg.py' });
   assert.equal(runPy.exitCode, 0, runPy.stderr);
 
   // env gizli değişken sızdırmaz; pkg list gerçek araçları döndürür
-  const envRes = await executeTerminalCommand({ sessionId: sess.id, command: 'env' });
+  const envRes = await executeTerminalCommand({ sessionId: sess.id, ownerId, command: 'env' });
   assert.equal(envRes.exitCode, 0);
   assert.ok(!envRes.stdout.includes('GEMINI_API_KEY='));
 
-  const pkgRes = await executeTerminalCommand({ sessionId: sess.id, command: 'pkg list' });
+  const pkgRes = await executeTerminalCommand({ sessionId: sess.id, ownerId, command: 'pkg list' });
   assert.equal(pkgRes.exitCode, 0);
   assert.ok(pkgRes.stdout.includes('python3') || pkgRes.stdout.includes('node'));
 });
 
 test('33. Gerçek Linux Bash boru hatları, sed/awk, git, npm init ve kalıcı cd güvenlikle çalışır', async () => {
-  const sess = getOrCreateWorkspaceSession({ sessionId: 'test-real-bash' });
+  const ownerId = 'test-owner-bash';
+  const sess = getOrCreateWorkspaceSession({ sessionId: 'test-real-bash', ownerId });
 
   // Boru hattı + awk + grep
   const pipeRes = await executeTerminalCommand({
     sessionId: sess.id,
+    ownerId,
     command: 'printf "elma 10\\narmut 25\\nelma 5\\n" | grep elma | awk \'{s+=$2} END {print s}\'',
   });
   assert.equal(pipeRes.exitCode, 0, pipeRes.stderr);
   assert.equal(pipeRes.stdout.trim(), '15');
 
   // Kalıcı cd + npm init -y + git init/add/commit
-  const cdRes = await executeTerminalCommand({ sessionId: sess.id, command: 'cd projeler && pwd' });
+  const cdRes = await executeTerminalCommand({ sessionId: sess.id, ownerId, command: 'cd projeler && pwd' });
   assert.equal(cdRes.exitCode, 0, cdRes.stderr);
   assert.equal(cdRes.cwd, '/projeler');
   assert.ok(cdRes.stdout.includes('/workspace/projeler'));
 
-  const npmInit = await executeTerminalCommand({ sessionId: sess.id, command: 'npm init -y' });
+  const npmInit = await executeTerminalCommand({ sessionId: sess.id, ownerId, command: 'npm init -y' });
   assert.equal(npmInit.exitCode, 0, npmInit.stderr);
   assert.ok(npmInit.files.some((f) => f.path === 'projeler/package.json'));
 
   const gitFlow = await executeTerminalCommand({
     sessionId: sess.id,
+    ownerId,
     command: 'git init && git add package.json && git commit -m "ilk" && git log --oneline -n 1',
   });
   assert.equal(gitFlow.exitCode, 0, gitFlow.stderr);
@@ -859,6 +880,7 @@ test('33. Gerçek Linux Bash boru hatları, sed/awk, git, npm init ve kalıcı c
   // Güvenlik: sembolik bağ ile /etc/passwd okuma girişimi temizlenip reddedilmeli
   const symRes = await executeTerminalCommand({
     sessionId: sess.id,
+    ownerId,
     command: 'ln -s /etc/passwd sizinti.txt && cat sizinti.txt',
   });
   assert.notEqual(symRes.exitCode, 0);
@@ -866,9 +888,11 @@ test('33. Gerçek Linux Bash boru hatları, sed/awk, git, npm init ve kalıcı c
 });
 
 test('34. Harici dosya toplu yükleme (uploadWorkspaceFiles) traversal/binary engeller ve Bash + A1-A7 ile okunur', async () => {
-  const sess = getOrCreateWorkspaceSession({ sessionId: 'test-upload-batch' });
+  const ownerId = 'test-owner-upload';
+  const sess = getOrCreateWorkspaceSession({ sessionId: 'test-upload-batch', ownerId });
   const uploadRes = uploadWorkspaceFiles({
     sessionId: sess.id,
+    ownerId,
     files: [
       {
         relativePath: 'modul/hesap.js',
@@ -891,6 +915,7 @@ test('34. Harici dosya toplu yükleme (uploadWorkspaceFiles) traversal/binary en
 
   const catUploaded = await executeTerminalCommand({
     sessionId: sess.id,
+    ownerId,
     command: 'cat yuklenenler/modul/hesap.js | grep kare',
   });
   assert.equal(catUploaded.exitCode, 0, catUploaded.stderr);
@@ -898,6 +923,7 @@ test('34. Harici dosya toplu yükleme (uploadWorkspaceFiles) traversal/binary en
 
   const auditUploaded = await executeTerminalCommand({
     sessionId: sess.id,
+    ownerId,
     command: 'analiz yuklenenler/modul/hesap.js',
   });
   assert.ok(auditUploaded.analysisReport);
@@ -1101,9 +1127,11 @@ test('37. Evrensel sıfır-çıkmaz inşa motoru yeni stüdyo araçlarını ve h
 });
 
 test('38. Kabuk insa komutu HTML ve Python üzerinde tam A1–A7 orkestratörü ile temiz dosya üretir', async () => {
-  const sess = getOrCreateWorkspaceSession({ sessionId: 'test-orch-shell' });
+  const ownerId = 'test-owner-orch';
+  const sess = getOrCreateWorkspaceSession({ sessionId: 'test-orch-shell', ownerId });
   const webRes = await executeTerminalCommand({
     sessionId: sess.id,
+    ownerId,
     command: 'insa "WCAG kontrast ve renk paleti aracı yap" --out=projeler/renk.html',
   });
   assert.equal(webRes.exitCode, 0, webRes.stderr);
@@ -1114,6 +1142,7 @@ test('38. Kabuk insa komutu HTML ve Python üzerinde tam A1–A7 orkestratörü 
 
   const novelJs = await executeTerminalCommand({
     sessionId: sess.id,
+    ownerId,
     command: 'insa "JavaScript ile fotovoltaik panel verim simülatörü yaz" --out=projeler/solar.js',
   });
   assert.equal(novelJs.exitCode, 0, novelJs.stderr);
@@ -1122,10 +1151,174 @@ test('38. Kabuk insa komutu HTML ve Python üzerinde tam A1–A7 orkestratörü 
 
   const execSolar = await executeTerminalCommand({
     sessionId: sess.id,
+    ownerId,
     command: 'node projeler/solar.js',
   });
   assert.equal(execSolar.exitCode, 0, execSolar.stderr);
   assert.ok(execSolar.stdout.includes('hesaplananDeger'));
 });
 
+test('39. Terminal API kimlik doğrulaması (401) ve oturum sahipliği (403) başka kullanıcının erişimini engeller', async () => {
+  const tokenVerifier: TokenVerifier = async (authHeader) => {
+    if (authHeader === 'Bearer token-alice') {
+      return { uid: 'uid-alice', email: 'alice@example.com', emailVerified: true, name: 'Alice' };
+    }
+    if (authHeader === 'Bearer token-bob') {
+      return { uid: 'uid-bob', email: 'bob@example.com', emailVerified: true, name: 'Bob' };
+    }
+    return null;
+  };
 
+  const app = createApp({ tokenVerifier });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // Kimlik doğrulamasız istekler 401 dönmeli
+    const unauthSession = await fetch(`${baseUrl}/api/terminal/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'ws-owned-1' }),
+    });
+    assert.equal(unauthSession.status, 401);
+
+    const unauthList = await fetch(`${baseUrl}/api/terminal/sessions`);
+    assert.equal(unauthList.status, 401);
+
+    // Alice kendi oturumunu oluşturup özel dosya yazar
+    const aliceCreate = await fetch(`${baseUrl}/api/terminal/session`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-alice',
+      },
+      body: JSON.stringify({ sessionId: 'ws-owned-1' }),
+    });
+    assert.equal(aliceCreate.status, 200);
+
+    const aliceWrite = await fetch(`${baseUrl}/api/terminal/file`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-alice',
+      },
+      body: JSON.stringify({
+        sessionId: 'ws-owned-1',
+        path: 'projeler/gizli.js',
+        content: 'console.log("yalnizca-alice");\n',
+      }),
+    });
+    assert.equal(aliceWrite.status, 200);
+
+    // Bob oturum kimliğini bilse bile session, file, upload ve exec isteklerinde 403 almalı
+    const bobSession = await fetch(`${baseUrl}/api/terminal/session`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-bob',
+      },
+      body: JSON.stringify({ sessionId: 'ws-owned-1' }),
+    });
+    assert.equal(bobSession.status, 403);
+
+    const bobFile = await fetch(`${baseUrl}/api/terminal/file`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-bob',
+      },
+      body: JSON.stringify({
+        sessionId: 'ws-owned-1',
+        path: 'projeler/gizli.js',
+        content: 'overwrite',
+      }),
+    });
+    assert.equal(bobFile.status, 403);
+
+    const bobUpload = await fetch(`${baseUrl}/api/terminal/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-bob',
+      },
+      body: JSON.stringify({
+        sessionId: 'ws-owned-1',
+        files: [{ relativePath: 'sizma.txt', content: 'x' }],
+      }),
+    });
+    assert.equal(bobUpload.status, 403);
+
+    const bobExec = await fetch(`${baseUrl}/api/terminal/exec`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-bob',
+      },
+      body: JSON.stringify({
+        sessionId: 'ws-owned-1',
+        command: 'cat projeler/gizli.js',
+      }),
+    });
+    assert.equal(bobExec.status, 403);
+
+    // Alice oturum listesinde kendi oturumunu görür; Bob ise görmez
+    const aliceListRes = await fetch(`${baseUrl}/api/terminal/sessions`, {
+      headers: { Authorization: 'Bearer token-alice' },
+    });
+    const aliceListJson = (await aliceListRes.json()) as { sessions: Array<{ id: string }> };
+    assert.ok(aliceListJson.sessions.some((s) => s.id === 'ws-owned-1'));
+
+    const bobListRes = await fetch(`${baseUrl}/api/terminal/sessions`, {
+      headers: { Authorization: 'Bearer token-bob' },
+    });
+    const bobListJson = (await bobListRes.json()) as { sessions: Array<{ id: string }> };
+    assert.equal(bobListJson.sessions.some((s) => s.id === 'ws-owned-1'), false);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('40. SQLite kalıcılığı sunucu yeniden başlatma simülasyonunda dosyaları, cwd ve sahipliği korur', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ajan-db-restart-'));
+  const dbFile = path.join(tempDir, 'workspaces.db');
+  const sessionId = 'ws-persist-restart-1';
+  const ownerId = 'uid-persist-owner';
+
+  try {
+    resetWorkspaceDbForTests(dbFile);
+    clearInMemorySessionsForTest();
+
+    getOrCreateWorkspaceSession({ sessionId, ownerId });
+    const cdRes = await executeTerminalCommand({
+      sessionId,
+      ownerId,
+      command: 'cd projeler && echo "export const KALICI = 777;" > kalici.js',
+    });
+    assert.equal(cdRes.exitCode, 0, cdRes.stderr);
+    assert.equal(cdRes.cwd, '/projeler');
+
+    // Sunucu belleğini tamamen sıfırla ve DB bağlantısını kapat/yeniden aç
+    clearInMemorySessionsForTest();
+    resetWorkspaceDbForTests(dbFile);
+
+    const restored = getOrCreateWorkspaceSession({ sessionId, ownerId });
+    assert.equal(restored.cwd, '/projeler');
+    const savedFile = restored.files.get('projeler/kalici.js');
+    assert.ok(savedFile);
+    assert.ok(savedFile.content.includes('KALICI = 777'));
+
+    // Yeniden başlatma sonrasında bile başka bir kullanıcı bu oturuma erişemez
+    assert.throws(
+      () => getOrCreateWorkspaceSession({ sessionId, ownerId: 'uid-attacker' }),
+      WorkspaceOwnershipError
+    );
+  } finally {
+    clearInMemorySessionsForTest();
+    resetWorkspaceDbForTests(':memory:');
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});

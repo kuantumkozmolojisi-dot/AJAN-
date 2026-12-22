@@ -34,12 +34,23 @@ import {
   getSandboxCapabilities,
 } from './server/sandbox.ts';
 import {
+  verifyFirebaseBearerToken,
+  type AuthenticatedUser,
+  type TokenVerifier,
+} from './server/auth.ts';
+import {
+  WorkspaceOwnershipError,
   executeTerminalCommand,
   getOrCreateWorkspaceSession,
+  listOwnerWorkspaces,
   listSessionFiles,
   uploadWorkspaceFiles,
   writeWorkspaceFile,
 } from './server/shellWorkspace.ts';
+
+interface AuthenticatedRequest extends Request {
+  authUser?: AuthenticatedUser;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -86,22 +97,43 @@ function addLineNumbers(code: string): string {
     .join('\n');
 }
 
-const app = express();
-app.disable('x-powered-by');
-app.use('/api/terminal/upload', express.json({ limit: '4mb' }));
-app.use(express.json({ limit: '256kb' }));
+export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
+  const verifyToken = options?.tokenVerifier ?? verifyFirebaseBearerToken;
 
-app.get('/api/health', (_req: Request, res: Response) => {
-  res.json({
-    ok: true,
-    level: 2,
-    localEngineAvailable: true,
-    deepAnalysisAvailable: isGeminiConfigured(),
-    model: getGeminiModelName(),
-    sandbox: getSandboxCapabilities(),
-    defaultStoreEnabled: false,
+  const requireAuthenticatedUser = async (
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    const user = await verifyToken(req.headers.authorization);
+    if (!user) {
+      res.status(401).json({
+        error: 'Terminal ve çalışma alanı API’leri için geçerli kullanıcı kimlik doğrulaması (Bearer token) gereklidir.',
+      });
+      return;
+    }
+    req.authUser = user;
+    next();
+  };
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.use('/api/terminal/upload', express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '256kb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      level: 2,
+      localEngineAvailable: true,
+      deepAnalysisAvailable: isGeminiConfigured(),
+      model: getGeminiModelName(),
+      sandbox: getSandboxCapabilities(),
+      defaultStoreEnabled: false,
+      authRequiredForTerminal: true,
+      workspacePersistence: 'sqlite+firestore',
+    });
   });
-});
 
 app.post(
   '/api/analyze',
@@ -420,73 +452,125 @@ Kurallar:
   }
 );
 
+app.get(
+  '/api/terminal/sessions',
+  (req, res, next) => enforceRateLimit(terminalLimiter, req, res, next),
+  requireAuthenticatedUser,
+  (req: AuthenticatedRequest, res: Response) => {
+    const ownerId = req.authUser!.uid;
+    res.json({
+      ownerId,
+      sessions: listOwnerWorkspaces(ownerId),
+    });
+  }
+);
+
 app.post(
   '/api/terminal/session',
   (req, res, next) => enforceRateLimit(terminalLimiter, req, res, next),
-  (req: Request, res: Response) => {
+  requireAuthenticatedUser,
+  (req: AuthenticatedRequest, res: Response) => {
     const parsed = TerminalSessionSyncSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz oturum isteği.' });
       return;
     }
-    const session = getOrCreateWorkspaceSession({
-      sessionId: parsed.data.sessionId,
-      activeEditorCode: parsed.data.activeEditorCode,
-      activeEditorLanguage: parsed.data.activeEditorLanguage,
-    });
-    res.json({
-      sessionId: session.id,
-      cwd: session.cwd,
-      files: listSessionFiles(session),
-    });
+    try {
+      const session = getOrCreateWorkspaceSession({
+        sessionId: parsed.data.sessionId,
+        ownerId: req.authUser!.uid,
+        activeEditorCode: parsed.data.activeEditorCode,
+        activeEditorLanguage: parsed.data.activeEditorLanguage,
+        restoreFiles: parsed.data.restoreFiles,
+      });
+      res.json({
+        sessionId: session.id,
+        ownerId: session.ownerId,
+        cwd: session.cwd,
+        files: listSessionFiles(session),
+      });
+    } catch (err) {
+      if (err instanceof WorkspaceOwnershipError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
+      const message = err instanceof Error ? err.message : 'Oturum açılamadı.';
+      res.status(500).json({ error: message });
+    }
   }
 );
 
 app.post(
   '/api/terminal/file',
   (req, res, next) => enforceRateLimit(terminalLimiter, req, res, next),
-  (req: Request, res: Response) => {
+  requireAuthenticatedUser,
+  (req: AuthenticatedRequest, res: Response) => {
     const parsed = TerminalWriteFileSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz dosya yazma isteği.' });
       return;
     }
-    const session = getOrCreateWorkspaceSession({ sessionId: parsed.data.sessionId });
-    const written = writeWorkspaceFile(session, parsed.data.path, parsed.data.content);
-    if (!written.ok) {
-      res.status(400).json({ error: written.error });
-      return;
+    try {
+      const session = getOrCreateWorkspaceSession({
+        sessionId: parsed.data.sessionId,
+        ownerId: req.authUser!.uid,
+      });
+      const written = writeWorkspaceFile(session, parsed.data.path, parsed.data.content);
+      if (!written.ok) {
+        res.status(400).json({ error: written.error });
+        return;
+      }
+      res.json({
+        sessionId: session.id,
+        ownerId: session.ownerId,
+        cwd: session.cwd,
+        file: written.file,
+        files: listSessionFiles(session),
+      });
+    } catch (err) {
+      if (err instanceof WorkspaceOwnershipError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
+      const message = err instanceof Error ? err.message : 'Dosya kaydedilemedi.';
+      res.status(500).json({ error: message });
     }
-    res.json({
-      sessionId: session.id,
-      cwd: session.cwd,
-      file: written.file,
-      files: listSessionFiles(session),
-    });
   }
 );
 
 app.post(
   '/api/terminal/upload',
   (req, res, next) => enforceRateLimit(terminalLimiter, req, res, next),
-  (req: Request, res: Response) => {
+  requireAuthenticatedUser,
+  (req: AuthenticatedRequest, res: Response) => {
     const parsed = TerminalUploadRequestSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz dosya yükleme isteği.' });
       return;
     }
-    const result = uploadWorkspaceFiles({
-      sessionId: parsed.data.sessionId,
-      files: parsed.data.files,
-    });
-    res.json(result);
+    try {
+      const result = uploadWorkspaceFiles({
+        sessionId: parsed.data.sessionId,
+        ownerId: req.authUser!.uid,
+        files: parsed.data.files,
+      });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof WorkspaceOwnershipError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
+      const message = err instanceof Error ? err.message : 'Dosya yüklenemedi.';
+      res.status(500).json({ error: message });
+    }
   }
 );
 
 app.post(
   '/api/terminal/exec',
   (req, res, next) => enforceRateLimit(terminalLimiter, req, res, next),
-  async (req: Request, res: Response) => {
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
     const parsed = TerminalExecRequestSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz terminal komutu.' });
@@ -495,12 +579,17 @@ app.post(
     try {
       const result = await executeTerminalCommand({
         sessionId: parsed.data.sessionId,
+        ownerId: req.authUser!.uid,
         command: parsed.data.command,
         activeEditorCode: parsed.data.activeEditorCode,
         activeEditorLanguage: parsed.data.activeEditorLanguage,
       });
       res.json(result);
     } catch (err) {
+      if (err instanceof WorkspaceOwnershipError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
       const status = err instanceof GeminiServiceError ? err.status : 500;
       const message = err instanceof Error ? err.message : 'Terminal komutu çalıştırılamadı.';
       res.status(status).json({ error: message });
@@ -517,7 +606,11 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   next(err);
 });
 
+  return app;
+}
+
 async function startServer() {
+  const app = createApp();
   const isProd = process.env.NODE_ENV === 'production';
 
   if (!isProd) {
@@ -546,7 +639,11 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Sunucu başlatılamadı:', err);
-  process.exit(1);
-});
+const isMainEntry = Boolean(process.argv[1] && path.resolve(process.argv[1]) === __filename);
+if (isMainEntry) {
+  startServer().catch((err) => {
+    console.error('Sunucu başlatılamadı:', err);
+    process.exit(1);
+  });
+}
+

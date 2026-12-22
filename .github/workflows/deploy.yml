@@ -1,4 +1,4 @@
-name: CI - Build Check
+name: CI - Quality & Build Check
 
 on:
   push:
@@ -11,23 +11,37 @@ permissions:
   contents: read
 
 concurrency:
-  group: "build-${{ github.ref }}"
+  group: "ci-${{ github.ref }}"
   cancel-in-progress: true
 
 jobs:
-  build:
+  quality:
     runs-on: ubuntu-latest
     steps:
       - name: Depoyu indir
         uses: actions/checkout@v4
 
-      - name: Node.js kur
+      - name: Node.js 22 kur
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
+      - name: Python 3 kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Bağımlılıkları yükle
         run: npm install --no-audit --no-fund
+
+      - name: TypeScript tip ve sözdizimi denetimi (lint)
+        run: npm run lint
+
+      - name: Güvenlik kuralları denetimi (Firestore Rules)
+        run: npm run lint:rules
+
+      - name: Tüm otomatik test paketini çalıştır
+        run: npm test
 
       - name: Üretim derlemesini doğrula
         run: npm run build

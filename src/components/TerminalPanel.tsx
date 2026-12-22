@@ -7,6 +7,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
+import type { User } from 'firebase/auth';
 import {
   Check,
   Code2,
@@ -18,6 +19,7 @@ import {
   Hammer,
   Loader2,
   Lock,
+  LogIn,
   Maximize2,
   Minimize2,
   Play,
@@ -30,6 +32,11 @@ import {
   Upload,
   Wrench,
 } from 'lucide-react';
+import {
+  getFreshIdToken,
+  loadCloudWorkspaceFiles,
+  saveCloudWorkspaceFiles,
+} from '../firebase';
 import type {
   AnalysisEngineMode,
   BuildResult,
@@ -41,7 +48,7 @@ import type {
 } from '../../shared/contracts';
 import type { TerminalLine } from '../types';
 
-const SHELL_SESSION_STORAGE_KEY = 'ajan_shell_session_v1';
+const SHELL_SESSION_STORAGE_PREFIX = 'ajan_shell_session_v2_';
 const MAX_UPLOAD_COUNT = 25;
 const MAX_UPLOAD_FILE_BYTES = 262_144;
 const SKIP_FOLDER_NAMES = new Set(['node_modules', '.git', '.next', 'dist', 'build', '__pycache__']);
@@ -115,6 +122,10 @@ interface TerminalPanelProps {
   detectedLanguage: string;
   backendAvailable: boolean;
   engineMode?: AnalysisEngineMode;
+  firebaseUser?: User | null;
+  authReady?: boolean;
+  authBusy?: boolean;
+  onSignIn?: () => void;
   onAppendLines: (newLines: TerminalLine[]) => void;
   onClearLines: () => void;
   onLoadCodeToEditor: (code: string, language: string) => void;
@@ -154,6 +165,10 @@ function nowTimestamp(): string {
   return new Date().toLocaleTimeString('tr-TR', { hour12: false });
 }
 
+function getStorageKeyForUid(uid?: string | null): string {
+  return `${SHELL_SESSION_STORAGE_PREFIX}${uid ? uid.slice(0, 16) : 'anon'}`;
+}
+
 export function TerminalPanel({
   lines,
   originalCode,
@@ -161,6 +176,10 @@ export function TerminalPanel({
   detectedLanguage,
   backendAvailable,
   engineMode = 'local',
+  firebaseUser = null,
+  authReady = true,
+  authBusy = false,
+  onSignIn,
   onAppendLines,
   onClearLines,
   onLoadCodeToEditor,
@@ -168,16 +187,11 @@ export function TerminalPanel({
   pendingFileToSync,
   onConsumedPendingFile,
 }: TerminalPanelProps) {
-  const [sessionId, setSessionId] = useState<string>(() => {
-    try {
-      return localStorage.getItem(SHELL_SESSION_STORAGE_KEY) || '';
-    } catch {
-      return '';
-    }
-  });
+  const [sessionId, setSessionId] = useState<string>('');
   const [cwd, setCwd] = useState<string>('/');
   const [files, setFiles] = useState<WorkspaceFile[]>([]);
   const [selectedFilePath, setSelectedFilePath] = useState<string>('ornekler/sepet_hatali.js');
+  const [cloudSyncedAt, setCloudSyncedAt] = useState<string | null>(null);
 
   const [studioTab, setStudioTab] = useState<StudioStageTab>('editor');
   const [terminalExpanded, setTerminalExpanded] = useState<boolean>(false);
@@ -256,13 +270,33 @@ export function TerminalPanel({
     }
   }, []);
 
-  const persistSessionId = (id: string) => {
+  const persistSessionId = (id: string, uid?: string | null) => {
     setSessionId(id);
     try {
-      localStorage.setItem(SHELL_SESSION_STORAGE_KEY, id);
+      localStorage.setItem(getStorageKeyForUid(uid ?? firebaseUser?.uid), id);
     } catch {
       // Depolama engelliyse sessizce geç
     }
+  };
+
+  const getAuthorizedHeaders = async (): Promise<Record<string, string> | null> => {
+    const token = await getFreshIdToken(firebaseUser);
+    if (!token) return null;
+    return {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    };
+  };
+
+  const mirrorFilesToCloud = (sid: string, nextCwd: string, nextFiles: WorkspaceFile[]) => {
+    if (!firebaseUser || !firebaseUser.emailVerified || !sid || nextFiles.length === 0) return;
+    void saveCloudWorkspaceFiles(firebaseUser, sid, nextCwd, nextFiles)
+      .then(() => {
+        setCloudSyncedAt(nowTimestamp());
+      })
+      .catch((err) => {
+        console.error('Bulut eşitleme hatası:', err);
+      });
   };
 
   const openFileInStudio = (file: WorkspaceFile) => {
@@ -273,17 +307,42 @@ export function TerminalPanel({
     }
   };
 
-  const syncWorkspaceSession = async (announce = false) => {
-    if (!backendAvailable) return null;
+  const syncWorkspaceSession = async (announce = false, explicitSessionId?: string) => {
+    if (!backendAvailable || !firebaseUser) return null;
+    const headers = await getAuthorizedHeaders();
+    if (!headers) return null;
+
     setSyncing(true);
     try {
+      let storedSid = explicitSessionId ?? sessionId;
+      if (!storedSid) {
+        try {
+          storedSid = localStorage.getItem(getStorageKeyForUid(firebaseUser.uid)) || '';
+        } catch {
+          storedSid = '';
+        }
+      }
+
+      let restoreFiles: WorkspaceFile[] | undefined;
+      if (storedSid && firebaseUser.emailVerified) {
+        try {
+          const cloudFiles = await loadCloudWorkspaceFiles(firebaseUser.uid, storedSid);
+          if (cloudFiles.length > 0) {
+            restoreFiles = cloudFiles;
+          }
+        } catch {
+          // Buluttan okuma başarısızsa sunucu SQLite kopyasıyla devam et
+        }
+      }
+
       const resp = await fetch('/api/terminal/session', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
-          sessionId: sessionId || undefined,
+          sessionId: storedSid || undefined,
           activeEditorCode: originalCode.trim() ? originalCode : undefined,
           activeEditorLanguage: detectedLanguage || 'auto',
+          restoreFiles,
         }),
       });
       const data = (await resp.json()) as {
@@ -295,9 +354,10 @@ export function TerminalPanel({
       if (!resp.ok) {
         throw new Error(data.error || 'Çalışma alanı oturumu başlatılamadı.');
       }
-      persistSessionId(data.sessionId);
+      persistSessionId(data.sessionId, firebaseUser.uid);
       setCwd(data.cwd || '/');
       setFiles(data.files || []);
+      mirrorFilesToCloud(data.sessionId, data.cwd || '/', data.files || []);
 
       const active =
         data.files.find((f) => f.path === selectedFilePath) || data.files[0] || null;
@@ -310,7 +370,7 @@ export function TerminalPanel({
           {
             id: `term-sync-${Date.now()}`,
             kind: 'audit',
-            text: `Çalışma alanı editörle senkronlandı (${data.files.length} dosya · kök: ${data.cwd}).`,
+            text: `Çalışma alanı kalıcı veritabanı ve bulutla senkronlandı (${data.files.length} dosya · kök: ${data.cwd}).`,
             timestamp: nowTimestamp(),
           },
         ]);
@@ -334,27 +394,45 @@ export function TerminalPanel({
   };
 
   useEffect(() => {
-    if (!backendAvailable || initializedRef.current) return;
+    if (!authReady) return;
+    if (!firebaseUser) {
+      initializedRef.current = false;
+      setSessionId('');
+      setFiles([]);
+      setEditingFile(null);
+      setCloudSyncedAt(null);
+      return;
+    }
+    if (!backendAvailable) return;
+    let storedSid = '';
+    try {
+      storedSid = localStorage.getItem(getStorageKeyForUid(firebaseUser.uid)) || '';
+    } catch {
+      storedSid = '';
+    }
+    setSessionId(storedSid);
     initializedRef.current = true;
     void (async () => {
-      const synced = await syncWorkspaceSession(false);
+      const synced = await syncWorkspaceSession(false, storedSid);
       if (synced && lines.length === 0) {
         onAppendLines([
           {
             id: `term-boot-${Date.now()}`,
             kind: 'system',
-            text: `Tümleşik Stüdyo & İzole Linux Bash hazır (${synced.files.length} dosya). Üst çubuktan herhangi bir proje tarif edin veya komut girin ("help").`,
+            text: `Tümleşik Stüdyo & İzole Linux Bash hazır (${synced.files.length} dosya · sahip: ${firebaseUser.email || firebaseUser.uid}).`,
             timestamp: nowTimestamp(),
           },
         ]);
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [backendAvailable]);
+  }, [backendAvailable, authReady, firebaseUser?.uid]);
 
   useEffect(() => {
-    if (!pendingFileToSync || !backendAvailable) return;
+    if (!pendingFileToSync || !backendAvailable || !firebaseUser) return;
     void (async () => {
+      const headers = await getAuthorizedHeaders();
+      if (!headers) return;
       let activeSid = sessionId;
       if (!activeSid) {
         const synced = await syncWorkspaceSession(false);
@@ -365,7 +443,7 @@ export function TerminalPanel({
       try {
         const resp = await fetch('/api/terminal/file', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({
             sessionId: activeSid,
             path: pendingFileToSync.path,
@@ -380,8 +458,9 @@ export function TerminalPanel({
           error?: string;
         };
         if (resp.ok) {
-          persistSessionId(data.sessionId);
+          persistSessionId(data.sessionId, firebaseUser.uid);
           setFiles(data.files);
+          mirrorFilesToCloud(data.sessionId, data.cwd || '/', data.files);
           openFileInStudio(data.file);
           if (pendingFileToSync.previewHtml) {
             setPreviewHtml({ path: data.file.path, html: pendingFileToSync.previewHtml });
@@ -403,7 +482,7 @@ export function TerminalPanel({
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingFileToSync, backendAvailable]);
+  }, [pendingFileToSync, backendAvailable, firebaseUser?.uid]);
 
   const handleQuickOrchestrateBuild = async (e: FormEvent) => {
     e.preventDefault();
@@ -445,21 +524,28 @@ export function TerminalPanel({
 
       const savePath = `projeler/${built.filename.replace(/^\/+/, '')}`;
       if (sid) {
-        const writeResp = await fetch('/api/terminal/file', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            sessionId: sid,
-            path: savePath,
-            content: built.code,
-          }),
-        });
-        const writeData = (await writeResp.json()) as {
-          file?: WorkspaceFile;
-          files?: WorkspaceFile[];
-        };
-        if (writeResp.ok && writeData.files && writeData.file) {
+        const authHeaders = await getAuthorizedHeaders();
+        const writeResp = authHeaders
+          ? await fetch('/api/terminal/file', {
+              method: 'POST',
+              headers: authHeaders,
+              body: JSON.stringify({
+                sessionId: sid,
+                path: savePath,
+                content: built.code,
+              }),
+            })
+          : null;
+        const writeData = writeResp
+          ? ((await writeResp.json()) as {
+              file?: WorkspaceFile;
+              files?: WorkspaceFile[];
+              cwd?: string;
+            })
+          : null;
+        if (writeResp?.ok && writeData?.files && writeData.file) {
           setFiles(writeData.files);
+          mirrorFilesToCloud(sid, writeData.cwd || cwd || '/', writeData.files);
           openFileInStudio(writeData.file);
         } else {
           setSelectedFilePath(savePath);
@@ -572,9 +658,14 @@ export function TerminalPanel({
         return;
       }
 
+      const headers = await getAuthorizedHeaders();
+      if (!headers) {
+        throw new Error('Dosya yüklemek için Google hesabınızla oturum açmalısınız.');
+      }
+
       const resp = await fetch('/api/terminal/upload', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           sessionId: sid,
           files: readyFiles,
@@ -586,8 +677,9 @@ export function TerminalPanel({
       }
 
       const elapsedMs = Math.max(1, Math.round(performance.now() - t0));
-      persistSessionId(data.sessionId);
+      persistSessionId(data.sessionId, firebaseUser?.uid);
       setFiles(data.files);
+      mirrorFilesToCloud(data.sessionId, cwd, data.files);
       if (data.uploadedPaths[0]) {
         const firstUploaded = data.files.find((f) => f.path === data.uploadedPaths[0]);
         if (firstUploaded) {
@@ -767,6 +859,10 @@ export function TerminalPanel({
     ]);
 
     try {
+      const headers = await getAuthorizedHeaders();
+      if (!headers) {
+        throw new Error('Terminal komutları için Google hesabınızla oturum açmalısınız.');
+      }
       let sid = sessionId;
       if (!sid) {
         const synced = await syncWorkspaceSession(false);
@@ -778,7 +874,7 @@ export function TerminalPanel({
 
       const resp = await fetch('/api/terminal/exec', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           sessionId: sid,
           command: trimmed,
@@ -792,9 +888,12 @@ export function TerminalPanel({
         throw new Error(data.error || 'Terminal komutu çalıştırılamadı.');
       }
 
-      persistSessionId(data.sessionId);
+      persistSessionId(data.sessionId, firebaseUser?.uid);
       setCwd(data.cwd || '/');
       setFiles(data.files || []);
+      if (data.outputKind === 'files' || data.outputKind === 'fix' || data.outputKind === 'build') {
+        mirrorFilesToCloud(data.sessionId, data.cwd || '/', data.files || []);
+      }
       setLastDurationMs(data.durationMs);
       setLastExitCode(data.exitCode);
 
@@ -978,9 +1077,13 @@ export function TerminalPanel({
 
     setSavingFile(true);
     try {
+      const headers = await getAuthorizedHeaders();
+      if (!headers) {
+        throw new Error('Dosya oluşturmak için oturum açmanız gerekir.');
+      }
       const resp = await fetch('/api/terminal/file', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           sessionId: sid,
           path: cleaned,
@@ -990,12 +1093,14 @@ export function TerminalPanel({
       const data = (await resp.json()) as {
         file: WorkspaceFile;
         files: WorkspaceFile[];
+        cwd?: string;
         error?: string;
       };
       if (!resp.ok) {
         throw new Error(data.error || 'Dosya oluşturulamadı.');
       }
       setFiles(data.files);
+      mirrorFilesToCloud(sid, data.cwd || cwd, data.files);
       openFileInStudio(data.file);
       setStudioTab('editor');
       setShowNewFileForm(false);
@@ -1026,9 +1131,13 @@ export function TerminalPanel({
     const contentToSave = overrideContent !== undefined ? overrideContent : editingFile.content;
     setSavingFile(true);
     try {
+      const headers = await getAuthorizedHeaders();
+      if (!headers) {
+        throw new Error('Dosya kaydetmek için oturum açmanız gerekir.');
+      }
       const resp = await fetch('/api/terminal/file', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           sessionId,
           path: editingFile.path,
@@ -1038,12 +1147,14 @@ export function TerminalPanel({
       const data = (await resp.json()) as {
         file: WorkspaceFile;
         files: WorkspaceFile[];
+        cwd?: string;
         error?: string;
       };
       if (!resp.ok) {
         throw new Error(data.error || 'Dosya kaydedilemedi.');
       }
       setFiles(data.files);
+      mirrorFilesToCloud(sessionId, data.cwd || cwd, data.files);
       setEditingFile({ path: data.file.path, content: data.file.content, language: data.file.language });
       if (data.file.language === 'HTML') {
         setPreviewHtml({ path: data.file.path, html: data.file.content });
@@ -1257,6 +1368,37 @@ export function TerminalPanel({
         </div>
       )}
 
+      {authReady && !firebaseUser && (
+        <section className="rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] p-5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-white text-[#1D4ED8] border border-[#BFDBFE]">
+                <Lock className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold text-[#0F172A]">
+                  Kişisel Çalışma Alanı Kimlik Doğrulaması Gerekli
+                </h3>
+                <p className="mt-1 max-w-2xl text-xs leading-relaxed text-[#334155]">
+                  Terminal oturumunuz ve dosyalarınız başka istemcilerden tamamen izole edilir. Sunucu
+                  yeniden başlatılsa dahi dosyalarınızın kalıcı veritabanı ve Firestore hesabınızda
+                  korunması için Google hesabınızla oturum açın.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={authBusy || !onSignIn}
+              onClick={onSignIn}
+              className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg bg-[#1D4ED8] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50"
+            >
+              {authBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <LogIn className="h-4 w-4" />}
+              <span>Google ile Oturum Aç ve Stüdyoyu Başlat</span>
+            </button>
+          </div>
+        </section>
+      )}
+
       {/* Üst Başlık ve Hızlı Orkestratör Komut Çubuğu */}
       <section className="rounded-xl border border-[#E2E5EA] bg-white p-4">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F1F5F9] pb-3.5">
@@ -1267,6 +1409,11 @@ export function TerminalPanel({
             <p className="mt-0.5 text-xs text-[#64748B]">
               Tek çalışma alanında doğal dilden kod üretin, A1–A7 ile denetleyip otomatik düzeltin,
               canlı önizleyin ve gerçek Linux Bash (<span className="font-mono">{cwd}</span>) çalıştırın.
+              {firebaseUser && (
+                <span className="ml-2 font-medium text-[#15803D]">
+                  · Sahip: {firebaseUser.email || firebaseUser.uid} (Kalıcı DB{cloudSyncedAt ? ` · Bulut ${cloudSyncedAt}` : ''})
+                </span>
+              )}
             </p>
           </div>
 

@@ -2446,5 +2446,3 @@ evaluateScenario(true);`;
 
   return wrapHtml(opts.title, opts.darkTheme, body, script);
 }
-
-
