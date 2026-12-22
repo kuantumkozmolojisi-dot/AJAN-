@@ -1,72 +1,96 @@
 /**
- * Ajan Laboratuvarı — Temel Veri Tipleri
+ * Kod Analiz Ajanı — Temel Veri Tipleri
  *
- * Bu dosya sistemdeki tüm ajanların, 1-0 (binary) paketlerin,
- * kuralların, terminal çıktılarının ve senaryoların yapısını tanımlar.
+ * Tüm analiz aşamaları (Statik Tarama, Derin Akıl Yürütme, Canlı Doğrulama,
+ * Denetçi Sentezi) bu ortak sözleşme üzerinden haberleşir.
  */
 
-export type ScenarioId = 'apple' | 'code_terminal';
+export type AnalysisSeverity = 'critical' | 'high' | 'medium' | 'low' | 'info';
 
-export type NodeStatus = 'idle' | 'running' | 'ok' | 'warning' | 'error';
+export type AnalysisCategory =
+  | 'bug'
+  | 'syntax'
+  | 'logic'
+  | 'security'
+  | 'performance'
+  | 'maintainability';
 
-export type ActiveTab = 'flow' | 'binary' | 'terminal' | 'code';
+export type AnalysisFocus = 'all' | 'bugs' | 'security' | 'performance';
+
+export type AnalysisVerdict = 'clean' | 'needs_attention' | 'critical';
+
+export type AgentSource = 'static' | 'deep' | 'runtime';
+
+export type PipelineStepStatus = 'idle' | 'running' | 'ok' | 'warning' | 'error' | 'skipped';
+
+export type ActiveTab = 'analyze' | 'diff' | 'terminal' | 'architecture';
 
 /**
- * Bir ajanın bilgi tabanındaki tek bir kayıt.
- * Örneğin: anahtar = "renk", değer = "Kırmızı, yeşil veya sarı olabilir."
+ * Tek bir kod hatası / güvenlik açığı / iyileştirme bulgusu.
  */
-export interface KnowledgeFact {
+export interface CodeIssue {
   id: string;
-  key: string;
-  label: string;
-  value: string;
-  enabled: boolean;
+  source: AgentSource;
+  title: string;
+  severity: AnalysisSeverity;
+  category: AnalysisCategory;
+  line: number;
+  endLine?: number;
+  explanation: string;
+  impact: string;
+  fixSuggestion: string;
+  fixedSnippet?: string;
 }
 
 /**
- * Denetçi ajanın kontrol ettiği kural.
- * Beklenen kelime cevapta (veya terminal çıktısında) yoksa hata üretir.
+ * Statik tarama ajanının çıkardığı yapısal metrikler.
  */
-export interface AuditRule {
-  id: string;
-  label: string;
-  expectedTerm: string;
-  target: 'question' | 'answer' | 'stdout';
-  severity: 'error' | 'warning';
-  enabled: boolean;
+export interface CodeMetrics {
+  totalLines: number;
+  nonEmptyLines: number;
+  commentLines: number;
+  estimatedFunctions: number;
+  estimatedBranches: number;
+  maxNestingDepth: number;
+  detectedLanguage: string;
+  hasSyntaxError: boolean;
 }
 
 /**
- * Bir ajandan diğerine gönderilen 1-0 (binary) paket.
- * Tersine mühendislik inceleyicisi bu paketin byte ve bit dizisini açar.
+ * Çoklu ajan akışındaki tek bir aşamanın canlı durumu.
  */
-export interface BinaryPacket {
-  id: string;
-  fromAgentId: string;
-  toAgentId: string;
-  label: string;
-  timestamp: string;
-  originalText: string;
-  transmittedBytes: number[];
-  originalChecksum: string;
-  transmittedChecksum: string;
-  corruptedBitPositions: Array<{ byteIndex: number; bitIndex: number }>;
-  decodedText: string;
-  isIntegrityValid: boolean;
-}
-
-/**
- * Akış şemasındaki tek bir ajan düğümü.
- */
-export interface AgentNodeDef {
-  id: string;
+export interface PipelineStepState {
+  id: 'static' | 'deep' | 'runtime' | 'synthesizer';
   code: string;
   name: string;
   role: string;
+  status: PipelineStepStatus;
   summary: string;
-  status: NodeStatus;
-  lastOutput: string;
   durationMs: number | null;
+}
+
+/**
+ * Sunucudan (/api/analyze) gelen yapılandırılmış derin analiz yanıtı.
+ */
+export interface DeepAnalysisResponse {
+  detectedLanguage: string;
+  summary: string;
+  verdict: AnalysisVerdict;
+  issues: Array<{
+    title: string;
+    severity: AnalysisSeverity;
+    category: AnalysisCategory;
+    line: number;
+    endLine?: number;
+    explanation: string;
+    impact: string;
+    fixSuggestion: string;
+    fixedSnippet?: string;
+  }>;
+  fixedCode: string;
+  improvements: string[];
+  testIdeas: string[];
+  durationMs?: number;
 }
 
 /**
@@ -80,75 +104,36 @@ export interface TerminalLine {
 }
 
 /**
- * Kod üreten ajanın seçebileceği hazır görev şablonu.
+ * Kullanıcının tek tıkla deneyebileceği gerçekçi hatalı kod örnekleri.
  */
-export interface CodeTaskTemplate {
+export interface CodeSample {
   id: string;
   title: string;
-  prompt: string;
+  language: string;
+  summary: string;
   code: string;
-  expectedOutputIncludes: string;
 }
 
 /**
- * Çalıştırma sonunda üretilen adım günlüğü.
+ * Geçmişte yapılan analiz kaydı (tarayıcıda localStorage üzerinde saklanır).
  */
-export interface ExecutionLogEntry {
+export interface AnalysisHistoryItem {
   id: string;
-  stepIndex: number;
-  agentId: string;
-  agentName: string;
-  status: Exclude<NodeStatus, 'idle' | 'running'>;
-  message: string;
-  detail?: string;
-  timestamp: string;
+  title: string;
+  language: string;
+  verdict: AnalysisVerdict;
+  issueCount: number;
+  criticalCount: number;
+  createdAt: string;
+  code: string;
 }
 
 /**
- * Elma senaryosunun düzenlenebilir yapılandırması.
+ * Satır bazlı diff sonucu.
  */
-export interface AppleScenarioConfig {
-  questionPrompt: string;
-  expectedQuestionTerm: string;
-  facts: KnowledgeFact[];
-  auditRules: AuditRule[];
-  requireChecksumMatch: boolean;
-}
-
-/**
- * Kod → Terminal senaryosunun düzenlenebilir yapılandırması.
- */
-export interface CodeScenarioConfig {
-  selectedTaskId: string;
-  customCode: string;
-  autoExecuteInTerminal: boolean;
-  blockUnsafePatterns: boolean;
-  expectedOutputTerm: string;
-  auditRules: AuditRule[];
-  requireChecksumMatch: boolean;
-}
-
-/**
- * Tek bir senaryo çalıştırmasının tam sonucu.
- */
-export interface PipelineRunResult {
-  scenarioId: ScenarioId;
-  nodes: AgentNodeDef[];
-  packets: BinaryPacket[];
-  logs: ExecutionLogEntry[];
-  terminalLines: TerminalLine[];
-  overallStatus: 'ok' | 'warning' | 'error';
-  errorCount: number;
-  warningCount: number;
-  runAt: string;
-}
-
-/**
- * Bit bozma (bit flip) ayarı. Kullanıcı 1-0 inceleyicide bir biti çevirdiğinde
- * o değişiklik burada saklanır ve bir sonraki çalıştırmada hatta enjekte edilir.
- */
-export interface BitFaultInjection {
-  packetId: string;
-  byteIndex: number;
-  bitIndex: number; // 0 = en anlamlı bit (MSB), 7 = en anlamsız bit (LSB)
+export interface DiffLine {
+  type: 'same' | 'removed' | 'added';
+  oldLineNo: number | null;
+  newLineNo: number | null;
+  text: string;
 }

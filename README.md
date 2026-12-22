@@ -1,71 +1,58 @@
-# Ajan Laboratuvarı
+# Kod Denetim Ajanı
 
-**Canlı uygulama:** https://ajan-laboratuvari.vercel.app
+Bu depo, yapıştırılan veya yüklenen herhangi bir kodu **4 aşamalı gerçek bir ajan hattından** geçirerek sözdizimi, mantık, güvenlik, performans ve çalışma zamanı hatalarını tespit eden, düzeltilmiş kodu üreten ve doğrulayan bir kod inceleme uygulamasıdır.
 
-Bu depo, yapay zekâ modeli kullanmadan çalışan; deterministik kurallar, 1-0 (binary) veri paketleri ve tarayıcı içinde JavaScript çalıştırma üzerinden çoklu ajan iletişimini incelemek için hazırlanmış bir eğitim prototipidir.
+## Ajan Mimarisi
 
-## Sistem Nasıl Çalışır?
-
-İki ana senaryo ve bir binary inceleme aracı içerir:
-
-### 1. Elma Bilgi Zinciri (Kural ve Denetim Modeli)
-- **Ajan A (Soran Ajan):** Tanımlanan soruyu üretir ve 8-bit 1-0 (binary) paketine dönüştürür.
-- **Ajan B (Bilgi Ajanı — Elma):** `src/engine/presets.ts` içindeki etkin bilgi kayıtlarını birleştirerek cevap üretir.
-- **Ajan C (Denetçi):** Soru ve cevapları yapılandırılmış denetim kuralları ile checksum bütünlüğüne göre kontrol eder.
-
-Bu senaryoda bilgi tabanı önceden tanımlıdır. Ajan kendi kendine araştırma yapmaz veya yeni bilgi öğrenmez.
-
-### 2. Kod → Terminal Zinciri
-- **Ajan A (Kod Yazan):** Seçilen görev veya kullanıcı kodunu paketler.
-- **Ajan B (Terminal Yazıcı):** Kodu alır, terminale aktarır ve güvenlik desenlerini kontrol eder.
-- **Ajan C (Terminal Çalıştırıcı):** JavaScript kodunu tarayıcıda çalıştırır; `console.log` çıktısını, dönüş değerini ve çalışma süresini yakalar.
-- **Ajan D (Doğrulayıcı):** Çıktıyı beklenen ifadeler ve denetim kurallarıyla karşılaştırır.
-
-> **Güvenlik notu:** Terminal yürütücüsü eğitim amaçlı bir simülatördür; gerçek bir güvenlik sandbox'ı değildir. Desen tabanlı filtre tüm zararlı JavaScript'i engellemeyi garanti etmez. Güvenilmeyen kodları çalıştırmayın.
-
-### 3. 1-0 (Binary) Tersine Mühendislik İnceleyici
-Her mesaj UTF-8 byte dizisine, ardından 8-bit `0`/`1` kodlarına dönüştürülür (`src/engine/binaryCodec.ts`). İnceleyicide bitleri elle değiştirebilir, checksum değişimini ve denetçinin bozulmayı nasıl tespit ettiğini gözlemleyebilirsiniz.
+1. **A1 — Statik Tarama Ajanı (`src/engine/staticAnalyzer.ts`):**
+   - Dil algılama (JavaScript, TypeScript, Python, SQL, C/C++, Java, Go, Rust, PHP, JSON, HTML)
+   - Parantez/ayraç dengesi ve iç içe geçme derinliği kontrolü
+   - Gerçek JavaScript ve JSON ayrıştırma (parser) doğrulaması
+   - 14 adet güvenlik, mantık ve kalite kuralı (SQL enjeksiyonu, XSS, `eval`, sabitlenmiş anahtar, off-by-one döngü, `if (x = y)`, boş `catch`, Python mutable default vb.)
+2. **A2 — Derin Akıl Yürütme Ajanı (`server.ts` → `/api/analyze`):**
+   - Ön statik sinyalleri doğrular, yanlış alarmları eler
+   - Semantik mantık hatalarını, sınır durumlarını, yarış koşullarını ve güvenlik açıklarını satır numaralarıyla raporlar
+   - Tüm hataları gideren tam ve çalıştırılabilir `fixedCode` çıktısını üretir
+   - Ayrıca `/api/ask-agent` üzerinden analiz edilen kodla ilgili takip sorularını yanıtlar
+3. **A3 — Canlı Doğrulama Ajanı (`src/engine/sandboxRuntime.ts`):**
+   - JavaScript kodlarını izole konsol ile tarayıcı içinde gerçekten çalıştırır
+   - Orijinal kodun ürettiği hatayı ve düzeltilmiş kodun çalışmasını yan yana doğrular
+4. **A4 — Rapor ve Çözüm Sentezi (`src/App.tsx` + `src/engine/diffEngine.ts`):**
+   - Tüm ajanların bulgularını önem sırasına göre birleştirir ve tekrarları eler
+   - LCS algoritmasıyla satır bazlı diff (karşılaştırma) tablosu üretir
 
 ## Dosya Yapısı
 
 ```text
+server.ts                          # Express sunucu ve /api/analyze, /api/ask-agent uç noktaları
 src/
-├── types.ts                       # Ajan, paket, kural, terminal ve senaryo tipleri
+├── types.ts                       # Ortak veri tipleri
 ├── engine/
-│   ├── binaryCodec.ts             # UTF-8, binary, hex ve checksum işlemleri
-│   ├── sandboxRuntime.ts          # Eğitim amaçlı JS çalıştırıcı ve desen filtresi
-│   ├── presets.ts                 # Elma bilgi tabanı ve hazır kod görevleri
-│   └── agentEngine.ts             # Ajan zincirlerini adım adım çalıştıran motor
+│   ├── staticAnalyzer.ts          # Çok dilli statik tarama ve karmaşıklık motoru
+│   ├── sandboxRuntime.ts          # İzole JavaScript terminal çalıştırıcısı
+│   ├── diffEngine.ts              # LCS satır bazlı diff hesaplayıcı
+│   └── codeSamples.ts             # Gerçekçi hatalı test örnekleri (JS/Node/Python/TS)
 ├── components/
-│   ├── FlowStage.tsx              # Etkileşimli ajan akışı
-│   ├── RuleInspector.tsx          # Bilgi, kural ve kod düzenleyicisi
-│   ├── BinaryInspector.tsx        # Bit inceleyici ve bit bozma testi
-│   ├── TerminalPanel.tsx          # Sanal terminal
-│   └── CodeExplorer.tsx           # Kaynak kod rehberi
-├── App.tsx                        # Ana uygulama ve localStorage yönetimi
-└── index.css                      # Tasarım kuralları
-.github/workflows/deploy.yml       # GitHub Actions derleme doğrulaması
+│   ├── AgentPipelineBar.tsx       # 4 aşamalı canlı ajan durum şeridi
+│   ├── CodeEditorPanel.tsx        # Satır numaralı kod editörü ve dosya yükleyici
+│   ├── FindingsPanel.tsx          # Filtrelenebilir rapor ve takip soru formu
+│   ├── DiffViewer.tsx             # Satır bazlı karşılaştırma görünümü
+│   ├── TerminalPanel.tsx          # Orijinal vs düzeltilmiş canlı doğrulama terminali
+│   └── ArchitectureExplorer.tsx   # Gerçek kaynak kod görüntüleyici
+└── App.tsx                        # Ana uygulama kabuğu
 ```
 
-## Yerel Geliştirme
+## Çalıştırma
 
 ```bash
 npm install
 npm run dev
 ```
 
-Üretim derlemesi:
+`.env.example` dosyasındaki `GEMINI_API_KEY` ortam değişkeni sunucu tarafında tanımlandığında derin analiz (`/api/analyze`) ve soru-cevap (`/api/ask-agent`) özellikleri tam kapasite çalışır.
 
-```bash
-npm run build
-```
+## Güvenlik Notları
 
-## Yayınlama
-
-Uygulama Vercel üzerinde yayınlanır ve GitHub deposuna bağlıdır. `main` dalına gönderilen yeni commit'ler Vercel tarafından otomatik olarak üretim ortamına dağıtılır.
-
-- **Canlı adres:** https://ajan-laboratuvari.vercel.app
-- **Kaynak depo:** https://github.com/kuantumkozmolojisi-dot/AJAN-
-- **Üretim dalı:** `main`
-
-GitHub Actions iş akışı derlemeyi doğrular; site dağıtımını Vercel Git entegrasyonu gerçekleştirir.
+- API anahtarı yalnızca sunucu tarafında (`server.ts`) okunur; tarayıcıya gönderilmez.
+- `/api/analyze` ve `/api/ask-agent` uç noktaları girdi boyutu ve tür doğrulaması yapar.
+- Gönderilen kod içindeki yorum ve metinler komut değil, yalnızca analiz verisi olarak işlenir.
