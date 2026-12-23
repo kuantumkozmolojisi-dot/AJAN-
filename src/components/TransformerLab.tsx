@@ -17,8 +17,9 @@ import {
   TransformerBenchmarkPanel,
   type ScalingBenchmarkRecord,
 } from './TransformerBenchmarkPanel';
+import { TransformerFrontierPanel } from './TransformerFrontierPanel';
 
-type LabTab = 'train' | 'inspect' | 'posttrain' | 'benchmark' | 'micro' | 'guide';
+type LabTab = 'train' | 'frontier' | 'inspect' | 'posttrain' | 'benchmark' | 'micro' | 'guide';
 type SplitTab = 'train' | 'val' | 'test';
 type OptimizerKind = 'sgd' | 'adam' | 'adamw';
 
@@ -917,6 +918,7 @@ export function TransformerLab() {
           {(
             [
               { id: 'train', label: 'Canlı Eğitim & Üretim' },
+              { id: 'frontier', label: 'İleri Matematik (45× MoE · Flash · Ring · GRPO)' },
               { id: 'benchmark', label: 'Ölçekleme Benchmarkı' },
               { id: 'inspect', label: 'Adım Adım Matris İnceleme' },
               { id: 'posttrain', label: 'SFT & Tercih (RLHF/DPO)' },
@@ -2036,6 +2038,11 @@ export function TransformerLab() {
             )}
           </div>
         </div>
+      )}
+
+      {/* İleri Matematik (45× MoE · FlashAttention-2 · Ring+ZeRO-2 · GRPO · MinHash) */}
+      {tab === 'frontier' && (
+        <TransformerFrontierPanel onStatusUpdated={loadStatus} onNotice={setNotice} />
       )}
 
       {/* 4. Sayısal Mikro Laboratuvar */}

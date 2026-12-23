@@ -15,12 +15,20 @@ import {
   ExecuteRequestSchema,
   TransformerArchitectureSchema,
   TransformerBenchmarkSchema,
+  TransformerClusterPlanSchema,
   TransformerCorpusSchema,
+  TransformerCurateCorpusSchema,
   TransformerDistributedTrainSchema,
   TransformerDpoSchema,
+  TransformerFlashVerifySchema,
   TransformerGenerateSchema,
+  TransformerGrpoSchema,
   TransformerInspectSchema,
+  TransformerMoeInitSchema,
+  TransformerMoeTrainSchema,
   TransformerResetSchema,
+  TransformerRewardTrainSchema,
+  TransformerRingZero2Schema,
   TransformerSftSchema,
   TransformerSplitsSchema,
   TransformerTrainSchema,
@@ -50,6 +58,19 @@ import {
   verifyAnalyticalGradientNumerical,
 } from './server/transformerEngine.ts';
 import { runDistributedPretrain, runScalingBenchmark } from './server/transformerDistributed.ts';
+import { verifyFlashAttentionEquivalence } from './server/flashAttention.ts';
+import {
+  analyzeClusterAndGenerateScript,
+  curateAndPackMultiDomainCorpus,
+  getMoeStatus,
+  initMoeModel,
+  releaseActiveMoeModel,
+  runGrpoAlignmentStep,
+  runMoeTrainSteps,
+  runRingZero2DistributedTrain,
+  testMoeLongContextFlashPass,
+  trainBradleyTerryRewardModel,
+} from './server/advancedMathEngine.ts';
 import {
   deleteBrainEpisode,
   exportBrainSnapshot,
@@ -543,6 +564,158 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
         return;
       }
       res.json(resetTransformerToScratch(parsed.data.presetId));
+    }
+  );
+
+  // --- İleri Matematiksel Altyapı: FlashAttention-2 O(T), 45× Sparse MoE, Ring+ZeRO-2, GRPO, MinHash ---
+  app.post(
+    '/api/transformer/flash-verify',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = TransformerFlashVerifySchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz FlashAttention parametresi.' });
+        return;
+      }
+      try {
+        const equivalence = verifyFlashAttentionEquivalence(48);
+        const longContext = testMoeLongContextFlashPass(parsed.data.seqLen);
+        res.json({ equivalence, longContext });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'FlashAttention doğrulaması başarısız.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/transformer/moe/status',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (_req: Request, res: Response) => {
+      res.json(getMoeStatus());
+    }
+  );
+
+  app.post(
+    '/api/transformer/moe/init',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = TransformerMoeInitSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz MoE profil parametresi.' });
+        return;
+      }
+      try {
+        res.json(initMoeModel(parsed.data.presetId));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : '45× Sparse MoE başlatılamadı.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/transformer/moe/release',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (_req: Request, res: Response) => {
+      const released = releaseActiveMoeModel();
+      res.json({ released, status: getMoeStatus() });
+    }
+  );
+
+  app.post(
+    '/api/transformer/moe/train',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = TransformerMoeTrainSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz MoE eğitim parametresi.' });
+        return;
+      }
+      try {
+        res.json(runMoeTrainSteps(parsed.data));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'MoE eğitimi başarısız.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/transformer/train-ring-zero2',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    async (req: Request, res: Response) => {
+      const parsed = TransformerRingZero2Schema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz Ring/ZeRO-2 parametresi.' });
+        return;
+      }
+      try {
+        res.json(await runRingZero2DistributedTrain(parsed.data));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Ring + ZeRO-2 eğitimi başarısız.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/transformer/cluster-plan',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = TransformerClusterPlanSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz küme planı parametresi.' });
+        return;
+      }
+      res.json(analyzeClusterAndGenerateScript(parsed.data));
+    }
+  );
+
+  app.post(
+    '/api/transformer/reward-train',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = TransformerRewardTrainSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz ödül modeli parametresi.' });
+        return;
+      }
+      try {
+        res.json(trainBradleyTerryRewardModel(parsed.data));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Bradley-Terry ödül eğitimi başarısız.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/transformer/grpo',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = TransformerGrpoSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz GRPO parametresi.' });
+        return;
+      }
+      try {
+        res.json(runGrpoAlignmentStep(parsed.data));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'GRPO hizalama adımı başarısız.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/transformer/curate-corpus',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = TransformerCurateCorpusSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz veri kürasyon parametresi.' });
+        return;
+      }
+      try {
+        res.json(curateAndPackMultiDomainCorpus(parsed.data));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Çok alanlı külliyat kürasyonu başarısız.' });
+      }
     }
   );
 

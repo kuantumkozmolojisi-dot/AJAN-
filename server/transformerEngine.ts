@@ -2010,13 +2010,13 @@ export function resetTransformerDbForTests(customPath?: string): void {
   if (customPath !== undefined) process.env.TRANSFORMER_DB_PATH = customPath;
 }
 
-function getMeta(db: DatabaseSync, key: string, fallback = ''): string {
+export function getMeta(db: DatabaseSync, key: string, fallback = ''): string {
   const row = db.prepare('SELECT value FROM gpt_meta WHERE key = ?').get(key) as
     | { value: string }
     | undefined;
   return row ? row.value : fallback;
 }
-function setMeta(db: DatabaseSync, key: string, value: string): void {
+export function setMeta(db: DatabaseSync, key: string, value: string): void {
   db.prepare(
     'INSERT INTO gpt_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
   ).run(key, value);
@@ -2835,7 +2835,7 @@ function l2Norm(arr: ArrayLike<number>, start: number, len: number): number {
   return Number(Math.sqrt(sq).toFixed(4));
 }
 
-function cloneWeights(w: ModelWeights): ModelWeights {
+export function cloneWeights(w: ModelWeights): ModelWeights {
   return {
     tokenEmb: new Float64Array(w.tokenEmb),
     layers: w.layers.map((l) => ({

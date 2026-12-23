@@ -62,6 +62,25 @@ import {
   verifyAnalyticalGradientNumerical,
 } from '../server/transformerEngine.ts';
 import { runDistributedPretrain, runScalingBenchmark } from '../server/transformerDistributed.ts';
+import { verifyFlashAttentionEquivalence } from '../server/flashAttention.ts';
+import {
+  buildPackedTokenShards,
+  deduplicateCorpusMinHash,
+  generateDiverseMultiDomainCorpus,
+  readPackedShardBlock,
+} from '../server/corpusCurator.ts';
+import {
+  analyzeClusterAndGenerateScript,
+  getMoeStatus,
+  initMoeModel,
+  newtonSchulzOrthogonalize,
+  releaseActiveMoeModel,
+  runGrpoAlignmentStep,
+  runMoeTrainSteps,
+  runRingZero2DistributedTrain,
+  testMoeLongContextFlashPass,
+  trainBradleyTerryRewardModel,
+} from '../server/advancedMathEngine.ts';
 import { computeLineDiff } from '../src/engine/diffEngine.ts';
 import { CODE_SAMPLES } from '../src/engine/codeSamples.ts';
 import { runLocalA4DesignTests } from '../server/localTestDesigner.ts';
@@ -2165,6 +2184,145 @@ test('49. İleri seviye GPT yükseltmeleri: 256d/8L (4.5M+) ve 256d/20L (11.2M+)
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('50. FlashAttention-2 O(T) matematiksel eşdeğerliği, 11.520 token (45× bağlam), Muon Newton-Schulz ortogonalizasyonu ve MinHash-LSH + sıfır-padding ikili disk shard doğrulaması', () => {
+  // 1. FlashAttention-2 Online-Softmax vs O(T^2) Standart Dikkat birebir eşdeğerlik (forward, dQ, dK, dV)
+  const eq = verifyFlashAttentionEquivalence(48);
+  assert.ok(eq.maxForwardDiff < 1e-10, `Flash forward farkı yüksek: ${eq.maxForwardDiff}`);
+  assert.ok(eq.maxDqDiff < 1e-10, `Flash dQ farkı yüksek: ${eq.maxDqDiff}`);
+  assert.ok(eq.maxDkDiff < 1e-10, `Flash dK farkı yüksek: ${eq.maxDkDiff}`);
+  assert.ok(eq.maxDvDiff < 1e-10, `Flash dV farkı yüksek: ${eq.maxDvDiff}`);
+  assert.ok(eq.flashBytes < eq.denseBytes);
+
+  // 2. 45× Bağlam Uzunluğu (11.520 token) O(T) FlashAttention-2 geçişi (~8.5 GB yerine <150 MB)
+  const longCtx = testMoeLongContextFlashPass(11520);
+  assert.equal(longCtx.seqLen, 11520);
+  assert.equal(longCtx.contextMultiplierVs256, 45);
+  assert.ok(longCtx.memorySavedPct > 99, `Beklenen >%99 bellek tasarrufu, gelen: ${longCtx.memorySavedPct}`);
+  assert.ok(longCtx.flashBytesAllocated < longCtx.denseEquivalentBytes);
+
+  // 3. Muon 5-adımlı Newton-Schulz Ortogonalizasyonu: ||X X^T - I||_F / sqrt(r) küçülmeli
+  const r = 24;
+  const mat = new Float64Array(r * r);
+  for (let i = 0; i < r * r; i++) mat[i] = Math.sin(i * 0.73) * 0.8 + (i % (r + 1) === 0 ? 1.1 : 0);
+  const ortho = newtonSchulzOrthogonalize(mat, r, r, 5);
+  assert.ok(ortho.orthoError < 0.08, `Newton-Schulz ortogonallik hatası yüksek: ${ortho.orthoError}`);
+
+  // 4. 7 Alanlı Külliyat + MinHash-LSH tekilleştirme + Sıfır-Padding İkili Disk Shard
+  const raw7 = generateDiverseMultiDomainCorpus({ includeSyntheticVariations: true });
+  const domainSet = new Set(raw7.map((e) => e.domain));
+  assert.equal(domainSet.size, 7);
+  const withDups = [...raw7, { ...raw7[0] }, { ...raw7[1], text: `${raw7[1].text} ` }, { ...raw7[5] }];
+  const deduped = deduplicateCorpusMinHash(withDups, 0.72);
+  assert.ok(deduped.duplicatesRemoved >= 3, `Yakın kopyalar elenmeli: ${deduped.duplicatesRemoved}`);
+  assert.ok(deduped.uniqueCount < withDups.length);
+
+  const syntheticSeqs = deduped.entries.slice(0, 32).map((e, idx) =>
+    Array.from({ length: 18 + (idx % 12) }, (_, j) => ((idx * 7 + j + e.text.length) % 120) + 4)
+  );
+  const shardRep = buildPackedTokenShards(syntheticSeqs, 64, 3, 4);
+  assert.equal(shardRep.paddingWastePct, 0);
+  assert.ok(shardRep.shardFiles.length >= 1);
+  const restoredBlocks = readPackedShardBlock(shardRep.shardDir, shardRep.shardFiles[0]);
+  assert.ok(restoredBlocks.length >= 1);
+  assert.equal(restoredBlocks[0].length, 64);
+});
+
+test('51. 45×+ Sparse MoE (211.7M+ param, 11.520 ctx) Float32/Adafactor/Muon eğitimi, gerçek Ring All-Reduce + ZeRO-Stage-2, 3D Küme Planı, Bradley-Terry RM ve GRPO hizalama doğrulanır', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-frontier45-'));
+  const dbPath = path.join(tmpDir, 'transformer_frontier45.db');
+  const prevPath = process.env.TRANSFORMER_DB_PATH;
+  resetTransformerDbForTests(dbPath);
+
+  try {
+    // 1. 45×+ Sparse MoE Başlatma ve Eğitim (Adafactor Rank-1 + Muon + WSD + Disk Packed Shards)
+    const moeInit = initMoeModel('moe-205m-45x');
+    assert.equal(moeInit.initialized, true);
+    assert.ok(
+      moeInit.totalParameters > 203_500_000,
+      `45× parametre (>203.5M) bekleniyordu, gelen: ${moeInit.totalParameters}`
+    );
+    assert.ok(moeInit.paramMultiplierVsFrontier256 >= 45, `Param çarpanı >=45 olmalı: ${moeInit.paramMultiplierVsFrontier256}`);
+    assert.equal(moeInit.contextMultiplierVsFrontier256, 45);
+    assert.ok(moeInit.activeParametersPerToken < moeInit.totalParameters * 0.25);
+
+    const moeTrained = runMoeTrainSteps({
+      presetId: 'moe-205m-45x',
+      steps: 2,
+      lr: 0.002,
+      useMuon: true,
+      usePackedShards: true,
+    });
+    assert.ok(Number.isFinite(moeTrained.lossBefore) && Number.isFinite(moeTrained.lossAfter));
+    assert.ok(
+      moeTrained.lossAfter < moeTrained.lossBefore,
+      `Sparse MoE kaybı düşmeli: ${moeTrained.lossBefore} -> ${moeTrained.lossAfter}`
+    );
+    assert.ok(moeTrained.orthoErrorLast !== null && moeTrained.orthoErrorLast < 0.2);
+    assert.ok(moeTrained.chinchilla.chinchillaOptimalTokens > 3e8);
+    assert.ok(moeTrained.chinchilla.targetTokenBudget >= 1e9);
+
+    // 45× MoE belleğini worker_threads aşamasından önce temizle
+    assert.equal(releaseActiveMoeModel(), true);
+    assert.equal(getMoeStatus().initialized, false);
+
+    // 2. Gerçek worker_threads MessageChannel Ring All-Reduce + ZeRO-Stage-2
+    const ringRes = await runRingZero2DistributedTrain({
+      steps: 3,
+      lr: 0.002,
+      numWorkers: 2,
+      microBatchSize: 2,
+      gradientCheckpointing: false,
+    });
+    assert.equal(ringRes.workersUsed, 2);
+    assert.equal(ringRes.ringRoundsPerStep, 2);
+    assert.ok(ringRes.ringBytesSentTotal > 0);
+    assert.ok(ringRes.optimizerMemorySavingPct >= 49, `ZeRO-2 >=%49 tasarruf sağlamalı: ${ringRes.optimizerMemorySavingPct}`);
+    assert.ok(
+      ringRes.lossAfter < ringRes.lossBefore,
+      `Ring + ZeRO-2 kaybı düşmeli: ${ringRes.lossBefore} -> ${ringRes.lossAfter}`
+    );
+
+    // 3. Dış GPU Kümesi 3D Paralellik & PyTorch FSDP2 Üreticisi (0 yerel GPU dürüst notuyla)
+    const cluster = analyzeClusterAndGenerateScript({
+      numGpus: 64,
+      gpuVramGb: 80,
+      tp: 4,
+      pp: 2,
+      zeroStage: 2,
+      targetParamsBillion: 7,
+      targetTokensBillion: 140,
+    });
+    assert.equal(cluster.clusterSpec.dpSize, 8);
+    assert.equal(cluster.analytics.fitsInVram, true);
+    assert.ok(cluster.pytorchFsdp2Script.includes('fully_shard'));
+    assert.ok(cluster.honestLocalNote.includes('GPU yoktur'));
+
+    // 4. Bradley-Terry Ödül Modeli + DeepSeek-R1 GRPO Hizalama (Schulman Unbiased KL)
+    const btRes = trainBradleyTerryRewardModel({ steps: 10, lr: 0.08 });
+    assert.ok(btRes.lossAfter < btRes.lossBefore, `Bradley-Terry RM kaybı düşmeli: ${btRes.lossBefore} -> ${btRes.lossAfter}`);
+    assert.ok(btRes.marginAfter > btRes.marginBefore);
+
+    const grpoRes = runGrpoAlignmentStep({
+      prompt: "Türkiye'nin başkenti",
+      expectedHint: 'Ankara',
+      groupSize: 4,
+      maxNewTokens: 6,
+      betaKl: 0.08,
+      clipEps: 0.2,
+      lr: 0.004,
+    });
+    assert.equal(grpoRes.candidates.length, 4);
+    assert.ok(Number.isFinite(grpoRes.meanKlDiv) && grpoRes.meanKlDiv >= 0);
+    const advSum = grpoRes.candidates.reduce((s, c) => s + c.advantage, 0);
+    assert.ok(Math.abs(advSum) < 0.01, `GRPO grup avantaj toplamı ~0 olmalı: ${advSum}`);
+  } finally {
+    releaseActiveMoeModel();
+    resetTransformerDbForTests(prevPath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

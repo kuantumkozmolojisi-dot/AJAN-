@@ -673,6 +673,64 @@ export const TransformerVerifyGradSchema = z.object({
   epsilon: z.number().min(1e-7).max(1e-3).optional().default(1e-5),
 });
 
+export const TransformerFlashVerifySchema = z.object({
+  seqLen: z.number().int().min(16).max(11520).optional().default(11520),
+});
+
+export const TransformerMoePresetIdSchema = z.enum(['moe-64m', 'moe-205m-45x']);
+
+export const TransformerMoeInitSchema = z.object({
+  presetId: TransformerMoePresetIdSchema.optional().default('moe-205m-45x'),
+});
+
+export const TransformerMoeTrainSchema = z.object({
+  presetId: TransformerMoePresetIdSchema.optional(),
+  steps: z.number().int().min(1).max(12).optional().default(4),
+  lr: z.number().min(1e-4).max(0.05).optional().default(0.002),
+  useMuon: z.boolean().optional().default(true),
+  usePackedShards: z.boolean().optional().default(true),
+});
+
+export const TransformerRingZero2Schema = z.object({
+  steps: z.number().int().min(1).max(16).optional().default(4),
+  lr: z.number().min(1e-4).max(0.1).optional().default(0.002),
+  numWorkers: z.number().int().min(2).max(4).optional().default(2),
+  microBatchSize: z.number().int().min(1).max(8).optional().default(2),
+  gradientCheckpointing: z.boolean().optional().default(false),
+});
+
+export const TransformerClusterPlanSchema = z.object({
+  numGpus: z.number().int().min(1).max(4096).optional().default(64),
+  gpuVramGb: z.number().int().min(16).max(192).optional().default(80),
+  tp: z.number().int().min(1).max(8).optional().default(4),
+  pp: z.number().int().min(1).max(16).optional().default(2),
+  zeroStage: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional().default(2),
+  microBatchesPerStep: z.number().int().min(1).max(128).optional().default(16),
+  targetParamsBillion: z.number().min(0.05).max(500).optional().default(7),
+  targetTokensBillion: z.number().min(1).max(15000).optional().default(100),
+});
+
+export const TransformerRewardTrainSchema = z.object({
+  steps: z.number().int().min(1).max(30).optional().default(12),
+  lr: z.number().min(1e-3).max(0.5).optional().default(0.08),
+});
+
+export const TransformerGrpoSchema = z.object({
+  prompt: z.string().min(1, 'GRPO istemi boş olamaz.').max(240).optional().default("Türkiye'nin başkenti"),
+  expectedHint: z.string().max(120).optional(),
+  groupSize: z.number().int().min(4).max(8).optional().default(4),
+  maxNewTokens: z.number().int().min(4).max(16).optional().default(8),
+  betaKl: z.number().min(0.01).max(1.0).optional().default(0.08),
+  clipEps: z.number().min(0.05).max(0.5).optional().default(0.2),
+  lr: z.number().min(1e-4).max(0.05).optional().default(0.004),
+});
+
+export const TransformerCurateCorpusSchema = z.object({
+  applyToActiveModel: z.boolean().optional().default(false),
+  targetMerges: z.number().int().min(16).max(256).optional().default(96),
+  jaccardThreshold: z.number().min(0.3).max(0.99).optional().default(0.72),
+});
+
 export type BuildStreamEvent =
   | {
       type: 'build_started';
