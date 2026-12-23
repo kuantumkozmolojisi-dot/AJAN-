@@ -33,6 +33,7 @@ import { TracePanel } from './components/TracePanel';
 import { DiffViewer } from './components/DiffViewer';
 import { TerminalPanel, type PendingTerminalFile } from './components/TerminalPanel';
 import { ArchitectureExplorer } from './components/ArchitectureExplorer';
+import { SelfBrainPanel } from './components/SelfBrainPanel';
 import { VoiceBuilderPanel } from './components/VoiceBuilderPanel';
 
 const STORAGE_CODE_KEY = 'kod_denetim_l2_code_v1';
@@ -41,6 +42,7 @@ const STORAGE_HISTORY_KEY = 'kod_denetim_l2_history_v1';
 const NAV_ITEMS: Array<{ id: ActiveTab; label: string }> = [
   { id: 'analyze', label: 'Analiz' },
   { id: 'builder', label: 'Kod Geliştirme' },
+  { id: 'brain', label: 'Yerel Zeka' },
   { id: 'terminal', label: 'Stüdyo' },
   { id: 'tests', label: 'Testler' },
   { id: 'diff', label: 'Farklar' },
@@ -712,6 +714,8 @@ export default function App() {
             onConsumedPendingFile={() => setPendingTerminalFile(null)}
           />
         )}
+
+        {activeTab === 'brain' && <SelfBrainPanel />}
 
         {activeTab === 'architecture' && <ArchitectureExplorer />}
       </main>

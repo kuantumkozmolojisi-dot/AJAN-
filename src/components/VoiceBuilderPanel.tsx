@@ -23,6 +23,8 @@ import {
   Sparkles,
   Tablet,
   Terminal,
+  ThumbsDown,
+  ThumbsUp,
 } from 'lucide-react';
 import {
   AGENT_METADATA,
@@ -274,6 +276,10 @@ export function VoiceBuilderPanel({
   >([]);
   const [activeModelLabel, setActiveModelLabel] = useState<string>('');
   const [repairNotice, setRepairNotice] = useState<string | null>(null);
+  const [brainFeedbackMsg, setBrainFeedbackMsg] = useState<string | null>(null);
+  const [brainFeedbackBusy, setBrainFeedbackBusy] = useState<boolean>(false);
+  const [brainFeedbackGiven, setBrainFeedbackGiven] = useState<'up' | 'down' | null>(null);
+  const lastPromptRef = useRef<string>('');
   const [sandboxRun, setSandboxRun] = useState<SandboxRunPreview>({
     running: false,
     ok: null,
@@ -501,6 +507,9 @@ export function VoiceBuilderPanel({
     setLiveAgents({});
     setAgentThoughts([]);
     setRepairNotice(null);
+    setBrainFeedbackMsg(null);
+    setBrainFeedbackGiven(null);
+    lastPromptRef.current = prompt.trim();
     setActiveModelLabel('');
     setLiveHtmlDoc('');
     setEditedCode('');
@@ -1453,6 +1462,111 @@ export function VoiceBuilderPanel({
             </div>
           )}
         </div>
+
+        {result && !isBuilding && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E5EA] bg-[#F8FAFC] px-4 py-1.5 text-[11px] text-[#475569]">
+            <div className="flex flex-wrap items-center gap-2 font-mono">
+              <span className="font-semibold text-[#111827]">
+                Yerel Zeka G{result.brainInsight?.generation ?? 1}
+              </span>
+              {result.brainInsight && (
+                <span>
+                  Tahmin: {result.brainInsight.predictedLanguage}/{result.brainInsight.predictedArchetype} (%
+                  {Math.round(result.brainInsight.confidence * 100)})
+                </span>
+              )}
+              {result.brainInsight?.usedMemoryCode && (
+                <span className="font-sans text-[#1D4ED8]">Özel hafızadan çağrıldı</span>
+              )}
+              {result.brainInsight?.appliedFixRules && result.brainInsight.appliedFixRules.length > 0 && (
+                <span className="font-sans text-[#15803D]">
+                  {result.brainInsight.appliedFixRules.length} öğrenilmiş onarım uygulandı
+                </span>
+              )}
+              {brainFeedbackMsg && (
+                <span className="font-sans font-medium text-[#15803D]">{brainFeedbackMsg}</span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="text-[#64748B]">Öğret:</span>
+              <button
+                type="button"
+                disabled={brainFeedbackBusy || brainFeedbackGiven === 'up'}
+                onClick={() => {
+                  void (async () => {
+                    setBrainFeedbackBusy(true);
+                    try {
+                      const res = await fetch('/api/brain/feedback', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          episodeId: result.brainInsight?.episodeIdSaved || undefined,
+                          prompt: lastPromptRef.current || result.plan.title,
+                          rating: 'up',
+                          archetype: result.plan.archetype,
+                          language: result.language,
+                          features: result.plan.extractedFeatures,
+                        }),
+                      });
+                      const data = await res.json();
+                      if (res.ok) {
+                        setBrainFeedbackGiven('up');
+                        setBrainFeedbackMsg(data.message || 'Pekiştirildi.');
+                      }
+                    } finally {
+                      setBrainFeedbackBusy(false);
+                    }
+                  })();
+                }}
+                className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                  brainFeedbackGiven === 'up'
+                    ? 'border-[#BBF7D0] bg-[#F0FDF4] text-[#15803D]'
+                    : 'border-[#CBD5E1] bg-white text-[#334155] hover:bg-[#F1F5F9]'
+                }`}
+              >
+                <ThumbsUp className="h-3 w-3" />
+                <span>Doğru</span>
+              </button>
+              <button
+                type="button"
+                disabled={brainFeedbackBusy || brainFeedbackGiven === 'down'}
+                onClick={() => {
+                  void (async () => {
+                    setBrainFeedbackBusy(true);
+                    try {
+                      const res = await fetch('/api/brain/feedback', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          episodeId: result.brainInsight?.episodeIdSaved || undefined,
+                          prompt: lastPromptRef.current || result.plan.title,
+                          rating: 'down',
+                          archetype: result.plan.archetype,
+                          language: result.language,
+                        }),
+                      });
+                      const data = await res.json();
+                      if (res.ok) {
+                        setBrainFeedbackGiven('down');
+                        setBrainFeedbackMsg(data.message || 'Öncelik düşürüldü.');
+                      }
+                    } finally {
+                      setBrainFeedbackBusy(false);
+                    }
+                  })();
+                }}
+                className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                  brainFeedbackGiven === 'down'
+                    ? 'border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]'
+                    : 'border-[#CBD5E1] bg-white text-[#334155] hover:bg-[#F1F5F9]'
+                }`}
+              >
+                <ThumbsDown className="h-3 w-3" />
+                <span>Yanlış</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         {(isBuilding || buildStage !== 'idle') && (
           <div className="border-b border-[#E2E5EA] bg-[#FAFBFD] px-4 py-2.5 text-xs">

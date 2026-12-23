@@ -378,6 +378,41 @@ export const BuilderModelOutputSchema = z.object({
   usageHint: z.string().default(''),
 });
 
+export interface BrainPredictionCandidate {
+  archetype: string;
+  language: 'HTML' | 'JavaScript' | 'TypeScript' | 'Python' | 'SQL';
+  probability: number;
+}
+
+export interface BrainRecalledEpisode {
+  id: string;
+  prompt: string;
+  title: string;
+  archetype: string;
+  language: 'HTML' | 'JavaScript' | 'TypeScript' | 'Python' | 'SQL';
+  score: number;
+  cosineScore: number;
+  bm25Score: number;
+  userRating: number;
+  source: 'seed' | 'build' | 'taught' | 'evolved';
+  hasCustomCode: boolean;
+  reuseCount: number;
+}
+
+export interface BrainInsight {
+  generation: number;
+  predictedArchetype: string;
+  predictedLanguage: 'HTML' | 'JavaScript' | 'TypeScript' | 'Python' | 'SQL';
+  confidence: number;
+  usedBrainOverride: boolean;
+  usedMemoryCode: boolean;
+  appliedFixRules: string[];
+  appliedPreferences: string[];
+  topCandidates: BrainPredictionCandidate[];
+  nearestEpisode: BrainRecalledEpisode | null;
+  episodeIdSaved: string | null;
+}
+
 export interface BuildResult {
   buildId: string;
   createdAt: string;
@@ -392,6 +427,152 @@ export interface BuildResult {
   usageHint: string;
   limitations: string[];
   verificationReport: FullAnalysisReport | null;
+  brainInsight?: BrainInsight | null;
+}
+
+// --- API'siz Öz-Evrimleşen Yerel Zeka (Self-Learning Brain) Sözleşmeleri ---
+export const BrainLanguageSchema = z.enum(['HTML', 'JavaScript', 'TypeScript', 'Python', 'SQL']);
+
+export const BrainFeedbackRequestSchema = z.object({
+  episodeId: z.string().max(80).optional(),
+  prompt: z.string().min(2).max(4000),
+  rating: z.enum(['up', 'down']),
+  archetype: z.string().min(1).max(60),
+  language: BrainLanguageSchema,
+  correctedArchetype: z.string().min(1).max(60).optional(),
+  correctedLanguage: BrainLanguageSchema.optional(),
+  note: z.string().max(500).optional(),
+  code: z.string().max(60_000).optional(),
+  features: z.array(z.string().max(80)).max(20).optional(),
+});
+export type BrainFeedbackRequest = z.infer<typeof BrainFeedbackRequestSchema>;
+
+export const BrainTeachRequestSchema = z.object({
+  prompt: z.string().min(3, 'Öğretilecek istek en az 3 karakter olmalıdır.').max(4000),
+  title: z.string().min(2).max(120).optional(),
+  archetype: z.string().min(2).max(60).default('custom-taught'),
+  language: BrainLanguageSchema.default('HTML'),
+  code: z.string().max(60_000).optional(),
+  features: z.array(z.string().max(80)).max(20).optional(),
+  fixRule: z
+    .object({
+      ruleId: z.string().min(2).max(80),
+      beforePattern: z.string().min(2).max(400),
+      afterPattern: z.string().max(400),
+      description: z.string().min(2).max(240),
+    })
+    .optional(),
+});
+export type BrainTeachRequest = z.infer<typeof BrainTeachRequestSchema>;
+
+export const BrainEvolveRequestSchema = z.object({
+  epochs: z.number().int().min(1).max(30).optional().default(8),
+  mutationsPerCycle: z.number().int().min(4).max(40).optional().default(16),
+});
+export type BrainEvolveRequest = z.infer<typeof BrainEvolveRequestSchema>;
+
+export const BrainQueryRequestSchema = z.object({
+  prompt: z.string().min(2).max(4000),
+  topK: z.number().int().min(1).max(10).optional().default(5),
+});
+export type BrainQueryRequest = z.infer<typeof BrainQueryRequestSchema>;
+
+export const BrainSnapshotImportSchema = z.object({
+  version: z.number().int().min(1).max(10),
+  generation: z.number().int().min(0).max(100_000),
+  episodes: z
+    .array(
+      z.object({
+        id: z.string().min(1).max(80),
+        prompt: z.string().min(1).max(4000),
+        title: z.string().min(1).max(120),
+        archetype: z.string().min(1).max(60),
+        language: BrainLanguageSchema,
+        code: z.string().max(60_000).optional().default(''),
+        features: z.array(z.string().max(80)).max(20).optional().default([]),
+        userRating: z.number().int().min(-10).max(100).optional().default(0),
+        verdict: z.string().max(40).optional().default('verified_clean'),
+        source: z.enum(['seed', 'build', 'taught', 'evolved']).optional().default('taught'),
+      })
+    )
+    .max(500),
+  fixRules: z
+    .array(
+      z.object({
+        language: BrainLanguageSchema,
+        ruleId: z.string().min(1).max(80),
+        beforePattern: z.string().min(1).max(400),
+        afterPattern: z.string().max(400),
+        description: z.string().max(240),
+        successCount: z.number().int().min(0).max(10_000).optional().default(1),
+        failCount: z.number().int().min(0).max(10_000).optional().default(0),
+      })
+    )
+    .max(200)
+    .optional()
+    .default([]),
+});
+
+export interface BrainEvolutionRunRecord {
+  id: number;
+  generation: number;
+  createdAt: string;
+  epochs: number;
+  samplesTrained: number;
+  mutationsTested: number;
+  trainLossBefore: number;
+  trainLossAfter: number;
+  valAccuracyBefore: number;
+  valAccuracyAfter: number;
+  a1CleanCount: number;
+  a1TotalCount: number;
+  promoted: boolean;
+  notes: string;
+}
+
+export interface BrainFixRuleRecord {
+  id: string;
+  language: 'HTML' | 'JavaScript' | 'TypeScript' | 'Python' | 'SQL';
+  ruleId: string;
+  beforePattern: string;
+  afterPattern: string;
+  description: string;
+  successCount: number;
+  failCount: number;
+  confidence: number;
+  updatedAt: string;
+}
+
+export interface BrainPreferenceRecord {
+  key: string;
+  value: string;
+  score: number;
+  evidenceCount: number;
+  updatedAt: string;
+}
+
+export interface BrainStatusSnapshot {
+  apiDependency: 'none';
+  engineName: string;
+  generation: number;
+  featureDim: number;
+  classCount: number;
+  totalSamplesTrained: number;
+  totalEpisodes: number;
+  taughtEpisodes: number;
+  learnedFixRules: number;
+  positiveFeedbackCount: number;
+  negativeFeedbackCount: number;
+  trainLoss: number;
+  valLoss: number;
+  valAccuracy: number;
+  a1BenchmarkPassRate: number;
+  lastEvolvedAt: string | null;
+  topClasses: Array<{ archetype: string; language: string; sampleCount: number; avgWeightNorm: number }>;
+  evolutionRuns: BrainEvolutionRunRecord[];
+  recentEpisodes: BrainRecalledEpisode[];
+  fixRules: BrainFixRuleRecord[];
+  preferences: BrainPreferenceRecord[];
 }
 
 export type BuildStreamEvent =

@@ -12,6 +12,7 @@
 import crypto from 'node:crypto';
 import {
   ArchitectPlanOutputSchema,
+  type BrainInsight,
   type BuildPlan,
   type BuildRequest,
   type BuildResult,
@@ -24,8 +25,16 @@ import {
   isGeminiConfigured,
   streamGeminiText,
 } from './geminiClient.ts';
-import { buildCodeLocally } from './localBuilder.ts';
+import { buildCodeLocally, type LocalBrainHint } from './localBuilder.ts';
 import { runLevel2Pipeline } from './orchestrator.ts';
+import {
+  applyLearnedFixRules,
+  buildEmptyBrainInsight,
+  getEpisodeCodeById,
+  learnFromVerifiedBuild,
+  markFixRuleOutcome,
+  predictIntentWithBrain,
+} from './selfLearningBrain.ts';
 
 const ARCHITECT_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object',
@@ -299,6 +308,122 @@ export async function runUniversalStreamingBuild(params: {
   let usageHint = '';
   let limitations: string[] = [];
   let engineUsed: 'local' | 'hybrid' = 'local';
+  let brainInsight: BrainInsight | null = null;
+
+  const prepareLocalBrainBuild = () => {
+    const pred = predictIntentWithBrain(request.prompt, 5);
+    const best = pred.topCandidates[0];
+    const nearest = pred.recalled[0] ?? null;
+
+    const themePref = pred.preferences.find((p) => p.key === 'theme' && p.score >= 1.5);
+    const learnedFeatures: string[] = [];
+    for (const p of pred.preferences) {
+      if (p.score < 2.0) continue;
+      if (p.key === 'feature:csv') learnedFeatures.push('exportCsv');
+      if (p.key === 'feature:search') learnedFeatures.push('search');
+      if (p.key === 'feature:storage') learnedFeatures.push('storage');
+    }
+
+    const hint: LocalBrainHint | undefined = best
+      ? {
+          predictedArchetype: best.archetype,
+          predictedLanguage: best.language,
+          confidence: best.probability,
+          learnedTheme: themePref?.value === 'dark' ? 'dark' : themePref?.value === 'light' ? 'light' : undefined,
+          learnedFeatures,
+          hasTaughtCorrection: Boolean(nearest && nearest.source === 'taught' && nearest.score >= 0.45),
+        }
+      : undefined;
+
+    // Eğer kullanıcı özel bir beceri + kod öğrettiyse ve çok yüksek eşleşme varsa doğrudan hafızadan uyarla
+    const canReuseTaughtCode =
+      !request.existingCode &&
+      nearest &&
+      nearest.source === 'taught' &&
+      nearest.hasCustomCode &&
+      nearest.score >= 0.62 &&
+      (request.targetLanguage === 'auto' || request.targetLanguage === nearest.language);
+
+    const insight: BrainInsight = {
+      ...buildEmptyBrainInsight(),
+      generation: pred.generation,
+      predictedArchetype: best?.archetype ?? 'universal-web-tool',
+      predictedLanguage: best?.language ?? 'HTML',
+      confidence: best?.probability ?? 0,
+      topCandidates: pred.topCandidates,
+      nearestEpisode: nearest,
+    };
+
+    if (canReuseTaughtCode && nearest) {
+      const recalled = getEpisodeCodeById(nearest.id);
+      if (recalled && recalled.code.trim().length > 20) {
+        const extMap: Record<BuildResult['language'], string> = {
+          HTML: 'html',
+          JavaScript: 'js',
+          TypeScript: 'ts',
+          Python: 'py',
+          SQL: 'sql',
+        };
+        const safeBase = recalled.archetype.replace(/[^a-z0-9_-]/gi, '_').slice(0, 28) || 'hafiza';
+        insight.usedMemoryCode = true;
+        return {
+          code: recalled.code,
+          language: recalled.language,
+          filename: `${safeBase}.${extMap[recalled.language]}`,
+          plan: {
+            archetype: recalled.archetype,
+            title: recalled.title,
+            detectedLanguage: recalled.language,
+            isModification: false,
+            extractedFeatures: recalled.features,
+            extractedEntities: [],
+            extractedNumbers: [],
+            steps: [
+              `[Yerel Zeka • Nesil ${pred.generation}] Öğretilmiş epizodik hafızadan "${recalled.title}" geri çağrıldı (skor: %${Math.round(nearest.score * 100)}).`,
+              '[A1–A7] Hafızadan uyarlanan kod güvenlik ve kalite hattında doğrulanıyor.',
+            ],
+            summary: `"${recalled.title}" harici API olmadan kullanıcının daha önce öğrettiği hafıza kaydından sentezlendi.`,
+            architecture: `Epizodik hafıza eşleşmesi (%${Math.round(nearest.score * 100)}, kosinüs: %${Math.round(nearest.cosineScore * 100)}, BM25: %${Math.round(nearest.bm25Score * 100)}).`,
+            edgeCases: ['Öğretilen kod çalıştırılmadan önce A1–A7 güvenlik ve sözdizimi analizinden geçirilir.'],
+            verificationChecklist: ['A1–A7 statik analizinden temiz geçmeli.'],
+          },
+          usageHint: 'Bu çıktı daha önce yerel zekaya öğrettiğiniz bir beceriden geri çağrıldı.',
+          limitations: ['API’siz Yerel Öz-Evrimleşen Zeka (epizodik hafıza + A1–A7 doğrulama).'],
+          insight,
+        };
+      }
+    }
+
+    const built = buildCodeLocally({
+      prompt: request.prompt,
+      targetLanguage: request.targetLanguage,
+      existingCode: request.existingCode,
+      existingLanguage: request.existingLanguage,
+      brainHint: hint,
+    });
+    insight.usedBrainOverride = built.usedBrainOverride;
+    insight.appliedPreferences = built.appliedPreferences;
+
+    // Öğrenilmiş Bayesçi onarım kurallarını anında uygula
+    const learnedFix = applyLearnedFixRules(built.code, built.language);
+    if (learnedFix.patchedCode !== built.code) {
+      insight.appliedFixRules = learnedFix.appliedDescriptions;
+      built.code = learnedFix.patchedCode;
+      for (const rid of learnedFix.appliedRuleIds) {
+        markFixRuleOutcome(rid, true);
+      }
+    }
+
+    return {
+      code: built.code,
+      language: built.language,
+      filename: built.filename,
+      plan: built.plan,
+      usageHint: built.usageHint,
+      limitations: built.limitations,
+      insight,
+    };
+  };
 
   if (!useLocal) {
     try {
@@ -503,23 +628,19 @@ export async function runUniversalStreamingBuild(params: {
   } else {
     emit({
       type: 'agent_thought',
-      agentLabel: 'Baş Mimar Ajanı (Yerel)',
+      agentLabel: 'Öz-Evrimleşen Beyin (Yerel NN)',
       phase: 'architect',
-      text: 'Harici API çağrısı yapmadan dil, arketip, alan modeli, sayısal kurallar ve güvenlik kısıtları analiz ediliyor...',
+      text: 'Harici API olmadan 2048 boyutlu morfolojik özellik vektörü çıkarılıyor; sinir ağı tahminleri ve epizodik hafıza taranıyor...',
     });
 
-    const built = buildCodeLocally({
-      prompt: request.prompt,
-      targetLanguage: request.targetLanguage,
-      existingCode: request.existingCode,
-      existingLanguage: request.existingLanguage,
-    });
-    code = built.code;
-    language = built.language;
-    filename = built.filename;
-    plan = built.plan;
-    usageHint = built.usageHint;
-    limitations = built.limitations;
+    const localBuilt = prepareLocalBrainBuild();
+    code = localBuilt.code;
+    language = localBuilt.language;
+    filename = localBuilt.filename;
+    plan = localBuilt.plan;
+    usageHint = localBuilt.usageHint;
+    limitations = localBuilt.limitations;
+    brainInsight = localBuilt.insight;
     engineUsed = 'local';
 
     const entityNote =
@@ -530,18 +651,19 @@ export async function runUniversalStreamingBuild(params: {
       plan.edgeCases && plan.edgeCases.length > 0
         ? ` Sınır durumlar: ${plan.edgeCases.slice(0, 2).join('; ')}.`
         : '';
+    const nnNote = `Sinir ağı (Nesil ${brainInsight.generation}) tahmini: ${brainInsight.predictedLanguage}/${brainInsight.predictedArchetype} (%${Math.round(brainInsight.confidence * 100)}).${brainInsight.usedMemoryCode ? ' Öğretilmiş hafıza kodu geri çağrıldı!' : brainInsight.usedBrainOverride ? ' Öğrenilmiş ağırlıklarla yönlendirme güncellendi.' : ''}${brainInsight.appliedPreferences.length > 0 ? ` Öğrenilen tercihler: ${brainInsight.appliedPreferences.join(', ')}.` : ''}`;
 
     emit({
       type: 'build_stage',
       stage: 'design',
       label: 'Mimari plan hazır',
-      detail: `${filename} (${language} / ${plan.archetype}) için çoklu ajan planı oluşturuldu.`,
+      detail: `${filename} (${language} / ${plan.archetype}) — Nesil ${brainInsight.generation} yerel zeka planı oluşturuldu.`,
     });
     emit({
       type: 'agent_thought',
       agentLabel: 'Baş Mimar Ajanı (Yerel)',
       phase: 'architect',
-      text: `${plan.architecture || plan.summary}${entityNote}${numberNote}${edgeNote}`,
+      text: `${nnNote} ${plan.architecture || plan.summary}${entityNote}${numberNote}${edgeNote}`,
     });
     emit({
       type: 'plan_ready',
@@ -560,7 +682,7 @@ export async function runUniversalStreamingBuild(params: {
       type: 'agent_thought',
       agentLabel: 'Mühendis Ajanı (Yerel)',
       phase: 'coder',
-      text: `${filename} (${language}) için XSS/eval korumalı, çevrimdışı çalışan ${code.split('\n').length} satır üretildi. Canlı önizleme için parça parça aktarılıyor...`,
+      text: `${filename} (${language}) için XSS/eval korumalı ${code.split('\n').length} satır üretildi.${brainInsight.appliedFixRules.length > 0 ? ` ${brainInsight.appliedFixRules.length} öğrenilmiş onarım kuralı otomatik uygulandı.` : ''} Canlı önizleme akışı başlıyor...`,
     });
     await emitChunkedLocalCode(code, emit, shouldAbort);
   }
@@ -724,6 +846,37 @@ export async function runUniversalStreamingBuild(params: {
     }
   }
 
+  // Doğrulanmış her inşa deneyiminden yerel öz-evrimleşen zeka otomatik öğrenir (sıfır API)
+  try {
+    const savedEpisodeId = learnFromVerifiedBuild({
+      prompt: request.prompt,
+      title: plan.title,
+      archetype: plan.archetype,
+      language,
+      code,
+      features: plan.extractedFeatures,
+      a1Findings: verificationReport?.findings.length ?? 0,
+      verdict: verificationReport?.verdict ?? 'partial_analysis',
+    });
+    if (brainInsight) {
+      brainInsight.episodeIdSaved = savedEpisodeId;
+    } else {
+      const pred = predictIntentWithBrain(request.prompt, 3);
+      brainInsight = {
+        ...buildEmptyBrainInsight(),
+        generation: pred.generation,
+        predictedArchetype: pred.topCandidates[0]?.archetype ?? plan.archetype,
+        predictedLanguage: pred.topCandidates[0]?.language ?? language,
+        confidence: pred.topCandidates[0]?.probability ?? 0,
+        topCandidates: pred.topCandidates,
+        nearestEpisode: pred.recalled[0] ?? null,
+        episodeIdSaved: savedEpisodeId,
+      };
+    }
+  } catch {
+    // Öğrenme kaydı inşa yanıtını asla kesintiye uğratmaz
+  }
+
   return {
     buildId,
     createdAt,
@@ -738,5 +891,6 @@ export async function runUniversalStreamingBuild(params: {
     usageHint,
     limitations: fallbackNotice ? [...limitations, fallbackNotice] : limitations,
     verificationReport,
+    brainInsight,
   };
 }

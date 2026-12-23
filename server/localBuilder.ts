@@ -2470,11 +2470,30 @@ function modifyCodeLocally(
   return { code, changes };
 }
 
+export interface LocalBrainHint {
+  predictedArchetype: string;
+  predictedLanguage: BuiltLanguage;
+  confidence: number;
+  learnedTheme?: 'dark' | 'light';
+  learnedFeatures?: string[];
+  hasTaughtCorrection?: boolean;
+}
+
+const KNOWN_HTML_ARCHETYPES = new Set([
+  'regex-lab', 'encoding-studio', 'generator-app', 'markdown-studio', 'color-studio',
+  'pathfinder-lab', 'portfolio-lab', 'wave-signal-lab', 'chart-studio', 'physics-3d-sim',
+  'canvas-draw-app', 'audio-synth-app', 'memory-game-app', 'game-app', 'storefront-app',
+  'landing-app', 'kanban-app', 'quiz-app', 'converter-app', 'form-app', 'todo-app',
+  'budget-tracker', 'timer-app', 'calculator-app', 'notes-app', 'custom-crud-app',
+  'universal-web-tool',
+]);
+
 export function buildCodeLocally(params: {
   prompt: string;
   targetLanguage?: BuilderTargetLanguage;
   existingCode?: string;
   existingLanguage?: string;
+  brainHint?: LocalBrainHint;
 }): {
   code: string;
   language: BuiltLanguage;
@@ -2482,6 +2501,8 @@ export function buildCodeLocally(params: {
   plan: BuildPlan;
   usageHint: string;
   limitations: string[];
+  usedBrainOverride: boolean;
+  appliedPreferences: string[];
 } {
   const intent = parsePromptIntent(
     params.prompt,
@@ -2489,6 +2510,56 @@ export function buildCodeLocally(params: {
     params.existingCode,
     params.existingLanguage
   );
+
+  let usedBrainOverride = false;
+  const appliedPreferences: string[] = [];
+
+  if (params.brainHint && !intent.isModification) {
+    const hint = params.brainHint;
+    const isGenericFallback =
+      intent.archetype === 'universal-web-tool' ||
+      intent.archetype === 'universal-module' ||
+      intent.archetype === 'custom-function';
+    const strongNeuralSignal =
+      hint.confidence >= (hint.hasTaughtCorrection ? 0.52 : 0.68) &&
+      hint.predictedArchetype !== intent.archetype;
+
+    if (
+      (isGenericFallback && hint.confidence >= 0.42) ||
+      (strongNeuralSignal && hint.hasTaughtCorrection)
+    ) {
+      if (params.targetLanguage === 'auto' || !params.targetLanguage) {
+        intent.language = hint.predictedLanguage;
+      }
+      if (
+        (intent.language === 'HTML' && KNOWN_HTML_ARCHETYPES.has(hint.predictedArchetype)) ||
+        intent.language !== 'HTML'
+      ) {
+        intent.archetype = hint.predictedArchetype;
+        intent.title = extractTitle(params.prompt, intent.archetype);
+        usedBrainOverride = true;
+      }
+    }
+
+    const qLower = params.prompt.toLocaleLowerCase('tr-TR');
+    if (
+      hint.learnedTheme === 'dark' &&
+      !intent.darkTheme &&
+      !/açık\s*tema|acik\s*tema|beyaz\s*tema|light\s*mode/i.test(qLower)
+    ) {
+      intent.darkTheme = true;
+      intent.features.add('darkTheme');
+      appliedPreferences.push('koyu tema');
+    }
+    if (Array.isArray(hint.learnedFeatures)) {
+      for (const feat of hint.learnedFeatures) {
+        if (!intent.features.has(feat) && ['search', 'exportCsv', 'storage'].includes(feat)) {
+          intent.features.add(feat);
+          appliedPreferences.push(feat);
+        }
+      }
+    }
+  }
 
   // Mevcut kodu düzenleme (takip komutu)
   if (intent.isModification && params.existingCode) {
@@ -2520,6 +2591,8 @@ export function buildCodeLocally(params: {
         limitations: [
           'Yerel inşa motoru deterministik kalıp ve dönüşümler kullanır. Çok karmaşık/özgün iş mantığı değişiklikleri için Hibrit (Gemini) modunu seçebilirsiniz.',
         ],
+        usedBrainOverride,
+        appliedPreferences,
       };
     }
 
@@ -2740,8 +2813,10 @@ export function buildCodeLocally(params: {
     },
     usageHint,
     limitations: [
-      'API’siz Yerel Çoklu Ajan Motoru: deterministik Baş Mimar planlaması, çevrimdışı güvenli kod sentezi, canlı akış ve A1–A7 doğrulama/onarım hattıyla çalışır. Tamamen serbest mimariler için isteğe bağlı Hibrit modu da kullanılabilir.',
+      'API’siz Yerel Öz-Evrimleşen Çoklu Ajan Motoru: sıfırdan öğrenen sinir ağı, epizodik hafıza, deterministik Baş Mimar planlaması ve A1–A7 doğrulama/onarım hattıyla çalışır.',
     ],
+    usedBrainOverride,
+    appliedPreferences,
   };
 }
 

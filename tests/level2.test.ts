@@ -15,6 +15,17 @@ import { classifyGeminiError } from '../server/geminiClient.ts';
 import { SlidingWindowRateLimiter } from '../server/rateLimit.ts';
 import { runLevel2Pipeline } from '../server/orchestrator.ts';
 import { runUniversalStreamingBuild, stripCodeFences } from '../server/universalBuilder.ts';
+import {
+  applyLearnedFixRules,
+  getBrainStatus,
+  learnFixPattern,
+  predictIntentWithBrain,
+  recordUserFeedback,
+  resetBrainDbForTests,
+  runSelfEvolutionCycle,
+  stemTurkishWord,
+  teachCustomKnowledge,
+} from '../server/selfLearningBrain.ts';
 import { computeLineDiff } from '../src/engine/diffEngine.ts';
 import { CODE_SAMPLES } from '../src/engine/codeSamples.ts';
 import { runLocalA4DesignTests } from '../server/localTestDesigner.ts';
@@ -1725,5 +1736,112 @@ test('46. API’siz yerel çoklu ajan motoru A*, Portföy ve Fourier laboratuvar
   assert.ok(emitted.some((e) => e.type === 'agent_thought' && e.phase === 'architect'), 'Yerel mimar düşünce akışı eksik');
   assert.ok(emitted.some((e) => e.type === 'agent_thought' && e.phase === 'coder'), 'Yerel mühendis düşünce akışı eksik');
   assert.equal(res.verificationReport?.verdict, 'verified_clean');
+});
+
+test('47. API’siz Öz-Evrimleşen Yerel Zeka sıfırdan öğrenir, kalıcı saklanır, öğretilen kodu geri çağırır, onarım kuralı uygular ve öz-evrim döngüsünü tamamlar', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-test-'));
+  const dbPath = path.join(tmpDir, 'self_brain.db');
+  const prevBrainPath = process.env.BRAIN_DB_PATH;
+  resetBrainDbForTests(dbPath);
+
+  try {
+    // 1. Türkçe kök bulma + temel boot kontrolü
+    assert.equal(stemTurkishWord('uygulamasi'), 'uygula');
+    const initial = getBrainStatus();
+    assert.equal(initial.apiDependency, 'none');
+    assert.ok(initial.totalEpisodes >= 30);
+    assert.ok(initial.valAccuracy >= 0.4);
+
+    // 2. Yeni bir beceri ve çalışan HTML kodu öğret
+    const dnaPrompt = 'DNA dizilim analizi ve GC oranı hesaplayan biyoinformatik laboratuvarı yap';
+    const dnaHtml = `<!doctype html>
+<html lang="tr">
+<head><meta charset="utf-8"><title>DNA GC Analizi</title></head>
+<body>
+  <h1 id="title">DNA GC Analizi</h1>
+  <script>
+    const sample = 'ATGCGCTA';
+    const gcCount = (sample.match(/[GC]/g) || []).length;
+    document.getElementById('title').textContent = 'GC: ' + Math.round((gcCount / sample.length) * 100) + '%';
+  </script>
+</body>
+</html>`;
+
+    const taught = teachCustomKnowledge({
+      prompt: dnaPrompt,
+      title: 'DNA GC Analiz Laboratuvarı',
+      archetype: 'dna-gc-lab',
+      language: 'HTML',
+      code: dnaHtml,
+      features: ['GC Oranı', 'Biyoinformatik'],
+    });
+    assert.ok(
+      taught.confidenceAfter > taught.confidenceBefore,
+      `Öğretme sonrası olasılık artmalı (${taught.confidenceBefore} -> ${taught.confidenceAfter})`
+    );
+
+    // 3. Veritabanını kapatıp yeniden açarak kalıcılığı doğrula
+    resetBrainDbForTests(dbPath);
+    const reloadedPred = predictIntentWithBrain(dnaPrompt, 3);
+    assert.equal(reloadedPred.topCandidates[0]?.archetype, 'dna-gc-lab');
+    assert.equal(reloadedPred.recalled[0]?.source, 'taught');
+
+    // 4. Öğretilen beceri inşa akışında doğrudan hafızadan geri çağrılmalı
+    const builtFromMemory = await runUniversalStreamingBuild({
+      request: {
+        prompt: 'DNA dizilim analizi ve GC oranı hesaplama aracı',
+        targetLanguage: 'auto',
+        engineMode: 'local',
+        verifyWithPipeline: true,
+        storeData: false,
+      },
+      emit: () => {},
+      shouldAbort: () => false,
+    });
+    assert.equal(builtFromMemory.brainInsight?.usedMemoryCode, true);
+    assert.equal(builtFromMemory.plan.archetype, 'dna-gc-lab');
+    assert.equal(builtFromMemory.verificationReport?.verdict, 'verified_clean');
+
+    // 5. Öğrenilmiş Bayesçi onarım kuralı otomatik uygulanmalı
+    learnFixPattern({
+      language: 'JavaScript',
+      ruleId: 'safe-equality-demo',
+      beforePattern: 'if (val == 0)',
+      afterPattern: 'if (val === 0)',
+      description: 'Gevşek eşitlik yerine sıkı === kullanılır.',
+    });
+    const patched = applyLearnedFixRules('export function check(val) { if (val == 0) return true; return false; }', 'JavaScript');
+    assert.ok(patched.patchedCode.includes('if (val === 0)'));
+    assert.ok(patched.appliedDescriptions.length >= 1);
+
+    // 6. Kullanıcı geri bildirimi ve otonom öz-evrim döngüsü
+    const fb = recordUserFeedback({
+      prompt: 'Koyu tema ve CSV dışa aktarımlı özel DNA takip paneli',
+      rating: 'up',
+      archetype: 'dna-gc-lab',
+      language: 'HTML',
+    });
+    assert.equal(fb.updated, true);
+
+    const evolved = await runSelfEvolutionCycle({
+      epochs: 5,
+      mutationsPerCycle: 10,
+      synthesizeCode: (p, lang) => {
+        const b = buildCodeLocally({ prompt: p, targetLanguage: lang });
+        return { code: b.code, archetype: b.plan.archetype, language: b.language };
+      },
+      checkStaticA1: async (code, lang) => {
+        const a1 = await runA1StaticDiscovery(code, lang);
+        return { hasSyntaxError: a1.metrics.hasSyntaxError, findingsCount: a1.findings.length };
+      },
+    });
+    assert.ok(evolved.samplesTrained > 50);
+    assert.ok(evolved.a1TotalCount >= 4);
+    assert.ok(evolved.a1CleanCount >= 1);
+    assert.ok(evolved.status.evolutionRuns.length >= 2);
+  } finally {
+    resetBrainDbForTests(prevBrainPath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 

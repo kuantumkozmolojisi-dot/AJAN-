@@ -6,6 +6,11 @@ import { fileURLToPath } from 'node:url';
 import {
   AnalyzeRequestSchema,
   AskAgentRequestSchema,
+  BrainEvolveRequestSchema,
+  BrainFeedbackRequestSchema,
+  BrainQueryRequestSchema,
+  BrainSnapshotImportSchema,
+  BrainTeachRequestSchema,
   BuildRequestSchema,
   ExecuteRequestSchema,
   TerminalExecRequestSchema,
@@ -16,6 +21,19 @@ import {
   type StreamEvent,
 } from './shared/contracts.ts';
 import { runA1StaticDiscovery } from './server/astAnalyzer.ts';
+import { buildCodeLocally } from './server/localBuilder.ts';
+import {
+  deleteBrainEpisode,
+  exportBrainSnapshot,
+  getBrainStatus,
+  importBrainSnapshot,
+  predictIntentWithBrain,
+  queryBrainKnowledge,
+  recordUserFeedback,
+  resetBrainToScratch,
+  runSelfEvolutionCycle,
+  teachCustomKnowledge,
+} from './server/selfLearningBrain.ts';
 import {
   GeminiServiceError,
   callGeminiText,
@@ -125,6 +143,7 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
   app.use(express.json({ limit: '256kb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    const brain = getBrainStatus();
     res.json({
       ok: true,
       level: 2,
@@ -135,8 +154,148 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
       defaultStoreEnabled: false,
       authRequiredForTerminal: true,
       workspacePersistence: 'sqlite+firestore',
+      selfLearningBrain: {
+        apiDependency: 'none',
+        generation: brain.generation,
+        valAccuracy: brain.valAccuracy,
+        totalEpisodes: brain.totalEpisodes,
+      },
     });
   });
+
+  // --- API'siz Öz-Evrimleşen Yerel Zeka Rotaları ---
+  app.get(
+    '/api/brain/status',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (_req: Request, res: Response) => {
+      res.json(getBrainStatus());
+    }
+  );
+
+  app.post(
+    '/api/brain/predict',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = BrainQueryRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz tahmin isteği.' });
+        return;
+      }
+      res.json(predictIntentWithBrain(parsed.data.prompt, parsed.data.topK));
+    }
+  );
+
+  app.post(
+    '/api/brain/query',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = BrainQueryRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz hafıza sorgusu.' });
+        return;
+      }
+      res.json(queryBrainKnowledge(parsed.data.prompt, parsed.data.topK));
+    }
+  );
+
+  app.post(
+    '/api/brain/feedback',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = BrainFeedbackRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz geri bildirim.' });
+        return;
+      }
+      res.json(recordUserFeedback(parsed.data));
+    }
+  );
+
+  app.post(
+    '/api/brain/teach',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = BrainTeachRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz öğretme isteği.' });
+        return;
+      }
+      const outcome = teachCustomKnowledge(parsed.data);
+      res.json({ ...outcome, status: getBrainStatus() });
+    }
+  );
+
+  app.post(
+    '/api/brain/evolve',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    async (req: Request, res: Response) => {
+      const parsed = BrainEvolveRequestSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz evrim isteği.' });
+        return;
+      }
+      try {
+        const result = await runSelfEvolutionCycle({
+          epochs: parsed.data.epochs,
+          mutationsPerCycle: parsed.data.mutationsPerCycle,
+          synthesizeCode: (prompt, lang) => {
+            const built = buildCodeLocally({ prompt, targetLanguage: lang });
+            return { code: built.code, archetype: built.plan.archetype, language: built.language };
+          },
+          checkStaticA1: async (code, lang) => {
+            const a1 = await runA1StaticDiscovery(code, lang);
+            return { hasSyntaxError: a1.metrics.hasSyntaxError, findingsCount: a1.findings.length };
+          },
+        });
+        res.json(result);
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Öz-evrim döngüsü çalıştırılamadı.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/brain/export',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (_req: Request, res: Response) => {
+      res.json(exportBrainSnapshot());
+    }
+  );
+
+  app.post(
+    '/api/brain/import',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = BrainSnapshotImportSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz beyin yedeği JSON verisi.' });
+        return;
+      }
+      res.json(importBrainSnapshot(parsed.data));
+    }
+  );
+
+  app.post(
+    '/api/brain/reset',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (_req: Request, res: Response) => {
+      res.json(resetBrainToScratch());
+    }
+  );
+
+  app.delete(
+    '/api/brain/episodes/:id',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const id = String(req.params.id || '').trim();
+      if (!id || id.length > 80) {
+        res.status(400).json({ error: 'Geçersiz hafıza kimliği.' });
+        return;
+      }
+      const deleted = deleteBrainEpisode(id);
+      res.json({ deleted, status: getBrainStatus() });
+    }
+  );
 
 app.post(
   '/api/analyze',
