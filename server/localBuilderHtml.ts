@@ -3348,3 +3348,410 @@ document.getElementById("metroBtn").addEventListener("click", () => {
   return wrapHtml(opts.title, opts.darkTheme, body, script);
 }
 
+export function buildPhysics3dSimHtml(opts: HtmlBuildOptions & { rawPrompt?: string }): string {
+  const isDark = opts.darkTheme !== false;
+  const body = `    <div class="card">
+      <div class="row" style="justify-content:space-between; align-items:flex-start; margin-bottom:12px">
+        <div>
+          <h1>${escapeHtml(opts.title)}</h1>
+          <p class="sub">Gerçek zamanlı 3B perspektif fizik motoru: fareyle sürükleyip kamerayı döndürün, tekerlekle yakınlaşın.</p>
+        </div>
+        <div class="row">
+          <select id="simMode" style="width:170px">
+            <option value="box">Yerçekimi Kutusu</option>
+            <option value="orbit">Yörünge (Çekim Merkezi)</option>
+            <option value="zerog">Sıfır Yerçekimi Çarpışma</option>
+          </select>
+          <button id="toggleRunBtn" type="button">Duraklat</button>
+          <button id="addBallBtn" type="button" class="ghost">+ Cisim</button>
+          <button id="impulseBtn" type="button" class="ghost">İtki Ver</button>
+          <button id="resetSimBtn" type="button" class="ghost">Sıfırla</button>
+        </div>
+      </div>
+
+      <div style="position:relative; border-radius:12px; overflow:hidden; border:1px solid var(--border); background:#0b1220">
+        <canvas id="physCanvas" width="880" height="440" style="width:100%; height:auto; display:block; cursor:grab; touch-action:none"></canvas>
+      </div>
+
+      <div class="grid" style="margin-top:14px">
+        <div>
+          <label class="meta">Yerçekimi: <span id="gravVal">9.8</span> m/s²</label>
+          <input id="gravRange" type="range" min="0" max="24" step="0.2" value="9.8" />
+        </div>
+        <div>
+          <label class="meta">Sekme (Esneklik): <span id="bounceVal">0.84</span></label>
+          <input id="bounceRange" type="range" min="0.2" max="1" step="0.02" value="0.84" />
+        </div>
+        <div>
+          <label class="meta">Zaman Hızı: <span id="speedVal">1.0</span>x</label>
+          <input id="speedRange" type="range" min="0.2" max="2" step="0.1" value="1" />
+        </div>
+      </div>
+
+      <div class="stats" style="margin-top:14px; margin-bottom:0">
+        <div class="stat"><div class="stat-label">Cisim Sayısı</div><div id="statBodies" class="stat-val">0</div></div>
+        <div class="stat"><div class="stat-label">Kinetik Enerji</div><div id="statEnergy" class="stat-val">0 J</div></div>
+        <div class="stat"><div class="stat-label">Toplam Çarpışma</div><div id="statHits" class="stat-val">0</div></div>
+        <div class="stat"><div class="stat-label">Kamera Açısı</div><div id="statCam" class="stat-val" style="font-size:15px">0° / 22°</div></div>
+      </div>
+    </div>`;
+
+  const script = `const canvas = document.getElementById("physCanvas");
+const ctx = canvas.getContext("2d");
+const BOX = 150;
+const COLORS = ["#38bdf8", "#f97316", "#22c55e", "#e879f9", "#facc15", "#f43f5e", "#2dd4bf", "#a78bfa"];
+
+let running = true;
+let simMode = "box";
+let gravity = 9.8;
+let restitution = 0.84;
+let timeScale = 1.0;
+let collisions = 0;
+
+let yaw = 0.58;
+let pitch = 0.36;
+let camDist = 520;
+let dragging = false;
+let lastPtrX = 0;
+let lastPtrY = 0;
+
+let bodies = [];
+let randState = 133791;
+
+function nextUnit() {
+  randState = (randState * 1664525 + 1013904223) >>> 0;
+  return randState / 4294967296;
+}
+
+function createBody(index, orbitLayout) {
+  const radius = 12 + nextUnit() * 14;
+  const color = COLORS[index % COLORS.length];
+  if (orbitLayout) {
+    const angle = (index / 10) * Math.PI * 2;
+    const dist = 62 + (index % 3) * 34;
+    const speed = Math.sqrt(36000 / Math.max(40, dist));
+    return {
+      x: Math.cos(angle) * dist,
+      y: (nextUnit() - 0.5) * 40,
+      z: Math.sin(angle) * dist,
+      vx: -Math.sin(angle) * speed,
+      vy: (nextUnit() - 0.5) * 18,
+      vz: Math.cos(angle) * speed,
+      r: radius * 0.82,
+      m: radius * radius,
+      color,
+      trail: []
+    };
+  }
+  return {
+    x: (nextUnit() - 0.5) * (BOX * 1.3),
+    y: (nextUnit() - 0.2) * (BOX * 0.8) + 25,
+    z: (nextUnit() - 0.5) * (BOX * 1.3),
+    vx: (nextUnit() - 0.5) * 140,
+    vy: (nextUnit() - 0.5) * 90,
+    vz: (nextUnit() - 0.5) * 140,
+    r: radius,
+    m: radius * radius * radius * 0.01,
+    color,
+    trail: []
+  };
+}
+
+function resetBodies() {
+  collisions = 0;
+  bodies = [];
+  const count = simMode === "orbit" ? 10 : 12;
+  for (let i = 0; i < count; i++) {
+    bodies.push(createBody(i, simMode === "orbit"));
+  }
+}
+
+function project(x, y, z) {
+  const cy = Math.cos(yaw);
+  const sy = Math.sin(yaw);
+  const cp = Math.cos(pitch);
+  const sp = Math.sin(pitch);
+
+  const rx = x * cy - z * sy;
+  const rz1 = x * sy + z * cy;
+  const ry = y * cp - rz1 * sp;
+  const rz = y * sp + rz1 * cp + camDist;
+
+  const fov = 480;
+  const scale = fov / Math.max(40, rz);
+  return {
+    sx: canvas.width * 0.5 + rx * scale,
+    sy: canvas.height * 0.52 - ry * scale,
+    scale,
+    depth: rz
+  };
+}
+
+function drawLine3D(a, b, stroke, width) {
+  const pa = project(a[0], a[1], a[2]);
+  const pb = project(b[0], b[1], b[2]);
+  ctx.beginPath();
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = width || 1;
+  ctx.moveTo(pa.sx, pa.sy);
+  ctx.lineTo(pb.sx, pb.sy);
+  ctx.stroke();
+}
+
+function resolvePairCollision(a, b) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const dz = b.z - a.z;
+  const minDist = a.r + b.r;
+  const distSq = dx * dx + dy * dy + dz * dz;
+  if (distSq <= 0.0001 || distSq >= minDist * minDist) return;
+
+  const dist = Math.sqrt(distSq);
+  const nx = dx / dist;
+  const ny = dy / dist;
+  const nz = dz / dist;
+  const overlap = (minDist - dist) * 0.5;
+  a.x -= nx * overlap;
+  a.y -= ny * overlap;
+  a.z -= nz * overlap;
+  b.x += nx * overlap;
+  b.y += ny * overlap;
+  b.z += nz * overlap;
+
+  const rvx = b.vx - a.vx;
+  const rvy = b.vy - a.vy;
+  const rvz = b.vz - a.vz;
+  const velAlongNormal = rvx * nx + rvy * ny + rvz * nz;
+  if (velAlongNormal >= 0) return;
+
+  const impulse = -(1 + restitution) * velAlongNormal / (1 / a.m + 1 / b.m);
+  const ix = impulse * nx;
+  const iy = impulse * ny;
+  const iz = impulse * nz;
+  a.vx -= ix / a.m;
+  a.vy -= iy / a.m;
+  a.vz -= iz / a.m;
+  b.vx += ix / b.m;
+  b.vy += iy / b.m;
+  b.vz += iz / b.m;
+  collisions += 1;
+}
+
+function stepPhysics(dt) {
+  const gForce = simMode === "box" ? gravity * 28 : 0;
+  const drag = simMode === "zerog" ? 0.999 : 0.996;
+
+  for (let i = 0; i < bodies.length; i++) {
+    const b = bodies[i];
+    if (simMode === "orbit") {
+      const distSq = b.x * b.x + b.y * b.y + b.z * b.z + 900;
+      const dist = Math.sqrt(distSq);
+      const accel = 36000 / distSq;
+      b.vx -= (b.x / dist) * accel * dt;
+      b.vy -= (b.y / dist) * accel * dt;
+      b.vz -= (b.z / dist) * accel * dt;
+    } else {
+      b.vy -= gForce * dt;
+    }
+
+    b.vx *= drag;
+    b.vy *= drag;
+    b.vz *= drag;
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    b.z += b.vz * dt;
+
+    if (simMode !== "orbit") {
+      const limit = BOX - b.r;
+      if (b.x > limit) { b.x = limit; b.vx = -Math.abs(b.vx) * restitution; collisions += 1; }
+      if (b.x < -limit) { b.x = -limit; b.vx = Math.abs(b.vx) * restitution; collisions += 1; }
+      if (b.y > limit) { b.y = limit; b.vy = -Math.abs(b.vy) * restitution; collisions += 1; }
+      if (b.y < -limit) { b.y = -limit; b.vy = Math.abs(b.vy) * restitution; collisions += 1; }
+      if (b.z > limit) { b.z = limit; b.vz = -Math.abs(b.vz) * restitution; collisions += 1; }
+      if (b.z < -limit) { b.z = -limit; b.vz = Math.abs(b.vz) * restitution; collisions += 1; }
+    }
+
+    b.trail.push([b.x, b.y, b.z]);
+    if (b.trail.length > 14) b.trail.shift();
+  }
+
+  for (let i = 0; i < bodies.length; i++) {
+    for (let j = i + 1; j < bodies.length; j++) {
+      resolvePairCollision(bodies[i], bodies[j]);
+    }
+  }
+}
+
+function renderScene() {
+  const grad = ctx.createLinearGradient(0, 0, 0, canvas.height);
+  grad.addColorStop(0, "#0b1220");
+  grad.addColorStop(1, "#111c33");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Zemin izgarasi
+  for (let g = -BOX; g <= BOX; g += 50) {
+    drawLine3D([g, -BOX, -BOX], [g, -BOX, BOX], "rgba(148,163,184,0.16)", 1);
+    drawLine3D([-BOX, -BOX, g], [BOX, -BOX, g], "rgba(148,163,184,0.16)", 1);
+  }
+
+  // 3B kafes kenarlari
+  const edges = [
+    [[-BOX,-BOX,-BOX],[BOX,-BOX,-BOX]], [[BOX,-BOX,-BOX],[BOX,-BOX,BOX]],
+    [[BOX,-BOX,BOX],[-BOX,-BOX,BOX]], [[-BOX,-BOX,BOX],[-BOX,-BOX,-BOX]],
+    [[-BOX,BOX,-BOX],[BOX,BOX,-BOX]], [[BOX,BOX,-BOX],[BOX,BOX,BOX]],
+    [[BOX,BOX,BOX],[-BOX,BOX,BOX]], [[-BOX,BOX,BOX],[-BOX,BOX,-BOX]],
+    [[-BOX,-BOX,-BOX],[-BOX,BOX,-BOX]], [[BOX,-BOX,-BOX],[BOX,BOX,-BOX]],
+    [[BOX,-BOX,BOX],[BOX,BOX,BOX]], [[-BOX,-BOX,BOX],[-BOX,BOX,BOX]]
+  ];
+  for (const e of edges) {
+    drawLine3D(e[0], e[1], "rgba(96,165,250,0.4)", 1.3);
+  }
+
+  if (simMode === "orbit") {
+    const center = project(0, 0, 0);
+    const sunGrad = ctx.createRadialGradient(center.sx, center.sy, 2, center.sx, center.sy, 26 * center.scale);
+    sunGrad.addColorStop(0, "#fef08a");
+    sunGrad.addColorStop(0.55, "#f59e0b");
+    sunGrad.addColorStop(1, "rgba(245,158,11,0)");
+    ctx.fillStyle = sunGrad;
+    ctx.beginPath();
+    ctx.arc(center.sx, center.sy, 26 * center.scale, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const projected = bodies.map((b) => ({ b, p: project(b.x, b.y, b.z) }));
+  projected.sort((u, v) => v.p.depth - u.p.depth);
+
+  // Zemin golgeleri
+  if (simMode !== "orbit") {
+    for (const item of projected) {
+      const sh = project(item.b.x, -BOX + 1, item.b.z);
+      const heightRatio = Math.max(0.2, 1 - (item.b.y + BOX) / (BOX * 2.5));
+      const rx = Math.max(3, item.b.r * sh.scale * heightRatio);
+      ctx.fillStyle = "rgba(0,0,0," + (0.36 * heightRatio).toFixed(2) + ")";
+      ctx.beginPath();
+      ctx.ellipse(sh.sx, sh.sy, rx, rx * 0.42, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Hareket izleri ve golgeli 3B kureler
+  let kineticEnergy = 0;
+  for (const item of projected) {
+    const b = item.b;
+    const p = item.p;
+    kineticEnergy += 0.5 * b.m * (b.vx * b.vx + b.vy * b.vy + b.vz * b.vz) * 0.001;
+
+    if (b.trail.length > 2) {
+      ctx.beginPath();
+      ctx.strokeStyle = b.color;
+      ctx.globalAlpha = 0.28;
+      ctx.lineWidth = 2;
+      b.trail.forEach((pt, idx) => {
+        const tp = project(pt[0], pt[1], pt[2]);
+        if (idx === 0) ctx.moveTo(tp.sx, tp.sy);
+        else ctx.lineTo(tp.sx, tp.sy);
+      });
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+
+    const rPx = Math.max(4, b.r * p.scale);
+    const sph = ctx.createRadialGradient(p.sx - rPx * 0.3, p.sy - rPx * 0.3, rPx * 0.12, p.sx, p.sy, rPx);
+    sph.addColorStop(0, "#ffffff");
+    sph.addColorStop(0.26, b.color);
+    sph.addColorStop(1, "#0f172a");
+    ctx.fillStyle = sph;
+    ctx.beginPath();
+    ctx.arc(p.sx, p.sy, rPx, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  document.getElementById("statBodies").textContent = String(bodies.length);
+  document.getElementById("statEnergy").textContent = kineticEnergy.toFixed(1) + " J";
+  document.getElementById("statHits").textContent = String(collisions);
+  const yawDeg = Math.round(((yaw * 180) / Math.PI) % 360);
+  const pitchDeg = Math.round((pitch * 180) / Math.PI);
+  document.getElementById("statCam").textContent = yawDeg + "° / " + pitchDeg + "°";
+}
+
+let lastTime = performance.now();
+function loop(now) {
+  const rawDt = Math.min(0.032, Math.max(0.001, (now - lastTime) / 1000));
+  lastTime = now;
+  if (running) {
+    stepPhysics(rawDt * timeScale);
+  }
+  if (!dragging && simMode === "orbit") {
+    yaw += rawDt * 0.14;
+  }
+  renderScene();
+  requestAnimationFrame(loop);
+}
+
+canvas.addEventListener("pointerdown", (ev) => {
+  dragging = true;
+  lastPtrX = ev.clientX;
+  lastPtrY = ev.clientY;
+  canvas.style.cursor = "grabbing";
+});
+window.addEventListener("pointermove", (ev) => {
+  if (!dragging) return;
+  const dx = ev.clientX - lastPtrX;
+  const dy = ev.clientY - lastPtrY;
+  lastPtrX = ev.clientX;
+  lastPtrY = ev.clientY;
+  yaw += dx * 0.008;
+  pitch = Math.max(-1.25, Math.min(1.25, pitch + dy * 0.008));
+});
+window.addEventListener("pointerup", () => {
+  dragging = false;
+  canvas.style.cursor = "grab";
+});
+canvas.addEventListener("wheel", (ev) => {
+  ev.preventDefault();
+  camDist = Math.max(280, Math.min(820, camDist + ev.deltaY * 0.45));
+}, { passive: false });
+
+document.getElementById("simMode").addEventListener("change", (e) => {
+  simMode = e.target.value;
+  resetBodies();
+});
+document.getElementById("toggleRunBtn").addEventListener("click", (e) => {
+  running = !running;
+  e.target.textContent = running ? "Duraklat" : "Devam Et";
+});
+document.getElementById("addBallBtn").addEventListener("click", () => {
+  if (bodies.length < 36) {
+    bodies.push(createBody(bodies.length, simMode === "orbit"));
+  }
+});
+document.getElementById("impulseBtn").addEventListener("click", () => {
+  for (const b of bodies) {
+    b.vx += (nextUnit() - 0.5) * 260;
+    b.vy += 120 + nextUnit() * 180;
+    b.vz += (nextUnit() - 0.5) * 260;
+  }
+});
+document.getElementById("resetSimBtn").addEventListener("click", resetBodies);
+document.getElementById("gravRange").addEventListener("input", (e) => {
+  gravity = Number(e.target.value);
+  document.getElementById("gravVal").textContent = gravity.toFixed(1);
+});
+document.getElementById("bounceRange").addEventListener("input", (e) => {
+  restitution = Number(e.target.value);
+  document.getElementById("bounceVal").textContent = restitution.toFixed(2);
+});
+document.getElementById("speedRange").addEventListener("input", (e) => {
+  timeScale = Number(e.target.value);
+  document.getElementById("speedVal").textContent = timeScale.toFixed(1);
+});
+
+resetBodies();
+requestAnimationFrame(loop);`;
+
+  return wrapHtml(opts.title, isDark, body, script);
+}
+
+

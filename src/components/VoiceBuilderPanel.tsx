@@ -27,8 +27,10 @@ import {
 import {
   AGENT_METADATA,
   type AgentId,
+  type AgentStatus,
   type AnalysisEngineMode,
   type BuildResult,
+  type BuildStreamEvent,
   type BuilderTargetLanguage,
   type FullAnalysisReport,
 } from '../../shared/contracts';
@@ -63,6 +65,15 @@ interface PreviewConsoleEntry {
 
 type ViewportWidthMode = 'desktop' | 'tablet' | 'mobile';
 type OutputTabMode = 'split' | 'preview' | 'code' | 'plan';
+type BuildStageMode = 'idle' | 'intent' | 'design' | 'coding' | 'verify' | 'complete';
+
+const BUILD_STAGES: Array<{ id: Exclude<BuildStageMode, 'idle'>; label: string }> = [
+  { id: 'intent', label: 'Niyet' },
+  { id: 'design', label: 'Tasarım' },
+  { id: 'coding', label: 'Kod Akışı' },
+  { id: 'verify', label: 'A1–A7 Doğrulama' },
+  { id: 'complete', label: 'Hazır' },
+];
 
 function parseSqlPreview(sql: string): Array<{ tableName: string; columns: string[] }> {
   const tables: Array<{ tableName: string; columns: string[] }> = [];
@@ -148,6 +159,10 @@ interface BuildHistoryItem {
 }
 
 const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
+  {
+    label: '3B Fizik Simülasyonu',
+    prompt: '3D fizik simülasyonu yap; yerçekimi, esnek çarpışma, yörünge modu ve fareyle kamera döndürme olsun.',
+  },
   {
     label: 'Kahve Dükkanı Vitrini (Sepetli)',
     prompt: 'Kahve dükkanı e-ticaret vitrini yap; kategori filtresi, sepete ekle ve %20 KDV hesaplama olsun.',
@@ -247,6 +262,14 @@ export function VoiceBuilderPanel({
   const [liveHtmlDoc, setLiveHtmlDoc] = useState<string>('');
   const [fullscreenPreview, setFullscreenPreview] = useState<boolean>(false);
   const [consoleLogs, setConsoleLogs] = useState<PreviewConsoleEntry[]>([]);
+  const [autoSyncPreview, setAutoSyncPreview] = useState<boolean>(true);
+  const [buildStage, setBuildStage] = useState<BuildStageMode>('idle');
+  const [buildStageDetail, setBuildStageDetail] = useState<string>('');
+  const [streamProgress, setStreamProgress] = useState<number>(0);
+  const [streamChars, setStreamChars] = useState<number>(0);
+  const [liveAgents, setLiveAgents] = useState<
+    Partial<Record<AgentId, { status: AgentStatus; summary: string; durationMs?: number }>>
+  >({});
   const [sandboxRun, setSandboxRun] = useState<SandboxRunPreview>({
     running: false,
     ok: null,
@@ -260,6 +283,8 @@ export function VoiceBuilderPanel({
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const codeEditorRef = useRef<HTMLTextAreaElement | null>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     setSpeechSupported(Boolean(getSpeechCtor()));
@@ -269,8 +294,19 @@ export function VoiceBuilderPanel({
       } catch {
         // konuşma oturumu temizlenirken sessizce kapat
       }
+      streamAbortRef.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    if (!autoSyncPreview || isBuilding || result?.language !== 'HTML') return;
+    if (!editedCode.trim() || editedCode === liveHtmlDoc) return;
+    const timer = window.setTimeout(() => {
+      setLiveHtmlDoc(editedCode);
+      setPreviewKey((k) => k + 1);
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [autoSyncPreview, isBuilding, result?.language, editedCode, liveHtmlDoc]);
 
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
@@ -437,76 +473,221 @@ export function VoiceBuilderPanel({
       return;
     }
 
+    streamAbortRef.current?.abort();
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+
+    const currentCode = editedCode || result?.code;
+    const shouldModify = Boolean(result && iterateOnExisting);
+    const existingLang = result?.language;
+
     setIsBuilding(true);
     setBuildError(null);
     setConsoleLogs([]);
+    setBuildStage('intent');
+    setBuildStageDetail('İstek çözümleniyor...');
+    setStreamProgress(2);
+    setStreamChars(0);
+    setLiveAgents({});
+    setLiveHtmlDoc('');
+    setEditedCode('');
+    setResult(null);
+    setSandboxRun({
+      running: false,
+      ok: null,
+      stdout: '',
+      stderr: '',
+      exitCode: null,
+      durationMs: null,
+      runtimeName: '',
+      error: null,
+    });
+    if (outputTab === 'plan') {
+      setOutputTab('split');
+    }
 
     try {
-      const currentCode = editedCode || result?.code;
-      const shouldModify = Boolean(result && iterateOnExisting);
-      const resp = await fetch('/api/build', {
+      const resp = await fetch('/api/build/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           prompt: textToBuild,
           targetLanguage,
           engineMode,
           existingCode: shouldModify ? currentCode : undefined,
-          existingLanguage: shouldModify ? result?.language : undefined,
+          existingLanguage: shouldModify ? existingLang : undefined,
           verifyWithPipeline: true,
         }),
       });
 
-      const data = (await resp.json()) as BuildResult & { error?: string };
-      if (!resp.ok) throw new Error(data.error || 'Kod inşa edilemedi.');
+      if (!resp.ok || !resp.body) {
+        let errMessage = 'Kod akışı başlatılamadı.';
+        try {
+          const errJson = (await resp.json()) as { error?: string };
+          if (errJson.error) errMessage = errJson.error;
+        } catch {
+          // JSON olmayan hata yanıtı
+        }
+        throw new Error(errMessage);
+      }
 
-      setResult(data);
-      setEditedCode(data.code);
-      if (data.language === 'HTML') {
-        setLiveHtmlDoc(data.code);
-      } else {
-        setLiveHtmlDoc('');
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let lastCode = '';
+      let lastHtmlShown = '';
+
+      const processEvent = (ev: BuildStreamEvent) => {
+        if (ev.type === 'build_started') {
+          setBuildStage('intent');
+          setStreamProgress(3);
+          return;
+        }
+        if (ev.type === 'build_stage') {
+          setBuildStage(ev.stage);
+          setBuildStageDetail(ev.detail);
+          setStreamProgress((prev) => {
+            if (ev.stage === 'intent') return Math.max(prev, 6);
+            if (ev.stage === 'design') return Math.max(prev, 14);
+            if (ev.stage === 'verify') return Math.max(prev, 92);
+            if (ev.stage === 'complete') return 100;
+            return prev;
+          });
+          return;
+        }
+        if (ev.type === 'plan_ready') {
+          setResult({
+            buildId: 'streaming',
+            createdAt: new Date().toISOString(),
+            durationMs: 0,
+            engineUsed: engineMode === 'hybrid' && deepAvailable ? 'hybrid' : 'local',
+            fallbackNotice: null,
+            filename: ev.filename,
+            language: ev.language,
+            code: '',
+            previewable: ev.previewable,
+            plan: ev.plan,
+            usageHint: '',
+            limitations: [],
+            verificationReport: null,
+          });
+          setOutputTab('split');
+          setStreamProgress((prev) => Math.max(prev, 18));
+          return;
+        }
+        if (ev.type === 'code_chunk') {
+          lastCode += ev.chunk;
+          setEditedCode(lastCode);
+          setStreamChars(ev.totalChars);
+          setStreamProgress(Math.max(18, Math.min(90, Math.round(18 + ev.progress * 0.72))));
+          window.requestAnimationFrame(() => {
+            const el = codeEditorRef.current;
+            if (el) el.scrollTop = el.scrollHeight;
+          });
+          return;
+        }
+        if (ev.type === 'code_ready') {
+          lastCode = ev.code;
+          setEditedCode(ev.code);
+          setStreamChars(ev.code.length);
+          setStreamProgress(90);
+          setResult((prev) => (prev ? { ...prev, code: ev.code } : prev));
+          if (ev.language === 'HTML') {
+            lastHtmlShown = ev.code;
+            setLiveHtmlDoc(ev.code);
+            setPreviewKey((k) => k + 1);
+          } else if (
+            ev.language === 'JavaScript' ||
+            ev.language === 'TypeScript' ||
+            ev.language === 'Python'
+          ) {
+            void executeBuiltCodePreview(ev.code, ev.language);
+          }
+          return;
+        }
+        if (ev.type === 'agent_status') {
+          setLiveAgents((prev) => ({
+            ...prev,
+            [ev.agentId]: {
+              status: ev.status,
+              summary: ev.summary,
+              durationMs: ev.durationMs,
+            },
+          }));
+          return;
+        }
+        if (ev.type === 'build_complete') {
+          const data = ev.result;
+          setResult(data);
+          setEditedCode(data.code);
+          setStreamChars(data.code.length);
+          setStreamProgress(100);
+          setBuildStage('complete');
+          setBuildStageDetail('Kod doğrulandı ve canlı önizlemeye alındı.');
+          if (data.language === 'HTML' && data.code !== lastHtmlShown) {
+            lastHtmlShown = data.code;
+            setLiveHtmlDoc(data.code);
+            setPreviewKey((k) => k + 1);
+          }
+          if (data.verificationReport) {
+            onSyncReport?.(data.verificationReport, data.code, data.language);
+          }
+          setHistory((prev) => [
+            {
+              id: data.buildId,
+              prompt: textToBuild,
+              language: data.language,
+              isModification: data.plan.isModification,
+              summary: data.plan.summary,
+              timestamp: new Date().toLocaleTimeString('tr-TR', { hour12: false }),
+            },
+            ...prev.slice(0, 11),
+          ]);
+          if (!overridePrompt) setPrompt('');
+          return;
+        }
+        if (ev.type === 'build_error') {
+          throw new Error(ev.message || 'İnşa sırasında bir hata oluştu.');
+        }
+      };
+
+      const consumeBuffer = (flushAll: boolean) => {
+        const normalized = buffer.replace(/\r\n/g, '\n');
+        const frames = normalized.split('\n\n');
+        buffer = flushAll ? '' : frames.pop() ?? '';
+        for (const frame of frames) {
+          const dataLine = frame
+            .split('\n')
+            .filter((line) => line.startsWith('data:'))
+            .map((line) => line.slice(5).trim())
+            .join('');
+          if (!dataLine) continue;
+          const parsed = JSON.parse(dataLine) as BuildStreamEvent;
+          processEvent(parsed);
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        consumeBuffer(false);
       }
-      setPreviewKey((k) => k + 1);
-      if (outputTab === 'plan') {
-        setOutputTab('split');
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        consumeBuffer(true);
       }
-      if (data.verificationReport) {
-        onSyncReport?.(data.verificationReport, data.code, data.language);
-      }
-      if (
-        data.language === 'JavaScript' ||
-        data.language === 'TypeScript' ||
-        data.language === 'Python'
-      ) {
-        void executeBuiltCodePreview(data.code, data.language);
-      } else {
-        setSandboxRun({
-          running: false,
-          ok: null,
-          stdout: '',
-          stderr: '',
-          exitCode: null,
-          durationMs: null,
-          runtimeName: '',
-          error: null,
-        });
-      }
-      setHistory((prev) => [
-        {
-          id: data.buildId,
-          prompt: textToBuild,
-          language: data.language,
-          isModification: data.plan.isModification,
-          summary: data.plan.summary,
-          timestamp: new Date().toLocaleTimeString('tr-TR', { hour12: false }),
-        },
-        ...prev.slice(0, 11),
-      ]);
-      if (!overridePrompt) setPrompt('');
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
       setBuildError(err instanceof Error ? err.message : 'Sunucuyla iletişim kurulamadı.');
+      setBuildStage('idle');
     } finally {
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+      }
       setIsBuilding(false);
     }
   };
@@ -582,11 +763,19 @@ export function VoiceBuilderPanel({
   };
 
   const handleResetSession = () => {
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    setIsBuilding(false);
     setResult(null);
     setEditedCode('');
     setLiveHtmlDoc('');
     setConsoleLogs([]);
     setBuildError(null);
+    setBuildStage('idle');
+    setBuildStageDetail('');
+    setStreamProgress(0);
+    setStreamChars(0);
+    setLiveAgents({});
     setPrompt('');
     setOutputTab('split');
   };
@@ -681,16 +870,34 @@ export function VoiceBuilderPanel({
           </div>
 
           <div className={fullscreenPreview ? 'flex-1 overflow-auto bg-[#E2E8F0]' : 'overflow-auto bg-[#E2E8F0]'}>
-            <iframe
-              ref={iframeRef}
-              key={previewKey}
-              title={result.plan.title}
-              sandbox="allow-scripts"
-              srcDoc={instrumentedPreviewSrc}
-              className={`${previewFrameWidthClass} block bg-white border-0 ${
-                fullscreenPreview ? 'h-full min-h-[calc(100vh-44px)]' : 'h-[560px]'
-              }`}
-            />
+            {!liveHtmlDoc ? (
+              <div className="h-[560px] flex flex-col items-center justify-center bg-[#F8FAFC] px-6 text-center">
+                <Loader2 className="h-6 w-6 animate-spin text-[#1D4ED8] mb-3" />
+                <p className="text-sm font-semibold text-[#111827]">
+                  Kod canlı akışla yazılıyor ({streamChars.toLocaleString('tr-TR')} karakter)
+                </p>
+                <p className="mt-1 text-xs text-[#64748B] max-w-sm">
+                  Akış tamamlandığı anda etkileşimli önizleme burada otomatik olarak çalışacak.
+                </p>
+                <div className="mt-4 w-56 h-1 bg-[#E2E8F0] overflow-hidden rounded-full">
+                  <div
+                    className="h-full bg-[#1D4ED8] transition-all duration-150"
+                    style={{ width: `${streamProgress}%` }}
+                  />
+                </div>
+              </div>
+            ) : (
+              <iframe
+                ref={iframeRef}
+                key={previewKey}
+                title={result.plan.title}
+                sandbox="allow-scripts"
+                srcDoc={instrumentedPreviewSrc}
+                className={`${previewFrameWidthClass} block bg-white border-0 ${
+                  fullscreenPreview ? 'h-full min-h-[calc(100vh-44px)]' : 'h-[560px]'
+                }`}
+              />
+            )}
           </div>
 
           {consoleLogs.length > 0 && !fullscreenPreview && (
@@ -823,24 +1030,37 @@ export function VoiceBuilderPanel({
     return (
       <div className="bg-[#0F172A] flex flex-col min-w-0">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] px-4 py-2 text-xs text-[#94A3B8] font-mono">
-          <span className="truncate">
+          <span className="truncate tabular-nums">
             {result.filename} · {result.language} · {lineCount} satır
+            {isBuilding ? ' · Canlı yazılıyor...' : ''}
           </span>
           <div className="flex items-center gap-2 shrink-0">
-            {hasUnsyncedEdits && (
+            {result.language === 'HTML' && !isBuilding && (
+              <label className="inline-flex items-center gap-1 font-sans text-[11px] text-[#CBD5E1] cursor-pointer whitespace-nowrap shrink-0">
+                <input
+                  type="checkbox"
+                  checked={autoSyncPreview}
+                  onChange={(e) => setAutoSyncPreview(e.target.checked)}
+                  className="h-3 w-3 accent-[#38BDF8]"
+                />
+                <span>Canlı Senkron</span>
+              </label>
+            )}
+            {hasUnsyncedEdits && !isBuilding && (
               <span className="text-[#FCD34D] text-[11px]">Düzenlendi</span>
             )}
             <button
               type="button"
+              disabled={isBuilding}
               onClick={handleRunEditedCode}
-              className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded bg-[#1D4ED8] px-2.5 py-1 font-sans text-[11px] font-semibold text-white hover:bg-[#1E40AF]"
+              className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded bg-[#1D4ED8] px-2.5 py-1 font-sans text-[11px] font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50"
             >
               <Play className="h-3 w-3" />
               <span>Önizlemede Çalıştır</span>
             </button>
             <button
               type="button"
-              disabled={isReverifying}
+              disabled={isReverifying || isBuilding}
               onClick={() => void handleReverifyEdited()}
               className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded border border-[#334155] bg-[#1E293B] px-2.5 py-1 font-sans text-[11px] font-medium text-[#E2E8F0] hover:bg-[#334155] disabled:opacity-50"
             >
@@ -854,8 +1074,10 @@ export function VoiceBuilderPanel({
           </div>
         </div>
         <textarea
+          ref={codeEditorRef}
           aria-label="Üretilen kod düzenleyicisi"
           value={editedCode}
+          readOnly={isBuilding}
           onChange={(e) => setEditedCode(e.target.value)}
           spellCheck={false}
           className="h-[560px] w-full resize-y border-0 bg-[#0B1220] p-4 font-mono text-xs leading-6 text-[#E2E8F0] focus:outline-none lab-scroll-dark"
@@ -1169,34 +1391,90 @@ export function VoiceBuilderPanel({
           )}
         </div>
 
-        {vr && (
+        {(isBuilding || buildStage !== 'idle') && (
+          <div className="border-b border-[#E2E5EA] bg-[#FAFBFD] px-4 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+              <div className="flex flex-wrap items-center gap-3">
+                {BUILD_STAGES.map((st, idx) => {
+                  const activeIdx = BUILD_STAGES.findIndex((s) => s.id === buildStage);
+                  const isDone = activeIdx > idx || buildStage === 'complete';
+                  const isCurrent = activeIdx === idx && isBuilding;
+                  return (
+                    <span
+                      key={st.id}
+                      className={`font-medium whitespace-nowrap ${
+                        isCurrent
+                          ? 'text-[#1D4ED8] font-semibold'
+                          : isDone
+                          ? 'text-[#15803D]'
+                          : 'text-[#94A3B8]'
+                      }`}
+                    >
+                      {idx + 1}. {st.label}
+                    </span>
+                  );
+                })}
+              </div>
+              <span className="font-mono text-[11px] text-[#475569] tabular-nums whitespace-nowrap shrink-0">
+                %{streamProgress} · {streamChars.toLocaleString('tr-TR')} karakter
+              </span>
+            </div>
+            <div className="h-1 w-full bg-[#E2E8F0] overflow-hidden rounded-full">
+              <div
+                className={`h-full transition-all duration-150 ${
+                  buildStage === 'complete' ? 'bg-[#15803D]' : 'bg-[#1D4ED8]'
+                }`}
+                style={{ width: `${streamProgress}%` }}
+              />
+            </div>
+            {buildStageDetail && (
+              <p className="mt-1.5 text-[11px] text-[#475569]">{buildStageDetail}</p>
+            )}
+          </div>
+        )}
+
+        {(vr || Object.keys(liveAgents).length > 0) && (
           <div className="border-b border-[#E2E5EA] bg-[#F8FAFC] px-4 py-2 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-3 text-[#334155]">
                 <span className="font-semibold text-[#111827]">A1–A7 Ajan Hattı:</span>
                 {(['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7'] as AgentId[]).map((id) => {
-                  const entry = vr.trace.filter((t) => t.agentId === id).slice(-1)[0];
-                  const status = entry?.status ?? 'pending';
+                  const live = liveAgents[id];
+                  const entry = vr?.trace.filter((t) => t.agentId === id).slice(-1)[0];
+                  const status: AgentStatus = live?.status ?? entry?.status ?? 'pending';
+                  const summary = live?.summary ?? entry?.outputSummary ?? '';
                   const colorCls =
                     status === 'completed'
                       ? 'text-[#15803D]'
+                      : status === 'running'
+                      ? 'text-[#1D4ED8]'
                       : status === 'warning'
                       ? 'text-[#B45309]'
                       : status === 'failed'
                       ? 'text-[#B91C1C]'
                       : 'text-[#64748B]';
+                  const labelText =
+                    status === 'completed'
+                      ? 'Tamam'
+                      : status === 'running'
+                      ? 'Çalışıyor'
+                      : status === 'warning'
+                      ? 'Uyarı'
+                      : status === 'failed'
+                      ? 'Hata'
+                      : 'Bekliyor';
                   return (
                     <span
                       key={id}
-                      title={`${AGENT_METADATA[id].name}: ${entry?.outputSummary || ''}`}
-                      className={`font-mono font-semibold ${colorCls}`}
+                      title={`${AGENT_METADATA[id].name}: ${summary}`}
+                      className={`font-mono font-semibold whitespace-nowrap ${colorCls}`}
                     >
-                      {id} {status === 'completed' ? 'Tamam' : status === 'warning' ? 'Uyarı' : status === 'failed' ? 'Hata' : 'Bekliyor'}
+                      {id} {labelText}
                     </span>
                   );
                 })}
               </div>
-              {onOpenPipelineTab && (
+              {vr && onOpenPipelineTab && (
                 <div className="flex items-center gap-3 shrink-0">
                   <button
                     type="button"
@@ -1218,15 +1496,15 @@ export function VoiceBuilderPanel({
           </div>
         )}
 
-        {isBuilding ? (
+        {isBuilding && !result ? (
           <div className="px-6 py-20 text-center space-y-3">
             <Loader2 className="h-7 w-7 animate-spin text-[#1D4ED8] mx-auto" />
             <p className="text-sm font-semibold text-[#111827]">
-              İstediğiniz uygulama tasarlanıyor ve A1–A7 ajanlarıyla doğrulanıyor...
+              İstek çözümleniyor ve mimari plan hazırlanıyor...
             </p>
             <p className="text-xs text-[#64748B] max-w-md mx-auto">
-              İstek çözümleniyor, AST + tip kontrolü yapılıyor, gerekirse otomatik yama uygulanıyor ve
-              canlı önizleme ortamı hazırlanıyor.
+              Plan hazır olduğunda kod canlı olarak sağ-sol bölünmüş ekranda yazılmaya ve hemen
+              önizlenmeye başlayacak.
             </p>
           </div>
         ) : !result ? (

@@ -29,6 +29,7 @@ import {
   buildMarkdownStudioHtml,
   buildMemoryGameHtml,
   buildNotesAppHtml,
+  buildPhysics3dSimHtml,
   buildQuizAppHtml,
   buildRegexLabHtml,
   buildStorefrontAppHtml,
@@ -214,6 +215,7 @@ function extractTitle(prompt: string, archetype: string): string {
     'chart-studio': 'İnteraktif Veri ve Grafik Stüdyosu',
     'game-app': 'İnteraktif XOX Strateji Oyunu',
     'memory-game-app': 'Hafıza Kart Eşleştirme Oyunu',
+    'physics-3d-sim': '3B Fizik Simülasyon Laboratuvarı',
     'canvas-draw-app': 'Etkileşimli Çizim Tahtası',
     'audio-synth-app': 'Web Audio Piyano ve Metronom',
     'storefront-app': 'Etkileşimli Mağaza ve Sepet Vitrini',
@@ -383,6 +385,7 @@ export function parsePromptIntent(
     else if (/markdown|md\s*önizle|md\s*editör/i.test(q)) archetype = 'markdown-studio';
     else if (/renk\s*palet|kontrast|wcag|hex.*rgb/i.test(q)) archetype = 'color-studio';
     else if (/grafik|chart|çubuk grafik|veri görselleştir|svg\s*grafik/i.test(q)) archetype = 'chart-studio';
+    else if (/\b3d\b|\b3b\b|üç boyut|uc boyut|fizik\s*sim|yerçekimi|yercekimi|çarpışma|carpisma|yörünge\s*(sim|mod|motor)|yorunge\s*(sim|mod|motor)|parçacık\s*sim|parcacik\s*sim|sarkaç|sarkac|newton/i.test(q)) archetype = 'physics-3d-sim';
     else if (/çizim|cizim|tuval|canvas|boyama|eskiz|whiteboard|tahta|kroki/i.test(q)) archetype = 'canvas-draw-app';
     else if (/piyano|müzik|muzik|synth|nota\s*çal|metronom|ritim/i.test(q)) archetype = 'audio-synth-app';
     else if (/hafıza|hafiza|kart\s*eşleştir|memory\s*game/i.test(q)) archetype = 'memory-game-app';
@@ -2592,6 +2595,10 @@ export function buildCodeLocally(params: {
       case 'memory-game-app':
         code = buildMemoryGameHtml(htmlOpts);
         usageHint = 'Canlı Önizlemede kartları çevirip tüm eşleşmeleri en az hamlede bulun.';
+        break;
+      case 'physics-3d-sim':
+        code = buildPhysics3dSimHtml({ ...htmlOpts, rawPrompt: params.prompt });
+        usageHint = '3B sahneyi sürükleyerek döndürün, tekerlekle yakınlaşın ve yerçekimi/esneklik/yörünge modlarını canlı değiştirin.';
         break;
       case 'canvas-draw-app':
         code = buildCanvasDrawAppHtml(htmlOpts);

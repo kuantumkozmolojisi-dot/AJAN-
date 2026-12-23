@@ -377,6 +377,56 @@ export interface BuildResult {
   verificationReport: FullAnalysisReport | null;
 }
 
+export type BuildStreamEvent =
+  | {
+      type: 'build_started';
+      buildId: string;
+      engineUsed: 'local' | 'hybrid';
+      createdAt: string;
+    }
+  | {
+      type: 'build_stage';
+      stage: 'intent' | 'design' | 'coding' | 'verify' | 'complete';
+      label: string;
+      detail: string;
+    }
+  | {
+      type: 'plan_ready';
+      plan: BuildPlan;
+      language: BuildResult['language'];
+      filename: string;
+      previewable: boolean;
+    }
+  | {
+      type: 'code_chunk';
+      chunk: string;
+      totalChars: number;
+      progress: number;
+    }
+  | {
+      type: 'code_ready';
+      code: string;
+      language: BuildResult['language'];
+      filename: string;
+      previewable: boolean;
+    }
+  | {
+      type: 'agent_status';
+      agentId: AgentId;
+      attempt: number;
+      status: AgentStatus;
+      summary: string;
+      durationMs?: number;
+    }
+  | {
+      type: 'build_complete';
+      result: BuildResult;
+    }
+  | {
+      type: 'build_error';
+      message: string;
+    };
+
 // --- İzole Geliştirici Kabuğu ve Çalışma Alanı Sözleşmeleri ---
 export const WorkspaceFileSchema = z.object({
   path: z.string().min(1).max(200),

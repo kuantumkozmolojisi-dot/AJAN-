@@ -1545,4 +1545,78 @@ test('43. Yeni interaktif önizleme arketipleri (mağaza, tanıtım, çizim canv
   }
 });
 
+test('44. 3B fizik simülasyonu arketipi sıfır A1 hatası üretir ve POST /api/build/stream SSE canlı akışı tam çalışır', async () => {
+  const physPrompt = '3D fizik simülasyonu yap; yerçekimi, esnek çarpışma, yörünge modu ve fareyle kamera döndürme olsun.';
+  const built = buildCodeLocally({ prompt: physPrompt, targetLanguage: 'auto' });
+  assert.equal(built.language, 'HTML');
+  assert.equal(built.plan.archetype, 'physics-3d-sim');
+  assert.ok(built.code.includes('<canvas id="physCanvas"'));
+  assert.ok(built.code.includes('stepPhysics'));
+  assert.ok(built.code.includes('restitution'));
 
+  const a1 = await runA1StaticDiscovery(built.code, 'HTML');
+  assert.equal(a1.metrics.hasSyntaxError, false);
+  assert.equal(
+    a1.findings.length,
+    0,
+    `Beklenmeyen A1 bulgusu (physics-3d-sim): ${a1.findings.map((f) => `${f.ruleId}@${f.line}`).join(', ')}`
+  );
+
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const resp = await fetch(`${baseUrl}/api/build/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: physPrompt,
+        engineMode: 'local',
+      }),
+    });
+
+    assert.equal(resp.status, 200);
+    assert.ok(resp.headers.get('content-type')?.includes('text/event-stream'));
+
+    const rawBody = await resp.text();
+    const events = rawBody
+      .replace(/\r\n/g, '\n')
+      .split('\n\n')
+      .map((frame) =>
+        frame
+          .split('\n')
+          .filter((l) => l.startsWith('data:'))
+          .map((l) => l.slice(5).trim())
+          .join('')
+      )
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as {
+        type: string;
+        agentId?: string;
+        result?: { verificationReport?: { verdict?: string } };
+      });
+
+    assert.ok(events.some((e) => e.type === 'build_started'));
+    assert.ok(events.some((e) => e.type === 'plan_ready'));
+    assert.ok(events.filter((e) => e.type === 'code_chunk').length >= 2);
+    assert.ok(events.some((e) => e.type === 'code_ready'));
+
+    const seenAgents = new Set(
+      events.filter((e) => e.type === 'agent_status' && e.agentId).map((e) => e.agentId)
+    );
+    for (const id of ['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7']) {
+      assert.ok(seenAgents.has(id), `SSE akışında eksik ajan durumu: ${id}`);
+    }
+
+    const doneEvent = events.find((e) => e.type === 'build_complete');
+    assert.ok(doneEvent, 'build_complete olayı alınamadı');
+    assert.equal(doneEvent.result?.verificationReport?.verdict, 'verified_clean');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
