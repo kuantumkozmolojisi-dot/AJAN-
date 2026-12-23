@@ -26,5 +26,10 @@
     "noEmit": true,
     "strict": true
   },
-  "exclude": ["dist"]
+  "include": [
+    "src/main.tsx",
+    "server.ts",
+    "tests/**/*.ts"
+  ],
+  "exclude": ["dist", "node_modules"]
 }
