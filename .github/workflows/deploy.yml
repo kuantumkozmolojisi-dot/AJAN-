@@ -21,10 +21,10 @@ jobs:
       - name: Depoyu indir
         uses: actions/checkout@v4
 
-      - name: Node.js 22 kur
+      - name: Node.js 24 kur
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
 
       - name: Python 3 kur
         uses: actions/setup-python@v5
