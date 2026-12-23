@@ -575,6 +575,32 @@ export interface BrainStatusSnapshot {
   preferences: BrainPreferenceRecord[];
 }
 
+// --- API'siz Gerçek Sıfırdan Öğrenen Sinir Ağı & Dil Modeli (/api/lm/*) ---
+export const LmChatRequestSchema = z.object({
+  message: z.string().min(1, 'Mesaj boş olamaz.').max(2000),
+  category: z.string().min(2).max(60).optional(),
+});
+
+export const LmTeachTextSchema = z.object({
+  text: z.string().min(3, 'Öğretilecek metin en az 3 karakter olmalıdır.').max(20_000),
+  category: z.string().min(2).max(60).optional(),
+  epochs: z.number().int().min(1).max(20).optional().default(6),
+});
+
+export const LmWordQuerySchema = z.object({
+  word: z.string().min(1).max(80),
+  topK: z.number().int().min(1).max(15).optional().default(6),
+});
+
+export const LmRelationSchema = z.object({
+  wordA: z.string().min(1).max(80),
+  wordB: z.string().min(1).max(80),
+});
+
+export const LmConsolidateSchema = z.object({
+  epochs: z.number().int().min(1).max(25).optional().default(10),
+});
+
 export type BuildStreamEvent =
   | {
       type: 'build_started';

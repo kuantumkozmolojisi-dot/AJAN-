@@ -18,8 +18,9 @@ import type {
   BrainRecalledEpisode,
   BrainStatusSnapshot,
 } from '../../shared/contracts';
+import { LocalLmStudio } from './LocalLmStudio';
 
-type BrainSubTab = 'overview' | 'query' | 'teach' | 'memory';
+type BrainSubTab = 'lm' | 'overview' | 'query' | 'teach' | 'memory';
 type LangOption = 'HTML' | 'JavaScript' | 'TypeScript' | 'Python' | 'SQL';
 
 interface QueryResponse {
@@ -172,7 +173,7 @@ function EvolutionChart({ runs }: { runs: BrainEvolutionRunRecord[] }) {
 }
 
 export function SelfBrainPanel() {
-  const [subTab, setSubTab] = useState<BrainSubTab>('overview');
+  const [subTab, setSubTab] = useState<BrainSubTab>('lm');
   const [status, setStatus] = useState<BrainStatusSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -453,9 +454,10 @@ export function SelfBrainPanel() {
       <div className="flex flex-wrap items-center gap-1 border-b border-[#E2E5EA]">
         {(
           [
-            { id: 'overview', label: 'Genel & Öz-Evrim' },
+            { id: 'lm', label: 'Canlı Öğrenen Zeka (Sohbet + 64B)' },
+            { id: 'overview', label: 'Kod Öz-Evrimi' },
             { id: 'query', label: 'Hafıza Sorgula & Test' },
-            { id: 'teach', label: 'Sıfırdan Öğret' },
+            { id: 'teach', label: 'Kod Becerisi Öğret' },
             { id: 'memory', label: 'Hafıza, Kurallar & Yedek' },
           ] as Array<{ id: BrainSubTab; label: string }>
         ).map((tab) => {
@@ -477,7 +479,9 @@ export function SelfBrainPanel() {
         })}
       </div>
 
-      {!status ? (
+      {subTab === 'lm' ? (
+        <LocalLmStudio />
+      ) : !status ? (
         <div className="rounded-lg border border-[#E2E5EA] bg-white p-8 text-center text-sm text-[#64748B]">
           Yerel zeka verileri yükleniyor…
         </div>

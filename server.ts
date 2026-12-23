@@ -13,6 +13,11 @@ import {
   BrainTeachRequestSchema,
   BuildRequestSchema,
   ExecuteRequestSchema,
+  LmChatRequestSchema,
+  LmConsolidateSchema,
+  LmRelationSchema,
+  LmTeachTextSchema,
+  LmWordQuerySchema,
   TerminalExecRequestSchema,
   TerminalSessionSyncSchema,
   TerminalUploadRequestSchema,
@@ -22,6 +27,16 @@ import {
 } from './shared/contracts.ts';
 import { runA1StaticDiscovery } from './server/astAnalyzer.ts';
 import { buildCodeLocally } from './server/localBuilder.ts';
+import {
+  chatAndLearn,
+  consolidateNeuralLm,
+  findSimilarWords,
+  getNeuralLmStatus,
+  measureWordRelation,
+  predictNextWords,
+  resetNeuralLmToScratch,
+  teachTextCorpus,
+} from './server/localNeuralLM.ts';
 import {
   deleteBrainEpisode,
   exportBrainSnapshot,
@@ -294,6 +309,101 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
       }
       const deleted = deleteBrainEpisode(id);
       res.json({ deleted, status: getBrainStatus() });
+    }
+  );
+
+  // --- API'siz Gerçek Sıfırdan Öğrenen Sinir Ağı & Dil Modeli (/api/lm/*) ---
+  app.get(
+    '/api/lm/status',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (_req: Request, res: Response) => {
+      res.json(getNeuralLmStatus());
+    }
+  );
+
+  app.post(
+    '/api/lm/chat',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = LmChatRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz sohbet mesajı.' });
+        return;
+      }
+      res.json(chatAndLearn(parsed.data.message, parsed.data.category));
+    }
+  );
+
+  app.post(
+    '/api/lm/teach-text',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = LmTeachTextSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz eğitim metni.' });
+        return;
+      }
+      res.json(teachTextCorpus(parsed.data));
+    }
+  );
+
+  app.post(
+    '/api/lm/predict-next',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = LmChatRequestSchema.safeParse({ message: req.body?.prompt || req.body?.message || '' });
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Tahmin için en az 1 kelime girin.' });
+        return;
+      }
+      res.json({ candidates: predictNextWords(parsed.data.message, 6) });
+    }
+  );
+
+  app.post(
+    '/api/lm/similar',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = LmWordQuerySchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Geçersiz kelime.' });
+        return;
+      }
+      res.json({ word: parsed.data.word, neighbors: findSimilarWords(parsed.data.word, parsed.data.topK) });
+    }
+  );
+
+  app.post(
+    '/api/lm/relation',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = LmRelationSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'İki kelime girin.' });
+        return;
+      }
+      res.json(measureWordRelation(parsed.data.wordA, parsed.data.wordB));
+    }
+  );
+
+  app.post(
+    '/api/lm/consolidate',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = LmConsolidateSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Geçersiz pekiştirme isteği.' });
+        return;
+      }
+      res.json(consolidateNeuralLm(parsed.data.epochs));
+    }
+  );
+
+  app.post(
+    '/api/lm/reset',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (_req: Request, res: Response) => {
+      res.json(resetNeuralLmToScratch());
     }
   );
 

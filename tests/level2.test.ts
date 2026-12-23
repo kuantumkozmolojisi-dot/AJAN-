@@ -26,6 +26,15 @@ import {
   stemTurkishWord,
   teachCustomKnowledge,
 } from '../server/selfLearningBrain.ts';
+import {
+  chatAndLearn,
+  consolidateNeuralLm,
+  getNeuralLmStatus,
+  measureWordRelation,
+  predictNextWords,
+  resetNeuralLmForTests,
+  teachTextCorpus,
+} from '../server/localNeuralLM.ts';
 import { computeLineDiff } from '../src/engine/diffEngine.ts';
 import { CODE_SAMPLES } from '../src/engine/codeSamples.ts';
 import { runLocalA4DesignTests } from '../server/localTestDesigner.ts';
@@ -1841,6 +1850,65 @@ test('47. API’siz Öz-Evrimleşen Yerel Zeka sıfırdan öğrenir, kalıcı sa
     assert.ok(evolved.status.evolutionRuns.length >= 2);
   } finally {
     resetBrainDbForTests(prevBrainPath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('48. API’siz sıfırdan öğrenen sinir ağı (localNeuralLM) konuşma kelimelerini anlar, elma/armut kavramlarını diyalogla öğrenir, 64B uzayda ilişkilendirir ve kalıcı saklar', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lm-test-'));
+  const dbPath = path.join(tmpDir, 'local_neural_lm.db');
+  const prevLmPath = process.env.NEURAL_LM_DB_PATH;
+  resetNeuralLmForTests(dbPath);
+
+  try {
+    // 1. Konuşma / selamlaşma kelimelerini anlama
+    const greet = chatAndLearn('merhaba nasılsın naber');
+    assert.equal(greet.detectedCategory, 'sohbet_selamlasma');
+    assert.ok(greet.reply.toLocaleLowerCase('tr-TR').includes('konuşma'));
+
+    // 2. İlk kez görülen "elma" kelimesini dürüstçe fark edip sorması
+    const unknown = chatAndLearn('elma');
+    assert.equal(unknown.pendingConcept, 'elma');
+    assert.ok(unknown.unknownWords.some((w) => w.toLocaleLowerCase('tr-TR') === 'elma'));
+
+    // 3. Çok turlu cevap ("bir meyvedir") bekleyen kavrama ("elma") bağlanmalı
+    const bound = chatAndLearn('bir meyvedir');
+    assert.equal(bound.pendingConcept, null);
+    assert.ok(bound.learnedUpdate.extractedFacts.some((f) => f.subject === 'elma'));
+    assert.ok(bound.learnedUpdate.mlpUpdated);
+
+    // 4. "armut bir meyvedir" bilgisini öğrenip elma ile ortak kavramda ilişkilendirmeli
+    const armut = chatAndLearn('armut bir meyvedir');
+    assert.ok(armut.learnedUpdate.extractedFacts.some((f) => f.subject === 'armut'));
+
+    // 5. Kalıcılık kontrolü (DB kapatıp yeniden açma)
+    resetNeuralLmForTests(dbPath);
+    const rel = measureWordRelation('elma', 'armut');
+    assert.equal(rel.foundA, true);
+    assert.equal(rel.foundB, true);
+    assert.ok(rel.sharedConcepts.length >= 1, `Ortak kavram bekleniyordu: ${JSON.stringify(rel)}`);
+
+    // 6. Elma tekrar sorulduğunda artık bilinmeli
+    const askElma = chatAndLearn('elma nedir?');
+    assert.ok(askElma.reply.toLocaleLowerCase('tr-TR').includes('meyve'));
+
+    // 7. Toplu metin eğitimi, sonraki kelime tahmini ve pekiştirme (Skip-Gram + Backprop)
+    const corpus = teachTextCorpus({
+      text: 'elma ve armut tatlı meyvedir. muz sarı bir meyvedir. kedi evcil bir hayvandır.',
+      epochs: 5,
+    });
+    assert.ok(corpus.sentencesAdded >= 3);
+    assert.ok(corpus.factsLearned >= 2);
+
+    const next = predictNextWords('merhaba', 4);
+    assert.ok(next.length >= 1);
+
+    const cons = consolidateNeuralLm(6);
+    assert.ok(cons.embeddingSteps > 10);
+    assert.ok(cons.status.embeddingMap2D.length >= 10);
+    assert.equal(getNeuralLmStatus().apiDependency, 'none');
+  } finally {
+    resetNeuralLmForTests(prevLmPath);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
