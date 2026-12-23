@@ -27,18 +27,39 @@ import {
   teachCustomKnowledge,
 } from '../server/selfLearningBrain.ts';
 import {
+  DEFAULT_CONFIG,
+  bucketAndBatchSequences,
+  chunkSequenceSlidingWindow,
+  collectParamRefs,
+  computeScheduledLr,
+  computeSequenceLossAndGrad,
+  createKvCache,
+  createZeroGrads,
   decodeBpeIds,
   encodeBpe,
+  encodeSplitsToWindows,
+  ensureDb,
+  evaluateDatasetLoss,
+  evaluateIndependentTestSet,
   generateWithTransformer,
   getTransformerStatus,
+  initWeights,
   inspectTransformerStep,
+  loadEngine,
   resetTransformerDbForTests,
+  restoreBestCheckpoint,
   runDpoPreferenceStep,
   runPretrainSteps,
   runSftSteps,
   trainBpeTokenizer,
+  transformerBackwardFromLogitGrad,
+  transformerForward,
+  transformerForwardAndBackwardCheckpointed,
+  transformerStepWithKvCache,
+  updateDatasetSplits,
   verifyAnalyticalGradientNumerical,
 } from '../server/transformerEngine.ts';
+import { runDistributedPretrain, runScalingBenchmark } from '../server/transformerDistributed.ts';
 import { computeLineDiff } from '../src/engine/diffEngine.ts';
 import { CODE_SAMPLES } from '../src/engine/codeSamples.ts';
 import { runLocalA4DesignTests } from '../server/localTestDesigner.ts';
@@ -1952,4 +1973,170 @@ test('48. Sıfırdan GPT Transformer (transformerEngine) BPE, analitik backpropa
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('49. İleri seviye GPT yükseltmeleri: 128 ctx + sliding window, KV-Cache, Gradient Checkpointing, Bucket Batching, Cosine Warmup, sıfır BPE sızıntısı, gerçek post-update lossAfter, worker_threads All-Reduce ve Scaling Benchmark', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-adv-'));
+  const dbPath = path.join(tmpDir, 'transformer_adv.db');
+  const prevPath = process.env.TRANSFORMER_DB_PATH;
+  resetTransformerDbForTests(dbPath);
+
+  try {
+    // 1. maxSeqLen = 128 ve kayan pencere (sliding window) tüm tokenları korur
+    assert.equal(DEFAULT_CONFIG.maxSeqLen, 128);
+    const longIds = Array.from({ length: 200 }, (_, i) => (i % 20) + 4);
+    const chunks = chunkSequenceSlidingWindow(longIds, DEFAULT_CONFIG.maxSeqLen, 64);
+    assert.ok(chunks.length >= 2, 'Uzun dizi kayan pencerelerle bölünmeli');
+    assert.equal(chunks[0].length, 128);
+    assert.equal(chunks[chunks.length - 1][chunks[chunks.length - 1].length - 1], longIds[longIds.length - 1]);
+
+    // 2. Gradient Checkpointing == Standart Backpropagation (birebir eşitlik)
+    const smallCfg = {
+      dModel: 12,
+      nHeads: 2,
+      headDim: 6,
+      nLayers: 2,
+      dFF: 24,
+      maxSeqLen: 16,
+      normEps: 1e-5,
+      ropeBase: 10000,
+    };
+    const V = 20;
+    const seq = [1, 4, 9, 7, 11, 5, 2];
+    const w = initWeights(smallCfg, V, 99);
+    const gStd = createZeroGrads(w);
+    const gCkpt = createZeroGrads(w);
+
+    const stdCache = transformerForward(smallCfg, w, seq, V);
+    const stdLoss = computeSequenceLossAndGrad(stdCache, V, 0, 1);
+    transformerBackwardFromLogitGrad(smallCfg, w, gStd, stdCache, stdLoss.dLogits, V);
+
+    const ckptRes = transformerForwardAndBackwardCheckpointed(smallCfg, w, gCkpt, seq, V, 0, 1);
+    assert.ok(Math.abs(ckptRes.loss - stdLoss.loss) < 1e-12);
+
+    const zero = createZeroGrads(w);
+    const refsStd = collectParamRefs(w, gStd, zero, zero);
+    const refsCkpt = collectParamRefs(w, gCkpt, zero, zero);
+    let maxCkptErr = 0;
+    for (let r = 0; r < refsStd.length; r++) {
+      for (let i = 0; i < refsStd[r].grad.length; i++) {
+        const diff = Math.abs(refsStd[r].grad[i] - refsCkpt[r].grad[i]);
+        if (diff > maxCkptErr) maxCkptErr = diff;
+      }
+    }
+    assert.ok(maxCkptErr < 1e-10, `Checkpointing gradyan sapması çok yüksek: ${maxCkptErr}`);
+
+    // 3. KV-Cache logits == Tam Dizi Forward logits (birebir eşitlik)
+    const kv = createKvCache(smallCfg, 32);
+    let maxKvErr = 0;
+    for (let pos = 0; pos < seq.length; pos++) {
+      const kvLogits = transformerStepWithKvCache(smallCfg, w, kv, seq[pos], V);
+      const off = pos * V;
+      for (let v = 0; v < V; v++) {
+        const diff = Math.abs(kvLogits[v] - stdCache.logits[off + v]);
+        if (diff > maxKvErr) maxKvErr = diff;
+      }
+    }
+    assert.ok(maxKvErr < 1e-10, `KV-Cache logit sapması çok yüksek: ${maxKvErr}`);
+
+    // 4. Length-Sorted Bucket Batching & Cosine Warmup LR eğrisi
+    const varied = [
+      [1, 2, 3],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+      [1, 2, 3, 4],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+    ];
+    const bucketed = bucketAndBatchSequences(varied, 2, 7);
+    assert.ok(bucketed.paddingWastePct < 15, `Bucket padding atığı düşük olmalı: ${bucketed.paddingWastePct}`);
+    const lr0 = computeScheduledLr(0, 20, 0.02, 4, 0.1);
+    const lrWarm = computeScheduledLr(3, 20, 0.02, 4, 0.1);
+    const lrEnd = computeScheduledLr(19, 20, 0.02, 4, 0.1);
+    assert.ok(lr0 < lrWarm && lrWarm >= lrEnd && lrEnd < lrWarm, 'Warmup -> Cosine decay sırası bozuk');
+
+    // 5. Sıfır BPE Veri Sızıntısı: yalnızca val/test'te geçen çift BPE'ye birleşmemeli
+    const splitStatus = updateDatasetSplits({
+      train: [
+        'Ankara başkenti Türkiye Cumhuriyeti şehridir.',
+        'Paris başkenti Fransa şehridir.',
+        'Berlin başkenti Almanya şehridir.',
+        'Roma başkenti İtalya şehridir.',
+      ],
+      val: ['ZQWQ ZQWQ ZQWQ ZQWQ ZQWQ ZQWQ'],
+      test: ['XJKY XJKY XJKY XJKY XJKY XJKY'],
+      targetMerges: 40,
+    });
+    const leaked = splitStatus.bpeMerges.some(
+      (m) => m.merged.includes('ZQ') || m.merged.includes('QW') || m.merged.includes('XJ') || m.merged.includes('JK')
+    );
+    assert.equal(leaked, false, 'Val/Test verisi BPE sözlüğüne sızmamalı!');
+
+    // 6. Gerçek Post-Update lossAfter ölçümü (son batch pre-update kaybı ile karıştırılmamalı)
+    const runRes = runPretrainSteps({
+      steps: 12,
+      lr: 0.025,
+      optimizer: 'adamw',
+      batchSize: 2,
+      accumSteps: 2,
+      bucketBatching: true,
+      gradientCheckpointing: true,
+      warmupSteps: 2,
+      cosineSchedule: true,
+    });
+    assert.ok(runRes.lossAfter < runRes.lossBefore, 'Eğitim sonrası kayıp düşmeli');
+    assert.equal(runRes.effectiveBatchSize, 4);
+    assert.equal(runRes.usedGradientCheckpointing, true);
+    const db = ensureDb();
+    const stAfter = loadEngine(db);
+    const { trainSeqs } = encodeSplitsToWindows(db, stAfter);
+    const freshTrainEval = evaluateDatasetLoss(stAfter.cfg, stAfter.weights, trainSeqs, stAfter.bpe.vocab.length);
+    assert.ok(
+      Math.abs(runRes.lossAfter - freshTrainEval.loss) < 1e-4,
+      `lossAfter (${runRes.lossAfter}) gerçek post-update kayba (${freshTrainEval.loss}) eşit olmalı!`
+    );
+    assert.ok(Number.isFinite(runRes.lastBatchPreUpdateLoss));
+
+    // 7. KV-Cache üretim tasarruf raporu
+    const genCached = generateWithTransformer({
+      prompt: 'Ankara başkenti',
+      maxNewTokens: 8,
+      temperature: 0.2,
+      useKvCache: true,
+    });
+    assert.equal(genCached.kvCacheEnabled, true);
+    assert.ok(genCached.computeSavedPct > 0, `KV-Cache hesaplama tasarrufu > 0 olmalı: ${genCached.computeSavedPct}`);
+
+    // 8. Gerçek Node.js worker_threads Data-Parallel All-Reduce
+    const distRes = await runDistributedPretrain({
+      steps: 8,
+      lr: 0.02,
+      optimizer: 'adamw',
+      numWorkers: 2,
+      microBatchSize: 2,
+      accumSteps: 1,
+      bucketBatching: true,
+      gradientCheckpointing: true,
+    });
+    assert.equal(distRes.workersUsed, 2);
+    assert.equal(distRes.distributedBackend, 'node:worker_threads-allreduce');
+    assert.ok(distRes.totalAllReduceMs >= 0);
+    assert.ok(distRes.effectiveBatchSize === 4);
+    assert.ok(distRes.lossAfter <= distRes.lossBefore + 0.05);
+    assert.equal(distRes.status.hardware.gpuAvailable, false);
+
+    // 9. Bağımsız Test değerlendirmesi & Best Checkpoint geri yükleme
+    const testEval = evaluateIndependentTestSet();
+    assert.ok(Number.isFinite(testEval.testLoss) && testEval.testTokens > 0);
+    const restored = restoreBestCheckpoint();
+    assert.ok(restored.bestStep !== null && restored.bestValLoss !== null);
+
+    // 10. Ampirik Ölçekleme Benchmarkı + SQLite kalıcılığı
+    const bench = runScalingBenchmark({ includeLargeScale: false });
+    assert.equal(bench.record.points.length, 4);
+    assert.ok(Number.isFinite(bench.record.corpusScalingExponent));
+    assert.ok(bench.status.benchmarks.length >= 1);
+  } finally {
+    resetTransformerDbForTests(prevPath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 

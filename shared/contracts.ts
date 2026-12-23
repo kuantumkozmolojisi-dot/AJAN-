@@ -577,8 +577,15 @@ export interface BrainStatusSnapshot {
 
 // --- Sıfırdan Decoder-Only GPT Transformer Motoru (/api/transformer/*) ---
 export const TransformerCorpusSchema = z.object({
-  lines: z.array(z.string().min(2).max(400)).min(1, 'En az bir eğitim cümlesi gereklidir.').max(120),
-  targetMerges: z.number().int().min(4).max(96).optional().default(44),
+  lines: z.array(z.string().min(2).max(600)).min(1, 'En az bir eğitim cümlesi gereklidir.').max(400),
+  targetMerges: z.number().int().min(8).max(256).optional().default(64),
+});
+
+export const TransformerSplitsSchema = z.object({
+  train: z.array(z.string().min(2).max(600)).min(1, 'En az bir eğitim (train) cümlesi gereklidir.').max(400),
+  val: z.array(z.string().min(2).max(600)).max(120).optional(),
+  test: z.array(z.string().min(2).max(600)).max(120).optional(),
+  targetMerges: z.number().int().min(8).max(256).optional().default(64),
 });
 
 export const TransformerTrainSchema = z.object({
@@ -587,18 +594,42 @@ export const TransformerTrainSchema = z.object({
   optimizer: z.enum(['sgd', 'adam', 'adamw']).optional().default('adamw'),
   weightDecay: z.number().min(0).max(0.2).optional().default(0.01),
   batchSize: z.number().int().min(1).max(32).optional(),
+  accumSteps: z.number().int().min(1).max(8).optional().default(1),
+  bucketBatching: z.boolean().optional().default(true),
+  gradientCheckpointing: z.boolean().optional().default(false),
+  warmupSteps: z.number().int().min(0).max(20).optional(),
+  cosineSchedule: z.boolean().optional().default(true),
+});
+
+export const TransformerDistributedTrainSchema = z.object({
+  steps: z.number().int().min(1).max(60).optional().default(16),
+  lr: z.number().min(1e-4).max(0.25).optional().default(0.02),
+  optimizer: z.enum(['sgd', 'adam', 'adamw']).optional().default('adamw'),
+  weightDecay: z.number().min(0).max(0.2).optional().default(0.01),
+  numWorkers: z.number().int().min(1).max(8).optional(),
+  microBatchSize: z.number().int().min(1).max(16).optional().default(3),
+  accumSteps: z.number().int().min(1).max(6).optional().default(1),
+  bucketBatching: z.boolean().optional().default(true),
+  gradientCheckpointing: z.boolean().optional().default(false),
+  warmupSteps: z.number().int().min(0).max(20).optional(),
+  cosineSchedule: z.boolean().optional().default(true),
+});
+
+export const TransformerBenchmarkSchema = z.object({
+  includeLargeScale: z.boolean().optional().default(false),
 });
 
 export const TransformerInspectSchema = z.object({
-  text: z.string().min(1, 'İncelenecek metin boş olamaz.').max(400).default("Türkiye'nin başkenti Ankara'dır."),
+  text: z.string().min(1, 'İncelenecek metin boş olamaz.').max(600).default("Türkiye'nin başkenti Ankara'dır."),
   probeLr: z.number().min(1e-4).max(0.2).optional().default(0.02),
 });
 
 export const TransformerGenerateSchema = z.object({
-  prompt: z.string().min(1, 'Başlangıç metni boş olamaz.').max(240),
-  maxNewTokens: z.number().int().min(1).max(24).optional().default(14),
+  prompt: z.string().min(1, 'Başlangıç metni boş olamaz.').max(400),
+  maxNewTokens: z.number().int().min(1).max(64).optional().default(14),
   temperature: z.number().min(0.05).max(2.0).optional().default(0.6),
   topK: z.number().int().min(1).max(40).optional().default(5),
+  useKvCache: z.boolean().optional().default(true),
 });
 
 export const TransformerSftSchema = z.object({

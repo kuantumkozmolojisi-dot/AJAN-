@@ -13,11 +13,14 @@ import {
   BrainTeachRequestSchema,
   BuildRequestSchema,
   ExecuteRequestSchema,
+  TransformerBenchmarkSchema,
   TransformerCorpusSchema,
+  TransformerDistributedTrainSchema,
   TransformerDpoSchema,
   TransformerGenerateSchema,
   TransformerInspectSchema,
   TransformerSftSchema,
+  TransformerSplitsSchema,
   TransformerTrainSchema,
   TransformerVerifyGradSchema,
   TerminalExecRequestSchema,
@@ -30,16 +33,20 @@ import {
 import { runA1StaticDiscovery } from './server/astAnalyzer.ts';
 import { buildCodeLocally } from './server/localBuilder.ts';
 import {
+  evaluateIndependentTestSet,
   generateWithTransformer,
   getTransformerStatus,
   inspectTransformerStep,
   resetTransformerToScratch,
+  restoreBestCheckpoint,
   runDpoPreferenceStep,
   runPretrainSteps,
   runSftSteps,
   updateCorpusAndRebuildVocab,
+  updateDatasetSplits,
   verifyAnalyticalGradientNumerical,
 } from './server/transformerEngine.ts';
+import { runDistributedPretrain, runScalingBenchmark } from './server/transformerDistributed.ts';
 import {
   deleteBrainEpisode,
   exportBrainSnapshot,
@@ -428,6 +435,81 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
         return;
       }
       res.json(verifyAnalyticalGradientNumerical(parsed.data.epsilon));
+    }
+  );
+
+  app.post(
+    '/api/transformer/splits',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = TransformerSplitsSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz veri kümesi ayrımı.' });
+        return;
+      }
+      try {
+        res.json(updateDatasetSplits(parsed.data));
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Veri kümesi güncellenemedi.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/transformer/train-distributed',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    async (req: Request, res: Response) => {
+      const parsed = TransformerDistributedTrainSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz dağıtık eğitim parametresi.' });
+        return;
+      }
+      try {
+        res.json(await runDistributedPretrain(parsed.data));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Dağıtık eğitim başarısız.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/transformer/evaluate-test',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (_req: Request, res: Response) => {
+      try {
+        res.json(evaluateIndependentTestSet());
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Bağımsız test değerlendirmesi başarısız.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/transformer/restore-best',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (_req: Request, res: Response) => {
+      try {
+        res.json(restoreBestCheckpoint());
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'En iyi checkpoint geri yüklenemedi.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/transformer/benchmark',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = TransformerBenchmarkSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Geçersiz benchmark parametresi.' });
+        return;
+      }
+      try {
+        res.json(runScalingBenchmark(parsed.data));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Ölçekleme benchmarkı başarısız.' });
+      }
     }
   );
 

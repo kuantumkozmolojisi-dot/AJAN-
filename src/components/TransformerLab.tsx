@@ -3,16 +3,23 @@ import {
   Activity,
   CheckCircle2,
   Cpu,
+  Database,
   Layers,
   Play,
   RotateCcw,
+  Server,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
 import { TransformerMicroLab } from './TransformerMicroLab';
 import { TransformerReference } from './TransformerReference';
+import {
+  TransformerBenchmarkPanel,
+  type ScalingBenchmarkRecord,
+} from './TransformerBenchmarkPanel';
 
-type LabTab = 'train' | 'inspect' | 'posttrain' | 'micro' | 'guide';
+type LabTab = 'train' | 'inspect' | 'posttrain' | 'benchmark' | 'micro' | 'guide';
+type SplitTab = 'train' | 'val' | 'test';
 type OptimizerKind = 'sgd' | 'adam' | 'adamw';
 
 interface BpeMergeRule {
@@ -29,11 +36,35 @@ interface HistoryPoint {
   stage: 'pretrain' | 'sft' | 'dpo';
   optimizer: OptimizerKind;
   loss: number;
+  valLoss?: number | null;
   perplexity: number;
   gradNorm: number;
   lr: number;
   tokensProcessed: number;
   createdAt: string;
+}
+
+interface HardwareCapabilities {
+  cpuCores: number;
+  totalMemMb: number;
+  freeMemMb: number;
+  nodeVersion: string;
+  platform: string;
+  gpuAvailable: boolean;
+  gpuNote: string;
+  distributedBackend: 'node:worker_threads-allreduce';
+  maxRecommendedWorkers: number;
+}
+
+interface MemoryReport {
+  paramCount: number;
+  paramMemoryKb: number;
+  optimizerMemoryKb: number;
+  estimatedStandardActivationKb: number;
+  estimatedCheckpointedActivationKb: number;
+  activationSavingPct: number;
+  processHeapUsedMb: number;
+  processRssMb: number;
 }
 
 interface TransformerStatus {
@@ -55,14 +86,26 @@ interface TransformerStatus {
   totalTokensTrained: number;
   currentLoss: number;
   currentPerplexity: number;
+  valLoss: number | null;
+  valPerplexity: number | null;
+  testLoss: number | null;
+  testPerplexity: number | null;
+  overfitGap: number | null;
+  bestValLoss: number | null;
+  bestStep: number | null;
   lastGradNorm: number;
   lastOptimizer: OptimizerKind;
   lastLr: number;
+  datasetCounts: { train: number; val: number; test: number };
+  datasetSplits: { train: string[]; val: string[]; test: string[] };
   corpusSentences: string[];
   bpeMerges: BpeMergeRule[];
   sftExamples: Array<{ id: number; prompt: string; response: string; createdAt: string }>;
   preferenceExamples: Array<{ id: number; prompt: string; chosen: string; rejected: string; createdAt: string }>;
   history: HistoryPoint[];
+  hardware: HardwareCapabilities;
+  memory: MemoryReport;
+  benchmarks: ScalingBenchmarkRecord[];
 }
 
 interface InspectionReport {
@@ -129,6 +172,12 @@ interface GenerateResult {
   prompt: string;
   generatedText: string;
   fullText: string;
+  kvCacheEnabled: boolean;
+  prefillTokens: number;
+  decodeSteps: number;
+  naiveForwardTokens: number;
+  cachedForwardTokens: number;
+  computeSavedPct: number;
   trace: Array<{
     pos: number;
     chosenToken: string;
@@ -136,6 +185,28 @@ interface GenerateResult {
     chosenProb: number;
     topCandidates: Array<{ token: string; tokenId: number; logit: number; prob: number }>;
   }>;
+}
+
+interface TrainSummary {
+  mode: 'single' | 'distributed';
+  stepsRun: number;
+  workersUsed?: number;
+  effectiveBatchSize: number;
+  lossBefore: number;
+  lossAfter: number;
+  lastBatchPreUpdateLoss: number;
+  valLossBefore: number | null;
+  valLossAfter: number | null;
+  valPerplexityAfter: number | null;
+  overfitGap: number | null;
+  bestCheckpointUpdated: boolean;
+  paddingWastePct: number;
+  tokensPerSec: number;
+  durationMs: number;
+  usedGradientCheckpointing: boolean;
+  totalComputeMs?: number;
+  totalAllReduceMs?: number;
+  allReduceOverheadPct?: number;
 }
 
 interface DpoResult {
@@ -151,7 +222,7 @@ interface DpoResult {
 
 function LossCurveSvg({ history }: { history: HistoryPoint[] }) {
   const width = 760;
-  const height = 210;
+  const height = 220;
   const padL = 48;
   const padR = 16;
   const padT = 16;
@@ -159,24 +230,36 @@ function LossCurveSvg({ history }: { history: HistoryPoint[] }) {
   const innerW = width - padL - padR;
   const innerH = height - padT - padB;
 
-  const { pathD, maxLoss, minLoss } = useMemo(() => {
-    if (history.length === 0) return { pathD: '', maxLoss: 5, minLoss: 0 };
-    const vals = history.map((h) => h.loss);
+  const { trainPathD, valPathD, valPoints, maxLoss, minLoss } = useMemo(() => {
+    if (history.length === 0) {
+      return { trainPathD: '', valPathD: '', valPoints: [] as Array<{ x: number; y: number; step: number; val: number }>, maxLoss: 5, minLoss: 0 };
+    }
+    const vals: number[] = [];
+    for (const h of history) {
+      vals.push(h.loss);
+      if (typeof h.valLoss === 'number' && Number.isFinite(h.valLoss)) vals.push(h.valLoss);
+    }
     const maxL = Math.max(0.5, ...vals);
     const minL = Math.max(0, Math.min(...vals) * 0.9);
     const span = Math.max(0.1, maxL - minL);
     const xStep = history.length > 1 ? innerW / (history.length - 1) : 0;
-    const pts = history.map((h, i) => {
-      const x = history.length > 1 ? padL + i * xStep : padL + innerW / 2;
-      const y = padT + innerH * (1 - (h.loss - minL) / span);
-      return `${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`;
+    const xAt = (i: number) => (history.length > 1 ? padL + i * xStep : padL + innerW / 2);
+    const yAt = (v: number) => padT + innerH * (1 - (v - minL) / span);
+
+    const trPts = history.map((h, i) => `${i === 0 ? 'M' : 'L'} ${xAt(i).toFixed(1)} ${yAt(h.loss).toFixed(1)}`);
+    const vp: Array<{ x: number; y: number; step: number; val: number }> = [];
+    history.forEach((h, i) => {
+      if (typeof h.valLoss === 'number' && Number.isFinite(h.valLoss)) {
+        vp.push({ x: xAt(i), y: yAt(h.valLoss), step: h.step, val: h.valLoss });
+      }
     });
-    return { pathD: pts.join(' '), maxLoss: maxL, minLoss: minL };
+    const valD = vp.map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
+    return { trainPathD: trPts.join(' '), valPathD: valD, valPoints: vp, maxLoss: maxL, minLoss: minL };
   }, [history, innerW, innerH]);
 
   if (history.length === 0) {
     return (
-      <div className="flex h-[210px] items-center justify-center rounded-md border border-[#E2E5EA] bg-[#FAFBFD] text-xs text-[#64748B]">
+      <div className="flex h-[220px] items-center justify-center rounded-md border border-[#E2E5EA] bg-[#FAFBFD] text-xs text-[#64748B]">
         Eğitim geçmişi yok.
       </div>
     );
@@ -188,7 +271,7 @@ function LossCurveSvg({ history }: { history: HistoryPoint[] }) {
         viewBox={`0 0 ${width} ${height}`}
         className="w-full rounded-md border border-[#E2E5EA] bg-[#FAFBFD]"
         role="img"
-        aria-label="Cross-Entropy Kayıp Eğrisi"
+        aria-label="Train ve Validation Cross-Entropy Kayıp Eğrisi"
       >
         {[0, 0.25, 0.5, 0.75, 1].map((t) => {
           const y = padT + innerH * (1 - t);
@@ -202,25 +285,41 @@ function LossCurveSvg({ history }: { history: HistoryPoint[] }) {
             </g>
           );
         })}
-        {history.length > 1 && <path d={pathD} fill="none" stroke="#1D4ED8" strokeWidth="2.2" />}
+        {history.length > 1 && <path d={trainPathD} fill="none" stroke="#1D4ED8" strokeWidth="2.2" />}
+        {valPoints.length > 1 && (
+          <path d={valPathD} fill="none" stroke="#D97706" strokeWidth="2" strokeDasharray="5 3" />
+        )}
         {history.map((h, i) => {
           const span = Math.max(0.1, maxLoss - minLoss);
           const xStep = history.length > 1 ? innerW / (history.length - 1) : 0;
           const x = history.length > 1 ? padL + i * xStep : padL + innerW / 2;
           const y = padT + innerH * (1 - (h.loss - minLoss) / span);
-          const color = h.stage === 'sft' ? '#15803D' : h.stage === 'dpo' ? '#D97706' : '#1D4ED8';
+          const color = h.stage === 'sft' ? '#15803D' : h.stage === 'dpo' ? '#7C3AED' : '#1D4ED8';
           return <circle key={`${h.step}-${i}`} cx={x} cy={y} r="3" fill={color} />;
         })}
+        {valPoints.map((vp, idx) => (
+          <rect
+            key={`val-${vp.step}-${idx}`}
+            x={vp.x - 3}
+            y={vp.y - 3}
+            width="6"
+            height="6"
+            fill="#D97706"
+          />
+        ))}
       </svg>
       <div className="mt-1.5 flex flex-wrap gap-4 text-[11px] text-[#475569]">
         <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block h-2 w-2 rounded-full bg-[#1D4ED8]" /> Pretrain (Cross-Entropy)
+          <span className="inline-block h-2 w-2 rounded-full bg-[#1D4ED8]" /> Train Loss (Pretrain)
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="inline-block h-0.5 w-3.5 border-t-2 border-dashed border-[#D97706]" /> Validation Loss (Bağımsız)
         </span>
         <span className="inline-flex items-center gap-1.5">
           <span className="inline-block h-2 w-2 rounded-full bg-[#15803D]" /> SFT (Yanıt Maskeli)
         </span>
         <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block h-2 w-2 rounded-full bg-[#D97706]" /> DPO (Tercih Kaybı)
+          <span className="inline-block h-2 w-2 rounded-full bg-[#7C3AED]" /> DPO (Tercih Kaybı)
         </span>
       </div>
     </div>
@@ -239,13 +338,31 @@ export function TransformerLab() {
   const [optimizer, setOptimizer] = useState<OptimizerKind>('adamw');
   const [weightDecay, setWeightDecay] = useState(0.01);
   const [batchSize, setBatchSize] = useState(4);
-  const [corpusDraft, setCorpusDraft] = useState('');
+  const [accumSteps, setAccumSteps] = useState(1);
+  const [warmupSteps, setWarmupSteps] = useState(3);
+  const [bucketBatching, setBucketBatching] = useState(true);
+  const [gradientCheckpointing, setGradientCheckpointing] = useState(false);
+  const [cosineSchedule, setCosineSchedule] = useState(true);
+  const [numWorkers, setNumWorkers] = useState(2);
+  const [lastTrainSummary, setLastTrainSummary] = useState<TrainSummary | null>(null);
 
-  // Üretim
+  // 3 yollu veri kümesi (Train / Val / Test — sıfır sızıntı)
+  const [splitTab, setSplitTab] = useState<SplitTab>('train');
+  const [trainDraft, setTrainDraft] = useState('');
+  const [valDraft, setValDraft] = useState('');
+  const [testDraft, setTestDraft] = useState('');
+  const [targetMerges, setTargetMerges] = useState(64);
+  const [splitsDirty, setSplitsDirty] = useState(false);
+
+  // Benchmark
+  const [includeLargeScale, setIncludeLargeScale] = useState(false);
+
+  // Üretim (KV-Cache destekli)
   const [genPrompt, setGenPrompt] = useState("Türkiye'nin başkenti");
-  const [genMaxTokens, setGenMaxTokens] = useState(12);
+  const [genMaxTokens, setGenMaxTokens] = useState(16);
   const [genTemp, setGenTemp] = useState(0.25);
   const [genTopK, setGenTopK] = useState(4);
+  const [useKvCache, setUseKvCache] = useState(true);
   const [genResult, setGenResult] = useState<GenerateResult | null>(null);
 
   // İnceleme & Gradyan doğrulama
@@ -263,6 +380,15 @@ export function TransformerLab() {
   const [dpoBeta, setDpoBeta] = useState(0.5);
   const [lastDpo, setLastDpo] = useState<DpoResult | null>(null);
 
+  const syncDraftsFromStatus = useCallback((st: TransformerStatus, force = false) => {
+    if (force || !splitsDirty) {
+      setTrainDraft(st.datasetSplits.train.join('\n'));
+      setValDraft(st.datasetSplits.val.join('\n'));
+      setTestDraft(st.datasetSplits.test.join('\n'));
+      setSplitsDirty(false);
+    }
+  }, [splitsDirty]);
+
   const loadStatus = useCallback(async () => {
     try {
       const res = await fetch('/api/transformer/status');
@@ -270,11 +396,12 @@ export function TransformerLab() {
       if (!res.ok) throw new Error(data.error || 'Transformer durumu alınamadı.');
       const st = data as TransformerStatus;
       setStatus(st);
-      setCorpusDraft((prev) => (prev ? prev : st.corpusSentences.join('\n')));
+      setNumWorkers((prev) => Math.min(Math.max(1, prev), st.hardware.maxRecommendedWorkers));
+      syncDraftsFromStatus(st, false);
     } catch (err) {
       setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Bağlantı hatası.' });
     }
-  }, []);
+  }, [syncDraftsFromStatus]);
 
   const runInspect = useCallback(async (text?: string) => {
     const target = (text ?? inspectText).trim() || "Türkiye'nin başkenti Ankara'dır.";
@@ -307,14 +434,42 @@ export function TransformerLab() {
       const res = await fetch('/api/transformer/train', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ steps, lr, optimizer, weightDecay, batchSize }),
+        body: JSON.stringify({
+          steps,
+          lr,
+          optimizer,
+          weightDecay,
+          batchSize,
+          accumSteps,
+          bucketBatching,
+          gradientCheckpointing,
+          warmupSteps,
+          cosineSchedule,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Eğitim başarısız.');
       setStatus(data.status as TransformerStatus);
+      setLastTrainSummary({
+        mode: 'single',
+        stepsRun: data.stepsRun,
+        effectiveBatchSize: data.effectiveBatchSize,
+        lossBefore: data.lossBefore,
+        lossAfter: data.lossAfter,
+        lastBatchPreUpdateLoss: data.lastBatchPreUpdateLoss,
+        valLossBefore: data.valLossBefore,
+        valLossAfter: data.valLossAfter,
+        valPerplexityAfter: data.valPerplexityAfter,
+        overfitGap: data.overfitGap,
+        bestCheckpointUpdated: Boolean(data.bestCheckpointUpdated),
+        paddingWastePct: data.paddingWastePct,
+        tokensPerSec: data.tokensPerSec,
+        durationMs: data.durationMs,
+        usedGradientCheckpointing: Boolean(data.usedGradientCheckpointing),
+      });
       setNotice({
         kind: 'ok',
-        text: `${data.stepsRun} ${optimizer.toUpperCase()} adımı tamamlandı: Kayıp ${data.lossBefore.toFixed(4)} → ${data.lossAfter.toFixed(4)} (Perplexity: ${data.perplexityAfter}).`,
+        text: `${data.stepsRun} ${optimizer.toUpperCase()} adımı tamamlandı — Train: ${data.lossBefore.toFixed(4)} → ${data.lossAfter.toFixed(4)} (post-update)${data.valLossAfter !== null ? ` · Val: ${data.valLossAfter.toFixed(4)}` : ''}.`,
       });
     } catch (err) {
       setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
@@ -323,31 +478,156 @@ export function TransformerLab() {
     }
   };
 
-  const handleRebuildCorpus = async () => {
-    const lines = corpusDraft
-      .split('\n')
-      .map((l) => l.trim())
-      .filter((l) => l.length >= 2);
-    if (lines.length === 0) {
-      setNotice({ kind: 'err', text: 'En az bir eğitim cümlesi girin.' });
+  const handleDistributedTrain = async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await fetch('/api/transformer/train-distributed', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          steps: Math.min(60, steps),
+          lr,
+          optimizer,
+          weightDecay,
+          numWorkers,
+          microBatchSize: batchSize,
+          accumSteps: Math.min(6, accumSteps),
+          bucketBatching,
+          gradientCheckpointing,
+          warmupSteps,
+          cosineSchedule,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Dağıtık eğitim başarısız.');
+      setStatus(data.status as TransformerStatus);
+      setLastTrainSummary({
+        mode: 'distributed',
+        stepsRun: data.stepsRun,
+        workersUsed: data.workersUsed,
+        effectiveBatchSize: data.effectiveBatchSize,
+        lossBefore: data.lossBefore,
+        lossAfter: data.lossAfter,
+        lastBatchPreUpdateLoss: data.lastBatchPreUpdateLoss,
+        valLossBefore: data.valLossBefore,
+        valLossAfter: data.valLossAfter,
+        valPerplexityAfter: data.valPerplexityAfter,
+        overfitGap: data.overfitGap,
+        bestCheckpointUpdated: Boolean(data.bestCheckpointUpdated),
+        paddingWastePct: data.paddingWastePct,
+        tokensPerSec: data.tokensPerSec,
+        durationMs: data.durationMs,
+        usedGradientCheckpointing: Boolean(data.usedGradientCheckpointing),
+        totalComputeMs: data.totalComputeMs,
+        totalAllReduceMs: data.totalAllReduceMs,
+        allReduceOverheadPct: data.allReduceOverheadPct,
+      });
+      setNotice({
+        kind: 'ok',
+        text: `${data.workersUsed} worker_threads All-Reduce ile ${data.stepsRun} adım tamamlandı — Train: ${data.lossBefore.toFixed(4)} → ${data.lossAfter.toFixed(4)} · All-Reduce: ${data.totalAllReduceMs.toFixed(1)} ms.`,
+      });
+    } catch (err) {
+      setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRebuildSplits = async () => {
+    const parseLines = (raw: string) =>
+      raw
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.length >= 2);
+    const train = parseLines(trainDraft);
+    const val = parseLines(valDraft);
+    const test = parseLines(testDraft);
+    if (train.length === 0) {
+      setNotice({ kind: 'err', text: 'En az bir eğitim (train) cümlesi girin.' });
       return;
     }
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/transformer/corpus', {
+      const res = await fetch('/api/transformer/splits', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ lines, targetMerges: 44 }),
+        body: JSON.stringify({ train, val, test, targetMerges }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Külliyat güncellenemedi.');
-      setStatus(data as TransformerStatus);
+      if (!res.ok) throw new Error(data.error || 'Veri kümesi güncellenemedi.');
+      const st = data as TransformerStatus;
+      setStatus(st);
+      setSplitsDirty(false);
+      setLastTrainSummary(null);
       setNotice({
         kind: 'ok',
-        text: `BPE sözlüğü yeniden oluşturuldu (${data.vocabSize} token, ${data.totalParameters.toLocaleString('tr-TR')} parametre).`,
+        text: `Train/Val/Test (${st.datasetCounts.train}/${st.datasetCounts.val}/${st.datasetCounts.test}) kaydedildi. BPE yalnızca train üzerinde sıfır sızıntıyla kuruldu (${st.vocabSize} token).`,
       });
-      void runInspect(lines[0]);
+      void runInspect(train[0]);
+    } catch (err) {
+      setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleEvaluateTest = async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await fetch('/api/transformer/evaluate-test', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Test değerlendirmesi başarısız.');
+      setStatus(data.status as TransformerStatus);
+      setNotice({
+        kind: 'ok',
+        text: `Bağımsız Test Seti: Loss ${data.testLoss.toFixed(4)} · PPL ${data.testPerplexity.toFixed(2)} (${data.testTokens} token, yalnızca ileri yayılım).`,
+      });
+    } catch (err) {
+      setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRestoreBest = async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await fetch('/api/transformer/restore-best', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'En iyi checkpoint geri yüklenemedi.');
+      const st = data as TransformerStatus;
+      setStatus(st);
+      setNotice({
+        kind: 'ok',
+        text: `En iyi checkpoint geri yüklendi (adım #${st.bestStep ?? 0}, val loss: ${st.bestValLoss?.toFixed(4) ?? '-'}).`,
+      });
+    } catch (err) {
+      setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunBenchmark = async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await fetch('/api/transformer/benchmark', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ includeLargeScale }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Ölçekleme benchmarkı başarısız.');
+      setStatus(data.status as TransformerStatus);
+      setNotice({
+        kind: 'ok',
+        text: `Ölçekleme benchmarkı tamamlandı: α=${data.record.corpusScalingExponent.toFixed(3)}, sıkıştırma kazancı %${data.record.tokenizerCompressionGainPct.toFixed(1)}.`,
+      });
     } catch (err) {
       setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
     } finally {
@@ -368,6 +648,7 @@ export function TransformerLab() {
           maxNewTokens: genMaxTokens,
           temperature: genTemp,
           topK: genTopK,
+          useKvCache,
         }),
       });
       const data = await res.json();
@@ -467,10 +748,11 @@ export function TransformerLab() {
       if (!res.ok) throw new Error(data.error || 'Sıfırlama başarısız.');
       const st = data as TransformerStatus;
       setStatus(st);
-      setCorpusDraft(st.corpusSentences.join('\n'));
+      syncDraftsFromStatus(st, true);
       setGenResult(null);
       setLastDpo(null);
-      setNotice({ kind: 'ok', text: 'Transformer sıfırdan başlangıç ağırlıklarıyla yeniden kuruldu.' });
+      setLastTrainSummary(null);
+      setNotice({ kind: 'ok', text: 'Transformer sıfırdan 128-token bağlam ve bağımsız Train/Val/Test ayrımıyla yeniden kuruldu.' });
       void runInspect("Türkiye'nin başkenti Ankara'dır.");
     } catch (err) {
       setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
@@ -484,46 +766,54 @@ export function TransformerLab() {
       {/* Üst Metrik Şeridi */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
         <div className="rounded-lg border border-[#E2E5EA] bg-white p-3">
-          <div className="text-[11px] font-medium text-[#64748B]">Mimari</div>
+          <div className="text-[11px] font-medium text-[#64748B]">Mimari &amp; Bağlam</div>
           <div className="mt-1 font-mono text-sm font-bold text-[#111827]">
-            {status ? `${status.config.nLayers}L · ${status.config.nHeads}H · d=${status.config.dModel}` : '…'}
+            {status ? `${status.config.nLayers}L · ${status.config.nHeads}H · ctx=${status.config.maxSeqLen}` : '…'}
           </div>
-          <div className="mt-0.5 text-[10px] text-[#64748B]">BPE + RoPE + Pre-LN</div>
+          <div className="mt-0.5 text-[10px] text-[#64748B]">RoPE + KV-Cache + Checkpointing</div>
         </div>
         <div className="rounded-lg border border-[#E2E5EA] bg-white p-3">
-          <div className="text-[11px] font-medium text-[#64748B]">Parametre Sayısı</div>
+          <div className="text-[11px] font-medium text-[#64748B]">Parametre &amp; Sözlük</div>
           <div className="mt-1 font-mono text-lg font-bold tabular-nums text-[#111827]">
             {status ? status.totalParameters.toLocaleString('tr-TR') : '…'}
           </div>
-          <div className="mt-0.5 text-[10px] text-[#64748B]">Sözlük: {status?.vocabSize ?? '…'} token</div>
-        </div>
-        <div className="rounded-lg border border-[#E2E5EA] bg-white p-3">
-          <div className="text-[11px] font-medium text-[#64748B]">Eğitim Adımı</div>
-          <div className="mt-1 font-mono text-lg font-bold tabular-nums text-[#1D4ED8]">
-            {status?.step ?? 0}
+          <div className="mt-0.5 text-[10px] text-[#64748B]">
+            V={status?.vocabSize ?? '…'} · {status?.memory.paramMemoryKb ?? 0} KB
           </div>
-          <div className="mt-0.5 text-[10px] text-[#64748B]">{status?.totalTokensTrained ?? 0} token</div>
         </div>
         <div className="rounded-lg border border-[#E2E5EA] bg-white p-3">
-          <div className="text-[11px] font-medium text-[#64748B]">Cross-Entropy Kaybı</div>
-          <div className="mt-1 font-mono text-lg font-bold tabular-nums text-[#D97706]">
+          <div className="text-[11px] font-medium text-[#64748B]">Train Loss (Post-Update)</div>
+          <div className="mt-1 font-mono text-lg font-bold tabular-nums text-[#1D4ED8]">
             {status ? status.currentLoss.toFixed(4) : '…'}
           </div>
           <div className="mt-0.5 text-[10px] text-[#64748B]">
-            Opt: {status?.lastOptimizer.toUpperCase() ?? 'ADAMW'}
+            Adım {status?.step ?? 0} · PPL {status?.currentPerplexity.toFixed(2) ?? '…'}
           </div>
         </div>
         <div className="rounded-lg border border-[#E2E5EA] bg-white p-3">
-          <div className="text-[11px] font-medium text-[#64748B]">Perplexity (exp L)</div>
+          <div className="text-[11px] font-medium text-[#64748B]">Val Loss &amp; Gap</div>
+          <div className="mt-1 font-mono text-lg font-bold tabular-nums text-[#D97706]">
+            {status?.valLoss !== null && status?.valLoss !== undefined ? status.valLoss.toFixed(4) : '—'}
+          </div>
+          <div className="mt-0.5 text-[10px] text-[#64748B]">
+            Gap: {status?.overfitGap !== null && status?.overfitGap !== undefined ? `${status.overfitGap >= 0 ? '+' : ''}${status.overfitGap.toFixed(3)}` : '—'}
+          </div>
+        </div>
+        <div className="rounded-lg border border-[#E2E5EA] bg-white p-3">
+          <div className="text-[11px] font-medium text-[#64748B]">Test &amp; En İyi Kayıt</div>
           <div className="mt-1 font-mono text-lg font-bold tabular-nums text-[#15803D]">
-            {status ? status.currentPerplexity.toFixed(2) : '…'}
+            {status?.testLoss !== null && status?.testLoss !== undefined ? status.testLoss.toFixed(4) : '—'}
           </div>
-          <div className="mt-0.5 text-[10px] text-[#64748B]">‖g‖: {status?.lastGradNorm.toFixed(3) ?? '0.000'}</div>
+          <div className="mt-0.5 text-[10px] text-[#64748B]">
+            Best #{status?.bestStep ?? 0}: {status?.bestValLoss !== null && status?.bestValLoss !== undefined ? status.bestValLoss.toFixed(3) : '—'}
+          </div>
         </div>
         <div className="rounded-lg border border-[#E2E5EA] bg-white p-3">
-          <div className="text-[11px] font-medium text-[#64748B]">Harici API</div>
-          <div className="mt-1 font-mono text-sm font-bold text-[#15803D]">0 (Saf TS)</div>
-          <div className="mt-0.5 text-[10px] text-[#64748B]">SQLite kalıcı</div>
+          <div className="text-[11px] font-medium text-[#64748B]">Donanım / Dağıtık</div>
+          <div className="mt-1 font-mono text-sm font-bold text-[#111827]">
+            {status ? `${status.hardware.cpuCores} CPU · GPU Yok` : '…'}
+          </div>
+          <div className="mt-0.5 text-[10px] text-[#64748B]">worker_threads All-Reduce</div>
         </div>
       </div>
 
@@ -533,6 +823,7 @@ export function TransformerLab() {
           {(
             [
               { id: 'train', label: 'Canlı Eğitim & Üretim' },
+              { id: 'benchmark', label: 'Ölçekleme Benchmarkı' },
               { id: 'inspect', label: 'Adım Adım Matris İnceleme' },
               { id: 'posttrain', label: 'SFT & Tercih (RLHF/DPO)' },
               { id: 'micro', label: 'Sayısal Mikro Laboratuvar' },
@@ -585,20 +876,31 @@ export function TransformerLab() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-sm font-semibold text-[#111827]">
                   <Activity className="h-4 w-4 text-[#1D4ED8]" />
-                  <span>Gerçek Pretraining &amp; Kayıp Eğrisi</span>
+                  <span>Gerçek Pretraining, Dağıtık All-Reduce &amp; Doğrulama Eğrisi</span>
                 </div>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleTrain()}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-[#1D4ED8] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50"
-                >
-                  <Play className="h-3.5 w-3.5" />
-                  <span>{busy ? 'Eğitiliyor…' : `${steps} Adım Eğit (${optimizer.toUpperCase()})`}</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleTrain()}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[#1D4ED8] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    <span>{busy ? 'Çalışıyor…' : `Eğit (${steps})`}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleDistributedTrain()}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[#0F172A] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1E293B] disabled:opacity-50"
+                  >
+                    <Server className="h-3.5 w-3.5" />
+                    <span>Dağıtık ({numWorkers} Worker)</span>
+                  </button>
+                </div>
               </div>
 
-              <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+              <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-8">
                 <label className="text-[11px] font-medium text-[#475569]">
                   <span className="mb-1 block">Optimizasyon</span>
                   <select
@@ -623,7 +925,7 @@ export function TransformerLab() {
                   />
                 </label>
                 <label className="text-[11px] font-medium text-[#475569]">
-                  <span className="mb-1 block">Öğrenme Oranı (η)</span>
+                  <span className="mb-1 block">LR (η)</span>
                   <input
                     type="number"
                     step={0.005}
@@ -635,7 +937,7 @@ export function TransformerLab() {
                   />
                 </label>
                 <label className="text-[11px] font-medium text-[#475569]">
-                  <span className="mb-1 block">Weight Decay (λ)</span>
+                  <span className="mb-1 block">Decay (λ)</span>
                   <input
                     type="number"
                     step={0.005}
@@ -647,7 +949,7 @@ export function TransformerLab() {
                   />
                 </label>
                 <label className="text-[11px] font-medium text-[#475569]">
-                  <span className="mb-1 block">Mini-Batch</span>
+                  <span className="mb-1 block">Micro-Batch</span>
                   <input
                     type="number"
                     min={1}
@@ -657,18 +959,173 @@ export function TransformerLab() {
                     className="w-full rounded border border-[#CBD5E1] px-2 py-1 font-mono text-xs tabular-nums"
                   />
                 </label>
+                <label className="text-[11px] font-medium text-[#475569]">
+                  <span className="mb-1 block">Accum</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={8}
+                    value={accumSteps}
+                    onChange={(e) => setAccumSteps(Math.max(1, Math.min(8, Number(e.target.value) || 1)))}
+                    className="w-full rounded border border-[#CBD5E1] px-2 py-1 font-mono text-xs tabular-nums"
+                  />
+                </label>
+                <label className="text-[11px] font-medium text-[#475569]">
+                  <span className="mb-1 block">Warmup</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={20}
+                    value={warmupSteps}
+                    onChange={(e) => setWarmupSteps(Math.max(0, Math.min(20, Number(e.target.value) || 0)))}
+                    className="w-full rounded border border-[#CBD5E1] px-2 py-1 font-mono text-xs tabular-nums"
+                  />
+                </label>
+                <label className="text-[11px] font-medium text-[#475569]">
+                  <span className="mb-1 block">Workers</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={status?.hardware.maxRecommendedWorkers ?? 4}
+                    value={numWorkers}
+                    onChange={(e) =>
+                      setNumWorkers(
+                        Math.max(1, Math.min(status?.hardware.maxRecommendedWorkers ?? 4, Number(e.target.value) || 1))
+                      )
+                    }
+                    className="w-full rounded border border-[#CBD5E1] px-2 py-1 font-mono text-xs tabular-nums"
+                  />
+                </label>
+              </div>
+
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#475569]">
+                <div className="flex flex-wrap items-center gap-4">
+                  <label className="inline-flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={bucketBatching}
+                      onChange={(e) => setBucketBatching(e.target.checked)}
+                    />
+                    <span>Length-Bucket Batching</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={gradientCheckpointing}
+                      onChange={(e) => setGradientCheckpointing(e.target.checked)}
+                    />
+                    <span>Gradient Checkpointing</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={cosineSchedule}
+                      onChange={(e) => setCosineSchedule(e.target.checked)}
+                    />
+                    <span>Cosine Warmup LR</span>
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleEvaluateTest()}
+                    className="rounded border border-[#15803D] bg-[#F0FDF4] px-2.5 py-1 text-[11px] font-semibold text-[#166534] hover:bg-[#DCFCE7] disabled:opacity-50"
+                  >
+                    Test Setini Değerlendir
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || status?.bestStep === null || status?.bestStep === undefined}
+                    onClick={() => void handleRestoreBest()}
+                    className="rounded border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-medium text-[#334155] hover:bg-[#F8FAFC] disabled:opacity-50"
+                  >
+                    En İyi Checkpoint’i Geri Yükle
+                  </button>
+                </div>
               </div>
 
               <div className="mt-3">
                 <LossCurveSvg history={status?.history ?? []} />
               </div>
+
+              {lastTrainSummary && (
+                <div className="mt-3 grid grid-cols-2 gap-2 rounded-md border border-[#E2E5EA] bg-[#FAFBFD] p-3 font-mono text-[11px] tabular-nums sm:grid-cols-4">
+                  <div>
+                    <div className="font-sans text-[10px] text-[#64748B]">Train (Post-Update)</div>
+                    <div className="font-bold text-[#1D4ED8]">
+                      {lastTrainSummary.lossBefore.toFixed(4)} → {lastTrainSummary.lossAfter.toFixed(4)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-sans text-[10px] text-[#64748B]">Son Batch (Pre-Update)</div>
+                    <div className="text-[#475569]">{lastTrainSummary.lastBatchPreUpdateLoss.toFixed(4)}</div>
+                  </div>
+                  <div>
+                    <div className="font-sans text-[10px] text-[#64748B]">Val (Bağımsız)</div>
+                    <div className="font-bold text-[#D97706]">
+                      {lastTrainSummary.valLossBefore !== null && lastTrainSummary.valLossAfter !== null
+                        ? `${lastTrainSummary.valLossBefore.toFixed(4)} → ${lastTrainSummary.valLossAfter.toFixed(4)}`
+                        : '—'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-sans text-[10px] text-[#64748B]">Efektif Batch / Padding</div>
+                    <div>
+                      B={lastTrainSummary.effectiveBatchSize} · %{lastTrainSummary.paddingWastePct.toFixed(1)} atık
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-sans text-[10px] text-[#64748B]">Hız &amp; Süre</div>
+                    <div>
+                      {lastTrainSummary.tokensPerSec} tok/s · {lastTrainSummary.durationMs} ms
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-sans text-[10px] text-[#64748B]">Overfit Gap (Val−Train)</div>
+                    <div>
+                      {lastTrainSummary.overfitGap !== null
+                        ? `${lastTrainSummary.overfitGap >= 0 ? '+' : ''}${lastTrainSummary.overfitGap.toFixed(4)}`
+                        : '—'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-sans text-[10px] text-[#64748B]">Checkpointing / Best</div>
+                    <div>
+                      {lastTrainSummary.usedGradientCheckpointing ? 'Açık' : 'Kapalı'} ·{' '}
+                      {lastTrainSummary.bestCheckpointUpdated ? 'Yeni Best ✓' : 'Korundu'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-sans text-[10px] text-[#64748B]">
+                      {lastTrainSummary.mode === 'distributed' ? 'All-Reduce / Compute' : 'Çalışma Modu'}
+                    </div>
+                    <div>
+                      {lastTrainSummary.mode === 'distributed'
+                        ? `${(lastTrainSummary.totalAllReduceMs ?? 0).toFixed(1)}ms / ${lastTrainSummary.totalComputeMs ?? 0}ms (%${lastTrainSummary.allReduceOverheadPct ?? 0})`
+                        : 'Tek Çekirdek'}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
-            {/* Autoregressive Çıkarım */}
+            {/* Autoregressive Çıkarım (KV-Cache) */}
             <div className="rounded-lg border border-[#E2E5EA] bg-white p-4">
-              <div className="flex items-center gap-2 text-sm font-semibold text-[#111827]">
-                <Sparkles className="h-4 w-4 text-[#1D4ED8]" />
-                <span>Autoregressive Metin Üretimi (Inference)</span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-semibold text-[#111827]">
+                  <Sparkles className="h-4 w-4 text-[#1D4ED8]" />
+                  <span>Autoregressive Metin Üretimi (KV-Cache)</span>
+                </div>
+                <label className="inline-flex items-center gap-1.5 text-xs text-[#475569]">
+                  <input
+                    type="checkbox"
+                    checked={useKvCache}
+                    onChange={(e) => setUseKvCache(e.target.checked)}
+                  />
+                  <span>KV-Cache Aktif</span>
+                </label>
               </div>
               <div className="mt-2.5 flex flex-wrap gap-2">
                 <input
@@ -683,10 +1140,10 @@ export function TransformerLab() {
                   <input
                     type="number"
                     min={1}
-                    max={24}
+                    max={64}
                     value={genMaxTokens}
-                    onChange={(e) => setGenMaxTokens(Math.max(1, Math.min(24, Number(e.target.value) || 1)))}
-                    className="w-12 rounded border border-[#CBD5E1] px-1.5 py-1 font-mono text-xs tabular-nums"
+                    onChange={(e) => setGenMaxTokens(Math.max(1, Math.min(64, Number(e.target.value) || 1)))}
+                    className="w-14 rounded border border-[#CBD5E1] px-1.5 py-1 font-mono text-xs tabular-nums"
                   />
                 </label>
                 <label className="flex items-center gap-1 text-[11px] text-[#475569]">
@@ -706,9 +1163,9 @@ export function TransformerLab() {
                   <input
                     type="number"
                     min={1}
-                    max={20}
+                    max={40}
                     value={genTopK}
-                    onChange={(e) => setGenTopK(Math.max(1, Math.min(20, Number(e.target.value) || 4)))}
+                    onChange={(e) => setGenTopK(Math.max(1, Math.min(40, Number(e.target.value) || 4)))}
                     className="w-12 rounded border border-[#CBD5E1] px-1.5 py-1 font-mono text-xs tabular-nums"
                   />
                 </label>
@@ -723,11 +1180,22 @@ export function TransformerLab() {
               </div>
 
               {genResult && (
-                <div className="mt-3 space-y-3">
+                <div className="mt-3 space-y-2.5">
                   <div className="rounded-md border border-[#DBEAFE] bg-[#EFF6FF] p-3 text-sm text-[#1E3A8A]">
                     <span className="font-semibold">{genResult.prompt}</span>
                     <span className="bg-[#DBEAFE] px-0.5 font-mono text-[#1D4ED8]">
                       {genResult.generatedText}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-3 rounded border border-[#E2E5EA] bg-[#FAFBFD] px-3 py-1.5 font-mono text-[11px] tabular-nums text-[#475569]">
+                    <span>Mod: <b>{genResult.kvCacheEnabled ? 'KV-Cache' : 'Naive Tam Dizi'}</b></span>
+                    <span>Prefill: <b>{genResult.prefillTokens}</b> tok</span>
+                    <span>Decode: <b>{genResult.decodeSteps}</b> adım</span>
+                    <span>
+                      Forward Token: <b>{genResult.cachedForwardTokens}</b> / {genResult.naiveForwardTokens}
+                    </span>
+                    <span className="text-[#15803D]">
+                      Tasarruf: <b>%{genResult.computeSavedPct.toFixed(1)}</b>
                     </span>
                   </div>
                   <div className="max-h-52 overflow-y-auto rounded-md border border-[#E2E5EA]">
@@ -765,32 +1233,116 @@ export function TransformerLab() {
             </div>
           </div>
 
-          {/* Sağ Panel: Külliyat */}
+          {/* Sağ Panel: 3'lü Train/Val/Test Veri Kümesi & Bellek/Donanım */}
           <div className="space-y-4">
             <div className="rounded-lg border border-[#E2E5EA] bg-white p-4">
-              <h3 className="text-sm font-semibold text-[#111827]">Eğitim Külliyatı (BPE Kaynağı)</h3>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-sm font-semibold text-[#111827]">
+                  <Database className="h-4 w-4 text-[#1D4ED8]" />
+                  <span>Train / Val / Test Ayrımı</span>
+                </div>
+                <label className="flex items-center gap-1 text-[10px] text-[#475569]">
+                  <span>Merge:</span>
+                  <input
+                    type="number"
+                    min={8}
+                    max={256}
+                    value={targetMerges}
+                    onChange={(e) => setTargetMerges(Math.max(8, Math.min(256, Number(e.target.value) || 64)))}
+                    className="w-14 rounded border border-[#CBD5E1] px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
+                  />
+                </label>
+              </div>
               <p className="mt-0.5 text-[11px] text-[#64748B]">
-                Her satır bir eğitim cümlesidir. Değiştirdiğinizde BPE sözlüğü ve ağırlıklar sıfırdan kurulur.
+                Sıfır veri sızıntısı: BPE sözlüğü yalnızca <b>Train</b> bölümünden öğrenilir; Val/Test ayrık tutulur.
               </p>
+
+              <div className="mt-2.5 flex border-b border-[#E2E5EA] text-[11px] font-semibold">
+                {(
+                  [
+                    { id: 'train', label: `Train (${status?.datasetCounts.train ?? 0})` },
+                    { id: 'val', label: `Val (${status?.datasetCounts.val ?? 0})` },
+                    { id: 'test', label: `Test (${status?.datasetCounts.test ?? 0})` },
+                  ] as Array<{ id: SplitTab; label: string }>
+                ).map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => setSplitTab(s.id)}
+                    className={`border-b-2 px-2.5 py-1.5 ${
+                      splitTab === s.id
+                        ? 'border-[#1D4ED8] text-[#1D4ED8]'
+                        : 'border-transparent text-[#64748B] hover:text-[#111827]'
+                    }`}
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+
               <textarea
-                rows={12}
-                value={corpusDraft}
-                onChange={(e) => setCorpusDraft(e.target.value)}
-                className="mt-2.5 w-full rounded-md border border-[#CBD5E1] p-2.5 font-mono text-xs leading-relaxed focus:border-[#1D4ED8] focus:outline-none"
+                rows={9}
+                value={splitTab === 'train' ? trainDraft : splitTab === 'val' ? valDraft : testDraft}
+                onChange={(e) => {
+                  setSplitsDirty(true);
+                  if (splitTab === 'train') setTrainDraft(e.target.value);
+                  else if (splitTab === 'val') setValDraft(e.target.value);
+                  else setTestDraft(e.target.value);
+                }}
+                className="mt-2 w-full rounded-md border border-[#CBD5E1] p-2 font-mono text-[11px] leading-relaxed focus:border-[#1D4ED8] focus:outline-none"
               />
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void handleRebuildCorpus()}
-                className="mt-2.5 w-full rounded-md border border-[#1D4ED8] bg-white px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] hover:bg-[#EFF6FF] disabled:opacity-50"
+                onClick={() => void handleRebuildSplits()}
+                className="mt-2 w-full rounded-md border border-[#1D4ED8] bg-white px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] hover:bg-[#EFF6FF] disabled:opacity-50"
               >
-                Külliyatı Kaydet &amp; BPE Sözlüğünü Yeniden Kur
+                Ayrımı Kaydet &amp; BPE’yi Sıfır Sızıntıyla Kur
               </button>
             </div>
 
+            {status && (
+              <div className="rounded-lg border border-[#E2E5EA] bg-white p-4">
+                <h3 className="text-sm font-semibold text-[#111827]">Bellek &amp; Donanım Telemetrisi</h3>
+                <div className="mt-2 space-y-1.5 font-mono text-[11px] tabular-nums text-[#334155]">
+                  <div className="flex justify-between">
+                    <span className="font-sans text-[#64748B]">Parametre / AdamW</span>
+                    <span>
+                      {status.memory.paramMemoryKb} KB / {status.memory.optimizerMemoryKb} KB
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="font-sans text-[#64748B]">Standart Aktivasyon</span>
+                    <span>{status.memory.estimatedStandardActivationKb} KB</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="font-sans text-[#64748B]">Checkpointed Aktivasyon</span>
+                    <span className="text-[#15803D]">
+                      {status.memory.estimatedCheckpointedActivationKb} KB (-%{status.memory.activationSavingPct})
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="font-sans text-[#64748B]">Node Heap / RSS</span>
+                    <span>
+                      {status.memory.processHeapUsedMb} MB / {status.memory.processRssMb} MB
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="font-sans text-[#64748B]">Ortam</span>
+                    <span>
+                      {status.hardware.cpuCores} çekirdek · {status.hardware.totalMemMb} MB RAM
+                    </span>
+                  </div>
+                </div>
+                <p className="mt-2 rounded border border-[#E2E5EA] bg-[#FAFBFD] p-2 text-[10px] leading-relaxed text-[#64748B]">
+                  {status.hardware.gpuNote}
+                </p>
+              </div>
+            )}
+
             <div className="rounded-lg border border-[#E2E5EA] bg-white p-4">
               <h3 className="text-sm font-semibold text-[#111827]">Öğrenilen İlk BPE Kuralları</h3>
-              <div className="mt-2 max-h-48 overflow-y-auto rounded border border-[#E2E5EA]">
+              <div className="mt-2 max-h-40 overflow-y-auto rounded border border-[#E2E5EA]">
                 <table className="w-full text-left font-mono text-[10px] tabular-nums">
                   <thead className="sticky top-0 bg-[#F8FAFC] text-[#64748B]">
                     <tr>
@@ -817,6 +1369,17 @@ export function TransformerLab() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Ölçekleme Benchmarkı */}
+      {tab === 'benchmark' && (
+        <TransformerBenchmarkPanel
+          benchmarks={status?.benchmarks ?? []}
+          busy={busy}
+          includeLargeScale={includeLargeScale}
+          onToggleLargeScale={setIncludeLargeScale}
+          onRunBenchmark={() => void handleRunBenchmark()}
+        />
       )}
 
       {/* 2. Adım Adım Matris İnceleme */}
