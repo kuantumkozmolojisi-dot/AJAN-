@@ -13,11 +13,13 @@ import {
   BrainTeachRequestSchema,
   BuildRequestSchema,
   ExecuteRequestSchema,
-  LmChatRequestSchema,
-  LmConsolidateSchema,
-  LmRelationSchema,
-  LmTeachTextSchema,
-  LmWordQuerySchema,
+  TransformerCorpusSchema,
+  TransformerDpoSchema,
+  TransformerGenerateSchema,
+  TransformerInspectSchema,
+  TransformerSftSchema,
+  TransformerTrainSchema,
+  TransformerVerifyGradSchema,
   TerminalExecRequestSchema,
   TerminalSessionSyncSchema,
   TerminalUploadRequestSchema,
@@ -28,15 +30,16 @@ import {
 import { runA1StaticDiscovery } from './server/astAnalyzer.ts';
 import { buildCodeLocally } from './server/localBuilder.ts';
 import {
-  chatAndLearn,
-  consolidateNeuralLm,
-  findSimilarWords,
-  getNeuralLmStatus,
-  measureWordRelation,
-  predictNextWords,
-  resetNeuralLmToScratch,
-  teachTextCorpus,
-} from './server/localNeuralLM.ts';
+  generateWithTransformer,
+  getTransformerStatus,
+  inspectTransformerStep,
+  resetTransformerToScratch,
+  runDpoPreferenceStep,
+  runPretrainSteps,
+  runSftSteps,
+  updateCorpusAndRebuildVocab,
+  verifyAnalyticalGradientNumerical,
+} from './server/transformerEngine.ts';
 import {
   deleteBrainEpisode,
   exportBrainSnapshot,
@@ -312,98 +315,127 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
     }
   );
 
-  // --- API'siz Gerçek Sıfırdan Öğrenen Sinir Ağı & Dil Modeli (/api/lm/*) ---
+  // --- Sıfırdan Decoder-Only GPT Transformer Motoru (/api/transformer/*) ---
   app.get(
-    '/api/lm/status',
+    '/api/transformer/status',
     (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
     (_req: Request, res: Response) => {
-      res.json(getNeuralLmStatus());
+      res.json(getTransformerStatus());
     }
   );
 
   app.post(
-    '/api/lm/chat',
+    '/api/transformer/corpus',
     (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
     (req: Request, res: Response) => {
-      const parsed = LmChatRequestSchema.safeParse(req.body);
+      const parsed = TransformerCorpusSchema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz sohbet mesajı.' });
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz külliyat verisi.' });
         return;
       }
-      res.json(chatAndLearn(parsed.data.message, parsed.data.category));
+      try {
+        res.json(updateCorpusAndRebuildVocab(parsed.data.lines, parsed.data.targetMerges));
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Külliyat güncellenemedi.' });
+      }
     }
   );
 
   app.post(
-    '/api/lm/teach-text',
+    '/api/transformer/train',
     (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
     (req: Request, res: Response) => {
-      const parsed = LmTeachTextSchema.safeParse(req.body);
+      const parsed = TransformerTrainSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz eğitim metni.' });
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz eğitim parametresi.' });
         return;
       }
-      res.json(teachTextCorpus(parsed.data));
+      try {
+        res.json(runPretrainSteps(parsed.data));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Eğitim adımı başarısız.' });
+      }
     }
   );
 
   app.post(
-    '/api/lm/predict-next',
+    '/api/transformer/inspect',
     (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
     (req: Request, res: Response) => {
-      const parsed = LmChatRequestSchema.safeParse({ message: req.body?.prompt || req.body?.message || '' });
+      const parsed = TransformerInspectSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
-        res.status(400).json({ error: 'Tahmin için en az 1 kelime girin.' });
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz inceleme isteği.' });
         return;
       }
-      res.json({ candidates: predictNextWords(parsed.data.message, 6) });
+      res.json(inspectTransformerStep(parsed.data.text, parsed.data.probeLr));
     }
   );
 
   app.post(
-    '/api/lm/similar',
+    '/api/transformer/generate',
     (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
     (req: Request, res: Response) => {
-      const parsed = LmWordQuerySchema.safeParse(req.body);
+      const parsed = TransformerGenerateSchema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({ error: 'Geçersiz kelime.' });
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz üretim isteği.' });
         return;
       }
-      res.json({ word: parsed.data.word, neighbors: findSimilarWords(parsed.data.word, parsed.data.topK) });
+      res.json(generateWithTransformer(parsed.data));
     }
   );
 
   app.post(
-    '/api/lm/relation',
+    '/api/transformer/sft',
     (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
     (req: Request, res: Response) => {
-      const parsed = LmRelationSchema.safeParse(req.body);
+      const parsed = TransformerSftSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
-        res.status(400).json({ error: 'İki kelime girin.' });
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz SFT isteği.' });
         return;
       }
-      res.json(measureWordRelation(parsed.data.wordA, parsed.data.wordB));
+      try {
+        res.json(runSftSteps(parsed.data));
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'SFT adımı başarısız.' });
+      }
     }
   );
 
   app.post(
-    '/api/lm/consolidate',
+    '/api/transformer/dpo',
     (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
     (req: Request, res: Response) => {
-      const parsed = LmConsolidateSchema.safeParse(req.body ?? {});
+      const parsed = TransformerDpoSchema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({ error: 'Geçersiz pekiştirme isteği.' });
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz DPO tercih isteği.' });
         return;
       }
-      res.json(consolidateNeuralLm(parsed.data.epochs));
+      try {
+        res.json(runDpoPreferenceStep(parsed.data));
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'DPO adımı başarısız.' });
+      }
     }
   );
 
   app.post(
-    '/api/lm/reset',
+    '/api/transformer/verify-gradients',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = TransformerVerifyGradSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Geçersiz epsilon değeri.' });
+        return;
+      }
+      res.json(verifyAnalyticalGradientNumerical(parsed.data.epsilon));
+    }
+  );
+
+  app.post(
+    '/api/transformer/reset',
     (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
     (_req: Request, res: Response) => {
-      res.json(resetNeuralLmToScratch());
+      res.json(resetTransformerToScratch());
     }
   );
 

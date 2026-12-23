@@ -27,14 +27,18 @@ import {
   teachCustomKnowledge,
 } from '../server/selfLearningBrain.ts';
 import {
-  chatAndLearn,
-  consolidateNeuralLm,
-  getNeuralLmStatus,
-  measureWordRelation,
-  predictNextWords,
-  resetNeuralLmForTests,
-  teachTextCorpus,
-} from '../server/localNeuralLM.ts';
+  decodeBpeIds,
+  encodeBpe,
+  generateWithTransformer,
+  getTransformerStatus,
+  inspectTransformerStep,
+  resetTransformerDbForTests,
+  runDpoPreferenceStep,
+  runPretrainSteps,
+  runSftSteps,
+  trainBpeTokenizer,
+  verifyAnalyticalGradientNumerical,
+} from '../server/transformerEngine.ts';
 import { computeLineDiff } from '../src/engine/diffEngine.ts';
 import { CODE_SAMPLES } from '../src/engine/codeSamples.ts';
 import { runLocalA4DesignTests } from '../server/localTestDesigner.ts';
@@ -1854,61 +1858,97 @@ test('47. API’siz Öz-Evrimleşen Yerel Zeka sıfırdan öğrenir, kalıcı sa
   }
 });
 
-test('48. API’siz sıfırdan öğrenen sinir ağı (localNeuralLM) konuşma kelimelerini anlar, elma/armut kavramlarını diyalogla öğrenir, 64B uzayda ilişkilendirir ve kalıcı saklar', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lm-test-'));
-  const dbPath = path.join(tmpDir, 'local_neural_lm.db');
-  const prevLmPath = process.env.NEURAL_LM_DB_PATH;
-  resetNeuralLmForTests(dbPath);
+test('48. Sıfırdan GPT Transformer (transformerEngine) BPE, analitik backpropagation, causal mask, dL/dz=p-y, AdamW, SFT/DPO ve SQLite kalıcılığını doğrular', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-test-'));
+  const dbPath = path.join(tmpDir, 'transformer_gpt.db');
+  const prevPath = process.env.TRANSFORMER_DB_PATH;
+  resetTransformerDbForTests(dbPath);
 
   try {
-    // 1. Konuşma / selamlaşma kelimelerini anlama
-    const greet = chatAndLearn('merhaba nasılsın naber');
-    assert.equal(greet.detectedCategory, 'sohbet_selamlasma');
-    assert.ok(greet.reply.toLocaleLowerCase('tr-TR').includes('konuşma'));
+    // 1. BPE eğitim + encode/decode round-trip
+    const sentence = "Türkiye'nin başkenti Ankara'dır.";
+    const bpe = trainBpeTokenizer([sentence, "Fransa'nın başkenti Paris'tir."], 20);
+    assert.ok(bpe.merges.length >= 1, 'BPE merge kuralı üretilmeli');
+    const enc = encodeBpe(bpe, sentence, false);
+    const decoded = decodeBpeIds(bpe, enc.ids);
+    assert.equal(decoded, sentence);
 
-    // 2. İlk kez görülen "elma" kelimesini dürüstçe fark edip sorması
-    const unknown = chatAndLearn('elma');
-    assert.equal(unknown.pendingConcept, 'elma');
-    assert.ok(unknown.unknownWords.some((w) => w.toLocaleLowerCase('tr-TR') === 'elma'));
+    // 2. Analitik Backpropagation vs Sayısal Merkezi Sonlu Fark Doğrulaması
+    const gradCheck = verifyAnalyticalGradientNumerical(1e-5);
+    assert.ok(
+      gradCheck.maxAbsError < 1e-3,
+      `Gradyan doğrulama hatası yüksek: ${gradCheck.maxAbsError} (${JSON.stringify(gradCheck.checks)})`
+    );
 
-    // 3. Çok turlu cevap ("bir meyvedir") bekleyen kavrama ("elma") bağlanmalı
-    const bound = chatAndLearn('bir meyvedir');
-    assert.equal(bound.pendingConcept, null);
-    assert.ok(bound.learnedUpdate.extractedFacts.some((f) => f.subject === 'elma'));
-    assert.ok(bound.learnedUpdate.mlpUpdated);
+    // 3. İnceleme raporu: Causal mask (gelecek ağırlıkları = 0) ve dL/dz_i = p_i - y_i
+    const insp = inspectTransformerStep(sentence, 0.02);
+    assert.equal(insp.bpeTokens[0], '<BOS>');
+    assert.ok(insp.lossAfterSingleStep <= insp.lossBeforeSingleStep + 0.05, 'Tek adım güncelleme kaybı artırmamalı');
+    const attn = insp.layer0.attentionWeightsHead0;
+    for (let i = 0; i < attn.length; i++) {
+      for (let j = i + 1; j < attn[i].length; j++) {
+        assert.equal(attn[i][j], 0, `Causal mask ihlali: [${i}][${j}] = ${attn[i][j]}`);
+      }
+    }
+    for (const posItem of insp.nextTokenAnalysis) {
+      assert.ok(
+        Math.abs(posItem.dLdzTarget - (posItem.targetProb - 1)) < 1e-3,
+        `dL/dz_target = p - 1 bağıntısı sağlanmadı`
+      );
+      for (const lg of posItem.topLogits) {
+        assert.ok(Math.abs(lg.dLdz - (lg.prob - lg.y)) < 1e-3);
+      }
+    }
 
-    // 4. "armut bir meyvedir" bilgisini öğrenip elma ile ortak kavramda ilişkilendirmeli
-    const armut = chatAndLearn('armut bir meyvedir');
-    assert.ok(armut.learnedUpdate.extractedFacts.some((f) => f.subject === 'armut'));
+    // 4. Gerçek AdamW ön-eğitim: kayıp düşmeli
+    const beforeTrain = getTransformerStatus();
+    assert.equal(beforeTrain.apiDependency, 'none');
+    const trained = runPretrainSteps({ steps: 25, lr: 0.025, optimizer: 'adamw', weightDecay: 0.01 });
+    assert.ok(
+      trained.lossAfter < trained.lossBefore,
+      `AdamW kaybı düşürmeli: ${trained.lossBefore} -> ${trained.lossAfter}`
+    );
 
-    // 5. Kalıcılık kontrolü (DB kapatıp yeniden açma)
-    resetNeuralLmForTests(dbPath);
-    const rel = measureWordRelation('elma', 'armut');
-    assert.equal(rel.foundA, true);
-    assert.equal(rel.foundB, true);
-    assert.ok(rel.sharedConcepts.length >= 1, `Ortak kavram bekleniyordu: ${JSON.stringify(rel)}`);
-
-    // 6. Elma tekrar sorulduğunda artık bilinmeli
-    const askElma = chatAndLearn('elma nedir?');
-    assert.ok(askElma.reply.toLocaleLowerCase('tr-TR').includes('meyve'));
-
-    // 7. Toplu metin eğitimi, sonraki kelime tahmini ve pekiştirme (Skip-Gram + Backprop)
-    const corpus = teachTextCorpus({
-      text: 'elma ve armut tatlı meyvedir. muz sarı bir meyvedir. kedi evcil bir hayvandır.',
-      epochs: 5,
+    // 5. DPO tercih optimizasyonu (chosen-rejected margin artmalı) ve SFT
+    const dpoRes = runDpoPreferenceStep({
+      prompt: "İtalya'nın başkenti",
+      chosen: " Roma'dır.",
+      rejected: " Berlin'dir.",
+      beta: 0.4,
+      lr: 0.05,
     });
-    assert.ok(corpus.sentencesAdded >= 3);
-    assert.ok(corpus.factsLearned >= 2);
+    assert.ok(
+      dpoRes.marginAfter > dpoRes.marginBefore,
+      `DPO margin artmalı: ${dpoRes.marginBefore} -> ${dpoRes.marginAfter}`
+    );
 
-    const next = predictNextWords('merhaba', 4);
-    assert.ok(next.length >= 1);
+    const sftRes = runSftSteps({
+      prompt: "Türkiye'nin başkenti",
+      response: " Ankara'dır.",
+      steps: 6,
+      lr: 0.015,
+    });
+    assert.ok(Number.isFinite(sftRes.lossAfter));
 
-    const cons = consolidateNeuralLm(6);
-    assert.ok(cons.embeddingSteps > 10);
-    assert.ok(cons.status.embeddingMap2D.length >= 10);
-    assert.equal(getNeuralLmStatus().apiDependency, 'none');
+    // 6. Autoregressive token-by-token üretim
+    const gen = generateWithTransformer({
+      prompt: "Türkiye'nin başkenti",
+      maxNewTokens: 6,
+      temperature: 0.2,
+      topK: 4,
+    });
+    assert.ok(gen.trace.length >= 1);
+    assert.ok(gen.fullText.startsWith("Türkiye'nin başkenti"));
+
+    // 7. SQLite kalıcılığı (DB kapatıp yeniden açma)
+    const stepBeforeReload = getTransformerStatus().step;
+    const lossBeforeReload = getTransformerStatus().currentLoss;
+    resetTransformerDbForTests(dbPath);
+    const reloaded = getTransformerStatus();
+    assert.equal(reloaded.step, stepBeforeReload);
+    assert.equal(reloaded.currentLoss, lossBeforeReload);
   } finally {
-    resetNeuralLmForTests(prevLmPath);
+    resetTransformerDbForTests(prevPath);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

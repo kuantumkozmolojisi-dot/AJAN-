@@ -18,9 +18,9 @@ import type {
   BrainRecalledEpisode,
   BrainStatusSnapshot,
 } from '../../shared/contracts';
-import { LocalLmStudio } from './LocalLmStudio';
+import { TransformerLab } from './TransformerLab';
 
-type BrainSubTab = 'lm' | 'overview' | 'query' | 'teach' | 'memory';
+type BrainSubTab = 'transformer' | 'overview' | 'query' | 'teach' | 'memory';
 type LangOption = 'HTML' | 'JavaScript' | 'TypeScript' | 'Python' | 'SQL';
 
 interface QueryResponse {
@@ -173,7 +173,7 @@ function EvolutionChart({ runs }: { runs: BrainEvolutionRunRecord[] }) {
 }
 
 export function SelfBrainPanel() {
-  const [subTab, setSubTab] = useState<BrainSubTab>('lm');
+  const [subTab, setSubTab] = useState<BrainSubTab>('transformer');
   const [status, setStatus] = useState<BrainStatusSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -404,12 +404,12 @@ export function SelfBrainPanel() {
           <div className="flex items-center gap-2">
             <Brain className="h-5 w-5 text-[#1D4ED8]" />
             <h1 className="font-display text-xl font-bold tracking-tight text-[#111827]">
-              Yerel Öz-Evrimleşen Zeka
+              Sıfırdan GPT Transformer &amp; Öz-Evrimleşen Zeka
             </h1>
           </div>
           <p className="mt-1 text-sm text-[#475569]">
-            Harici yapay zeka bağlantısı olmadan çalışan, kendi SQLite hafızasında ağırlıklarını
-            güncelleyen bağımsız sinir-sembolik motor.
+            BPE, RoPE, Multi-Head Causal Attention, analitik Backpropagation, AdamW, SFT ve DPO
+            matematiğini saf TypeScript + SQLite üzerinde gerçek zamanlı çalıştırır.
           </p>
         </div>
 
@@ -454,7 +454,7 @@ export function SelfBrainPanel() {
       <div className="flex flex-wrap items-center gap-1 border-b border-[#E2E5EA]">
         {(
           [
-            { id: 'lm', label: 'Canlı Öğrenen Zeka (Sohbet + 64B)' },
+            { id: 'transformer', label: 'Transformer (GPT + Matematik)' },
             { id: 'overview', label: 'Kod Öz-Evrimi' },
             { id: 'query', label: 'Hafıza Sorgula & Test' },
             { id: 'teach', label: 'Kod Becerisi Öğret' },
@@ -479,8 +479,8 @@ export function SelfBrainPanel() {
         })}
       </div>
 
-      {subTab === 'lm' ? (
-        <LocalLmStudio />
+      {subTab === 'transformer' ? (
+        <TransformerLab />
       ) : !status ? (
         <div className="rounded-lg border border-[#E2E5EA] bg-white p-8 text-center text-sm text-[#64748B]">
           Yerel zeka verileri yükleniyor…

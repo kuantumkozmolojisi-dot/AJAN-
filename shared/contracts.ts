@@ -575,30 +575,49 @@ export interface BrainStatusSnapshot {
   preferences: BrainPreferenceRecord[];
 }
 
-// --- API'siz Gerçek Sıfırdan Öğrenen Sinir Ağı & Dil Modeli (/api/lm/*) ---
-export const LmChatRequestSchema = z.object({
-  message: z.string().min(1, 'Mesaj boş olamaz.').max(2000),
-  category: z.string().min(2).max(60).optional(),
+// --- Sıfırdan Decoder-Only GPT Transformer Motoru (/api/transformer/*) ---
+export const TransformerCorpusSchema = z.object({
+  lines: z.array(z.string().min(2).max(400)).min(1, 'En az bir eğitim cümlesi gereklidir.').max(120),
+  targetMerges: z.number().int().min(4).max(96).optional().default(44),
 });
 
-export const LmTeachTextSchema = z.object({
-  text: z.string().min(3, 'Öğretilecek metin en az 3 karakter olmalıdır.').max(20_000),
-  category: z.string().min(2).max(60).optional(),
-  epochs: z.number().int().min(1).max(20).optional().default(6),
+export const TransformerTrainSchema = z.object({
+  steps: z.number().int().min(1).max(80).optional().default(20),
+  lr: z.number().min(1e-4).max(0.25).optional().default(0.02),
+  optimizer: z.enum(['sgd', 'adam', 'adamw']).optional().default('adamw'),
+  weightDecay: z.number().min(0).max(0.2).optional().default(0.01),
+  batchSize: z.number().int().min(1).max(32).optional(),
 });
 
-export const LmWordQuerySchema = z.object({
-  word: z.string().min(1).max(80),
-  topK: z.number().int().min(1).max(15).optional().default(6),
+export const TransformerInspectSchema = z.object({
+  text: z.string().min(1, 'İncelenecek metin boş olamaz.').max(400).default("Türkiye'nin başkenti Ankara'dır."),
+  probeLr: z.number().min(1e-4).max(0.2).optional().default(0.02),
 });
 
-export const LmRelationSchema = z.object({
-  wordA: z.string().min(1).max(80),
-  wordB: z.string().min(1).max(80),
+export const TransformerGenerateSchema = z.object({
+  prompt: z.string().min(1, 'Başlangıç metni boş olamaz.').max(240),
+  maxNewTokens: z.number().int().min(1).max(24).optional().default(14),
+  temperature: z.number().min(0.05).max(2.0).optional().default(0.6),
+  topK: z.number().int().min(1).max(40).optional().default(5),
 });
 
-export const LmConsolidateSchema = z.object({
-  epochs: z.number().int().min(1).max(25).optional().default(10),
+export const TransformerSftSchema = z.object({
+  prompt: z.string().min(1).max(240).optional(),
+  response: z.string().min(1).max(240).optional(),
+  steps: z.number().int().min(1).max(40).optional().default(10),
+  lr: z.number().min(1e-4).max(0.15).optional().default(0.015),
+});
+
+export const TransformerDpoSchema = z.object({
+  prompt: z.string().min(1, 'Soru/istem boş olamaz.').max(240),
+  chosen: z.string().min(1, 'Tercih edilen yanıt boş olamaz.').max(240),
+  rejected: z.string().min(1, 'Reddedilen yanıt boş olamaz.').max(240),
+  beta: z.number().min(0.05).max(2.0).optional().default(0.4),
+  lr: z.number().min(1e-4).max(0.1).optional().default(0.015),
+});
+
+export const TransformerVerifyGradSchema = z.object({
+  epsilon: z.number().min(1e-7).max(1e-3).optional().default(1e-5),
 });
 
 export type BuildStreamEvent =
