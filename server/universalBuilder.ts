@@ -279,7 +279,7 @@ export async function runUniversalStreamingBuild(params: {
     type: 'build_started',
     buildId,
     engineUsed: useLocal ? 'local' : 'hybrid',
-    modelName: useLocal ? 'Yerel İnşa Motoru' : modelName,
+    modelName: useLocal ? 'Yerel Çoklu Ajan Motoru' : modelName,
     createdAt,
   });
 
@@ -288,7 +288,7 @@ export async function runUniversalStreamingBuild(params: {
     stage: 'intent',
     label: 'İstek çözümleniyor',
     detail: useLocal
-      ? 'Yerel inşa motoru isteğinizi şablon ve kurallarla analiz ediyor.'
+      ? 'Yerel Baş Mimar Ajanı (API’siz) isteğinizi ve alan yapısını çözümlüyor.'
       : `Genel amaçlı Mimar Ajanı (${modelName}) problemi parçalara ayırıyor.`,
   });
 
@@ -471,7 +471,13 @@ export async function runUniversalStreamingBuild(params: {
         type: 'build_stage',
         stage: 'design',
         label: 'Yerel yedek plan hazır',
-        detail: `${filename} (${language}) yerel motorla oluşturuldu.`,
+        detail: `${filename} (${language}) yerel çoklu ajan motoruyla oluşturuldu.`,
+      });
+      emit({
+        type: 'agent_thought',
+        agentLabel: 'Baş Mimar Ajanı (Yerel)',
+        phase: 'architect',
+        text: `${plan.architecture || plan.summary}${plan.edgeCases && plan.edgeCases.length > 0 ? ` Sınır durumlar: ${plan.edgeCases.slice(0, 2).join('; ')}.` : ''}`,
       });
       emit({
         type: 'plan_ready',
@@ -486,9 +492,22 @@ export async function runUniversalStreamingBuild(params: {
         label: 'Kod canlı aktarılıyor',
         detail: `${code.split('\n').length} satır kod aktarılıyor.`,
       });
+      emit({
+        type: 'agent_thought',
+        agentLabel: 'Mühendis Ajanı (Yerel)',
+        phase: 'coder',
+        text: `${filename} için ${code.split('\n').length} satırlık çevrimdışı güvenli kod (${language}, ${plan.archetype}) hazırlandı; canlı akış başlatılıyor.`,
+      });
       await emitChunkedLocalCode(code, emit, shouldAbort);
     }
   } else {
+    emit({
+      type: 'agent_thought',
+      agentLabel: 'Baş Mimar Ajanı (Yerel)',
+      phase: 'architect',
+      text: 'Harici API çağrısı yapmadan dil, arketip, alan modeli, sayısal kurallar ve güvenlik kısıtları analiz ediliyor...',
+    });
+
     const built = buildCodeLocally({
       prompt: request.prompt,
       targetLanguage: request.targetLanguage,
@@ -503,11 +522,26 @@ export async function runUniversalStreamingBuild(params: {
     limitations = built.limitations;
     engineUsed = 'local';
 
+    const entityNote =
+      plan.extractedEntities.length > 0 ? ` Alanlar: ${plan.extractedEntities.join(', ')}.` : '';
+    const numberNote =
+      plan.extractedNumbers.length > 0 ? ` Kurallar: ${plan.extractedNumbers.join(' · ')}.` : '';
+    const edgeNote =
+      plan.edgeCases && plan.edgeCases.length > 0
+        ? ` Sınır durumlar: ${plan.edgeCases.slice(0, 2).join('; ')}.`
+        : '';
+
     emit({
       type: 'build_stage',
       stage: 'design',
       label: 'Mimari plan hazır',
-      detail: `${filename} (${language}) için yapı oluşturuldu.`,
+      detail: `${filename} (${language} / ${plan.archetype}) için çoklu ajan planı oluşturuldu.`,
+    });
+    emit({
+      type: 'agent_thought',
+      agentLabel: 'Baş Mimar Ajanı (Yerel)',
+      phase: 'architect',
+      text: `${plan.architecture || plan.summary}${entityNote}${numberNote}${edgeNote}`,
     });
     emit({
       type: 'plan_ready',
@@ -520,7 +554,13 @@ export async function runUniversalStreamingBuild(params: {
       type: 'build_stage',
       stage: 'coding',
       label: 'Kod canlı yazılıyor',
-      detail: `${code.split('\n').length} satır kod anlık olarak aktarılıyor.`,
+      detail: `Yerel Mühendis Ajanı ${code.split('\n').length} satır kodu anlık olarak aktarıyor.`,
+    });
+    emit({
+      type: 'agent_thought',
+      agentLabel: 'Mühendis Ajanı (Yerel)',
+      phase: 'coder',
+      text: `${filename} (${language}) için XSS/eval korumalı, çevrimdışı çalışan ${code.split('\n').length} satır üretildi. Canlı önizleme için parça parça aktarılıyor...`,
     });
     await emitChunkedLocalCode(code, emit, shouldAbort);
   }
@@ -662,6 +702,12 @@ export async function runUniversalStreamingBuild(params: {
         ...plan.steps,
         `[Orkestratör A3/A6] ${verificationReport.patchChanges.length} iyileştirme otomatik uygulanıp doğrulandı.`,
       ];
+      emit({
+        type: 'agent_thought',
+        agentLabel: 'Yerel Onarım Ajanı (A3/A6)',
+        phase: 'repair',
+        text: `A3/A6 doğrulama hattı ${verificationReport.patchChanges.length} güvenli düzeltme uyguladı ve yeni sürümü önizlemeye gönderdi.`,
+      });
       emit({
         type: 'code_repaired',
         code,

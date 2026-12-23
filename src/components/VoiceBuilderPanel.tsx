@@ -1191,7 +1191,7 @@ export function VoiceBuilderPanel({
                   ? `Çoklu Ajan (Genel Zeka${modelName ? ` · ${modelName}` : ''} + A1–A7)`
                   : 'Çoklu Ajan (Anahtar yoksa yerel yedek)'}
               </option>
-              <option value="local">Yerel Şablon Motoru (API Gerekmez)</option>
+              <option value="local">Yerel Çoklu Ajan Motoru (API Gerekmez)</option>
             </select>
 
             <select

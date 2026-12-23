@@ -29,13 +29,16 @@ import {
   buildMarkdownStudioHtml,
   buildMemoryGameHtml,
   buildNotesAppHtml,
+  buildPathfinderLabHtml,
   buildPhysics3dSimHtml,
+  buildPortfolioLabHtml,
   buildQuizAppHtml,
   buildRegexLabHtml,
   buildStorefrontAppHtml,
   buildTimerAppHtml,
   buildTodoAppHtml,
   buildUniversalInteractiveHtml,
+  buildWaveSignalLabHtml,
 } from './localBuilderHtml.ts';
 
 type BuiltLanguage = 'HTML' | 'JavaScript' | 'TypeScript' | 'Python' | 'SQL';
@@ -216,6 +219,9 @@ function extractTitle(prompt: string, archetype: string): string {
     'game-app': 'İnteraktif XOX Strateji Oyunu',
     'memory-game-app': 'Hafıza Kart Eşleştirme Oyunu',
     'physics-3d-sim': '3B Fizik Simülasyon Laboratuvarı',
+    'pathfinder-lab': 'A* / Dijkstra / BFS Yol Bulma Laboratuvarı',
+    'portfolio-lab': 'Yatırım Portföyü ve Risk Analiz Paneli',
+    'wave-signal-lab': 'Fourier Dalga ve Spektrum Laboratuvarı',
     'canvas-draw-app': 'Etkileşimli Çizim Tahtası',
     'audio-synth-app': 'Web Audio Piyano ve Metronom',
     'storefront-app': 'Etkileşimli Mağaza ve Sepet Vitrini',
@@ -361,7 +367,7 @@ export function parsePromptIntent(
     language = 'JavaScript';
   } else if (
     /\b(api|express|endpoint|sunucu|backend|sınıf|sinif|algoritma|fonksiyon|modül|modul|csv.*json|json.*csv|hash|scrypt|pbkdf2|lru|heap|state\s*machine|durum makinesi|binary\s*search|matris|vektör|graf|bfs|dfs|cli)\b/i.test(q) &&
-    !/\b(html|web|site|sayfa|arayüz|arayuz|uygulama|panel)\b/i.test(q)
+    !/\b(html|web|site|sayfa|arayüz|arayuz|uygulama|panel|görselleştir|gorsellestir|interaktif|etkileşim|etkilesim|ızgara|izgara|osiloskop|spektrum|dalga|fourier|portföy|portfoy|simülatör|simulator|simülasyon|simulasyon)\b/i.test(q)
   ) {
     language = 'JavaScript';
   } else {
@@ -384,14 +390,17 @@ export function parsePromptIntent(
     else if (/şifre\s*üret|sifre\s*uret|parola\s*üret|uuid\s*üret|rastgele\s*(şifre|parola|kod)/i.test(q)) archetype = 'generator-app';
     else if (/markdown|md\s*önizle|md\s*editör/i.test(q)) archetype = 'markdown-studio';
     else if (/renk\s*palet|kontrast|wcag|hex.*rgb/i.test(q)) archetype = 'color-studio';
+    else if (/a\*|dijkstra|yol\s*bul|pathfind|labirent|algoritma\s*görsel|algoritma\s*gorsel/i.test(q)) archetype = 'pathfinder-lab';
+    else if (/portföy\s*(analiz|takip|panel|yönetim|yonetim|yatırım|yatirim)|portfoy\s*(analiz|takip|panel|yönetim|yonetim|yatırım|yatirim)|yatırım|yatirim|hisse|fon\s*analiz|risk\s*skor|bileşik\s*getiri|bilesik\s*getiri|finans\s*panel/i.test(q)) archetype = 'portfolio-lab';
+    else if (/fourier|sinüs|sinus|osiloskop|spektrum|harmonik|dalga\s*(girişim|girisim|lab|sim|analiz|sinyal)|sinyal\s*(lab|analiz|işleme|isleme)/i.test(q)) archetype = 'wave-signal-lab';
     else if (/grafik|chart|çubuk grafik|veri görselleştir|svg\s*grafik/i.test(q)) archetype = 'chart-studio';
     else if (/\b3d\b|\b3b\b|üç boyut|uc boyut|fizik\s*sim|yerçekimi|yercekimi|çarpışma|carpisma|yörünge\s*(sim|mod|motor)|yorunge\s*(sim|mod|motor)|parçacık\s*sim|parcacik\s*sim|sarkaç|sarkac|newton/i.test(q)) archetype = 'physics-3d-sim';
-    else if (/çizim|cizim|tuval|canvas|boyama|eskiz|whiteboard|tahta|kroki/i.test(q)) archetype = 'canvas-draw-app';
+    else if (/çizim|cizim|tuval|boyama|eskiz|whiteboard|tahta|kroki|fırça|firca|sketch/i.test(q)) archetype = 'canvas-draw-app';
     else if (/piyano|müzik|muzik|synth|nota\s*çal|metronom|ritim/i.test(q)) archetype = 'audio-synth-app';
     else if (/hafıza|hafiza|kart\s*eşleştir|memory\s*game/i.test(q)) archetype = 'memory-game-app';
     else if (/oyun|xox|tic.?tac.?toe|bulmaca/i.test(q)) archetype = 'game-app';
     else if (/e-ticaret|eticaret|mağaza|magaza|dükkan|dukkan|vitrin|katalog|online\s*(satış|satis|sipariş|siparis)|sepetli/i.test(q)) archetype = 'storefront-app';
-    else if (/landing|tanıtım|tanitim|portföy|portfoy|ajans|kurumsal\s*site|web\s*sitesi|rezervasyon\s*sitesi/i.test(q)) archetype = 'landing-app';
+    else if (/landing|tanıtım|tanitim|portföy\s*(sitesi|sayfası|tanıtım|tasarım)|portfoy\s*(sitesi|sayfası|tanıtım|tasarım)|ajans|kurumsal\s*site|web\s*sitesi|rezervasyon\s*sitesi/i.test(q)) archetype = 'landing-app';
     else if (/kanban|pano|sütun|sutun/i.test(q)) archetype = 'kanban-app';
     else if (/quiz|sınav|sinav|bilgi test|çoktan seçmeli|soru cevap/i.test(q)) archetype = 'quiz-app';
     else if (/dönüştürücü|donusturucu|çevirici|cevirici|birim|sıcaklık|sicaklik|kur hesapla/i.test(q)) archetype = 'converter-app';
@@ -2600,6 +2609,18 @@ export function buildCodeLocally(params: {
         code = buildPhysics3dSimHtml({ ...htmlOpts, rawPrompt: params.prompt });
         usageHint = '3B sahneyi sürükleyerek döndürün, tekerlekle yakınlaşın ve yerçekimi/esneklik/yörünge modlarını canlı değiştirin.';
         break;
+      case 'pathfinder-lab':
+        code = buildPathfinderLabHtml({ ...htmlOpts, rawPrompt: params.prompt });
+        usageHint = 'Izgara üzerinde engel çizin, A* (Manhattan), Dijkstra veya BFS seçip animasyon hızıyla canlı karşılaştırın.';
+        break;
+      case 'portfolio-lab':
+        code = buildPortfolioLabHtml({ ...htmlOpts, rawPrompt: params.prompt });
+        usageHint = 'Varlık ekleyip silin; kategori dağılım grafiğini, bileşik getiri eğrisini, çeşitlendirme/risk skorunu ve CSV dışa aktarımını kullanın.';
+        break;
+      case 'wave-signal-lab':
+        code = buildWaveSignalLabHtml({ ...htmlOpts, rawPrompt: params.prompt });
+        usageHint = 'Harmonik frekans ve genlik sürgülerini değiştirerek zaman alanı osiloskobunu ve canlı DFT spektrumunu inceleyin.';
+        break;
       case 'canvas-draw-app':
         code = buildCanvasDrawAppHtml(htmlOpts);
         usageHint = 'Tuval üzerinde fırça, şekil ve renklerle çizip PNG olarak indirebilirsiniz.';
@@ -2684,18 +2705,19 @@ export function buildCodeLocally(params: {
   };
   const baseName = toSafeIdentifier(intent.title, 'uygulama').slice(0, 28);
 
+  const archPlan = buildLocalArchitecturePlan(intent);
+
   const steps = [
-    `Hedef dil belirlendi: ${intent.language}`,
-    `Mimari şablon seçildi: ${intent.archetype}`,
+    `[Baş Mimar] Hedef dil ve arketip seçildi: ${intent.language} / ${intent.archetype}`,
     intent.entities.length > 0
-      ? `Sözlü komuttan ${intent.entities.length} alan çıkarıldı: ${intent.entities.join(', ')}`
-      : 'Uygun varsayılan veri modeli tanımlandı.',
+      ? `[Veri Modeli] Komuttan ${intent.entities.length} alan çıkarıldı: ${intent.entities.join(', ')}`
+      : '[Veri Modeli] Alana özgü varsayılan durum yapısı tanımlandı.',
     intent.extractedNumbers.length > 0
-      ? `Sayısal kurallar koda işlendi: ${intent.extractedNumbers.join(' · ')}`
-      : 'Güvenli varsayılan sınır değerleri uygulandı.',
+      ? `[İş Kuralları] Sayısal parametreler koda işlendi: ${intent.extractedNumbers.join(' · ')}`
+      : '[İş Kuralları] Güvenli sınır değerleri ve varsayılan eşikler atandı.',
     intent.features.size > 0
-      ? `Özellikler eklendi: ${[...intent.features].join(', ')}`
-      : 'Temel CRUD / işlem akışı kuruldu.',
+      ? `[Mühendis] İstenen özellikler sentezlendi: ${[...intent.features].join(', ')}`
+      : '[Mühendis] Etkileşimli temel işlem akışı ve güvenlik katmanı kuruldu.',
   ];
 
   return {
@@ -2711,11 +2733,153 @@ export function buildCodeLocally(params: {
       extractedEntities: intent.entities,
       extractedNumbers: intent.extractedNumbers,
       steps,
-      summary: `${intent.title} (${intent.language}) harici API kullanmadan yerel inşa motoruyla oluşturuldu.`,
+      summary: `${intent.title} (${intent.language}) harici API kullanmadan yerel çoklu ajan mimarisiyle oluşturuldu.`,
+      architecture: archPlan.architecture,
+      edgeCases: archPlan.edgeCases,
+      verificationChecklist: archPlan.verificationChecklist,
     },
     usageHint,
     limitations: [
-      'Yerel İnşa Motoru (sıfır API): deterministik Türkçe doğal dil çözümleme ve güvenli şablon birleştirme kullanır; tamamen özgün/çok dosyalı büyük mimariler için isteğe bağlı Hibrit (Gemini) modu seçilebilir.',
+      'API’siz Yerel Çoklu Ajan Motoru: deterministik Baş Mimar planlaması, çevrimdışı güvenli kod sentezi, canlı akış ve A1–A7 doğrulama/onarım hattıyla çalışır. Tamamen serbest mimariler için isteğe bağlı Hibrit modu da kullanılabilir.',
     ],
   };
 }
+
+function buildLocalArchitecturePlan(intent: ParsedIntent): {
+  architecture: string;
+  edgeCases: string[];
+  verificationChecklist: string[];
+} {
+  const byArchetype: Record<
+    string,
+    { architecture: string; edgeCases: string[]; verificationChecklist: string[] }
+  > = {
+    'pathfinder-lab': {
+      architecture:
+        '40×20 hücreli ızgara modeli tek durum dizisinde tutulur; A* (Manhattan sezgisi), Dijkstra ve BFS çözücüleri öncelik sıralı kuyrukla ayrık fonksiyonlar olarak çalışır ve HTML5 Canvas üzerinde adım adım animasyonlanır.',
+      edgeCases: [
+        'Başlangıç ve bitiş düğümlerinin üstüne duvar çizilmesi engellenir.',
+        'Ulaşılamaz hedef durumunda sonsuz döngü oluşmadan "Yol Bulunamadı" durumu bildirilir.',
+        'Tüm metrik güncellemeleri textContent ile yapılır; innerHTML kullanılmaz.',
+      ],
+      verificationChecklist: [
+        'A*, Dijkstra ve BFS aynı ızgarada doğru sonuç üretmeli.',
+        'Engel çizme/silme ve deterministik rastgele labirent çalışmalı.',
+        'A1–A7 statik analizinden sıfır bulguyla geçmeli.',
+      ],
+    },
+    'portfolio-lab': {
+      architecture:
+        'Varlık portföyü try/catch korumalı localStorage içinde saklanır; kategori ağırlıkları ve bileşik getiri eğrisi saf SVG bileşenleriyle yeniden çizilir. Herfindahl yoğunlaşma endeksiyle 0–100 çeşitlendirme ve risk skoru anlık hesaplanır.',
+      edgeCases: [
+        'CSV dışa aktarımda formül enjeksiyonunu önlemek için hücreler güvenli kaçışla yazılır.',
+        'Boş portföy ve sıfır/negatif tutar girdilerinde güvenli sınır kontrolleri devreye girer.',
+        'Birim fiyat ve getiri hesaplamalarında NaN/Infinity koruması uygulanır.',
+      ],
+      verificationChecklist: [
+        'Varlık ekleme, silme ve kategori SVG dağılımı anlık güncellenmeli.',
+        'Bileşik getiri projeksiyonu ve risk skoru doğru değişmeli.',
+        'A1–A7 güvenlik/kalite denetiminden sıfır bulguyla geçmeli.',
+      ],
+    },
+    'wave-signal-lab': {
+      architecture:
+        'Üç bağımsız harmonik sinüs bileşeni tek zaman-örneği dizisinde toplanır; zaman alanı osiloskobu ve ayrık Fourier dönüşümü (DFT) frekans spektrumu çift HTML5 Canvas üzerinde gerçek zamanlı olarak çizilir.',
+      edgeCases: [
+        'Aşırı genlik veya frekans değerleri sürgü sınırlarıyla dengelenir ve tepe kırpması izlenir.',
+        'Duraklatma/oynatma ve hazır dalga biçimleri (kare, testere, vuruş) güvenli durum geçişi kullanır.',
+        'Döngü derinlikleri düşük tutulur ve harici kütüphane kullanılmaz.',
+      ],
+      verificationChecklist: [
+        'Harmonik sürgüler hem dalga formunu hem DFT spektrumunu anlık değiştirmeli.',
+        'RMS, tepe genlik ve baskın frekans göstergeleri tutarlı hesaplanmalı.',
+        'A1–A7 statik analizinden sıfır bulguyla geçmeli.',
+      ],
+    },
+    'physics-3d-sim': {
+      architecture:
+        '3B parçacık durumu vektörel konum/hız dizilerinde yönetilir; perspektif izdüşümü, kamera döndürme/yakınlaştırma ve çarpışma çözümü yardımcı fonksiyonlara bölünerek HTML5 Canvas üzerinde requestAnimationFrame ile akıtılır.',
+      edgeCases: [
+        'Sıfır mesafeli çarpışmada bölme hatasını önlemek için minimum mesafe eşiği korunur.',
+        'Kare süresi (dt) üst sınırı ile sekme değişiminde fizik patlaması engellenir.',
+        'Sürükle/tekerlek olayları sınırlı kamera açı aralığı kullanır.',
+      ],
+      verificationChecklist: [
+        'Yerçekimi, esneklik ve yörünge modları sahneyi canlı etkilemeli.',
+        'Çarpışma çözümü ve enerji dengesi kararlı çalışmalı.',
+        'A1–A7 statik analizinden sıfır bulguyla geçmeli.',
+      ],
+    },
+    'universal-web-tool': {
+      architecture:
+        'Kullanıcı isteğindeki parametreler ve alanlar etkileşimli giriş denetimlerine dönüştürülür; hesaplama/modelleme motoru ile SVG grafik çıktısı tek yönlü durum akışıyla ayrıştırılır.',
+      edgeCases: [
+        'Sayısal girişler parse/sınır kontrolünden geçirilir ve geçersiz girdide güvenli mesaj verilir.',
+        'DOM güncellemeleri yalnızca güvenli textContent ve SVG/DOM API çağrılarıyla yapılır.',
+        'Mobil ve masaüstü ekranlarda okunabilir esnek grid düzeni kullanılır.',
+      ],
+      verificationChecklist: [
+        'Parametre değişimleri sonuç kartlarını ve SVG grafiği anlık güncellemeli.',
+        'Sıfırlama/dışa aktarma kontrolleri çalışmalı.',
+        'A1–A7 statik analizinden sıfır bulguyla geçmeli.',
+      ],
+    },
+  };
+
+  if (byArchetype[intent.archetype]) {
+    return byArchetype[intent.archetype];
+  }
+
+  if (intent.language === 'SQL') {
+    return {
+      architecture:
+        'İlişkisel şema PRIMARY KEY, FOREIGN KEY, NOT NULL ve CHECK kısıtlarıyla normalize edilir; sık sorgulanan sütunlara indeksler, örnek INSERT satırları ve parametreli sorgular eklenir.',
+      edgeCases: [
+        'String birleştirme yerine parametreli sorgu yer tutucuları ($1, $2) kullanılır.',
+        'GROUP BY kurallarına tam uyum ve sıfıra bölme koruması sağlanır.',
+        'Negatif tutar/miktar gibi mantıksız kayıtlar CHECK kısıtıyla engellenir.',
+      ],
+      verificationChecklist: [
+        'DDL ifadeleri eksiksiz ve sözdizimi hatasız olmalı.',
+        'Yabancı anahtar ilişkileri ve indeksler doğru tanımlanmalı.',
+        'A1–A7 SQL denetiminden temiz geçmeli.',
+      ],
+    };
+  }
+
+  if (intent.language !== 'HTML') {
+    const entityNote = intent.entities.length > 0 ? ` (${intent.entities.join(', ')})` : '';
+    return {
+      architecture: `${intent.language} modülü "${intent.archetype}" mimarisinde saf ve test edilebilir fonksiyonlara bölünür${entityNote}; dosya sonunda izole sandbox çalıştırmasında anlık çıktı üreten örnek çağrılar yer alır.`,
+      edgeCases: [
+        'Boş/geçersiz girdiler erken çıkış (guard clause) ve açık hata mesajlarıyla korunur.',
+        'eval/exec/os.system/md5/sha1 ve boş catch blokları kesinlikle kullanılmaz.',
+        'Derin iç içe döngüler yerine Map/Set veya yardımcı fonksiyonlar tercih edilir.',
+      ],
+      verificationChecklist: [
+        `${intent.language} sözdizimi ve tip kontrolünden hatasız geçmeli.`,
+        'İzole sandbox çalıştırmasında beklenen örnek çıktıyı üretmeli.',
+        'A1–A7 güvenlik/kalite denetiminden sıfır kritik bulguyla geçmeli.',
+      ],
+    };
+  }
+
+  const featureSummary =
+    intent.features.size > 0
+      ? ` Etkin özellikler: ${[...intent.features].slice(0, 6).join(', ')}.`
+      : '';
+  return {
+    architecture: `Tek dosyalık çevrimdışı HTML5/CSS/JS uygulaması "${intent.archetype}" düzeninde kurulur; durum yönetimi, doğrulama mantığı ve DOM çizimi ayrı fonksiyonlarda tutulur.${featureSummary}`,
+    edgeCases: [
+      'XSS riskini önlemek için innerHTML/outerHTML/document.write kullanılmaz.',
+      'Boş kayıt, geçersiz sayı ve hatalı formatlar kullanıcı dostu uyarılarla yakalanır.',
+      'localStorage erişimi try/catch ile korunur; harici CDN veya ağ çağrısı yapılmaz.',
+    ],
+    verificationChecklist: [
+      'Tüm düğmeler, filtreler ve giriş kontrolleri canlı önizlemede çalışmalı.',
+      'Masaüstü ve dar ekran düzeninde taşma olmamalı.',
+      'A1–A7 doğrulama hattından sıfır kritik bulguyla geçmeli.',
+    ],
+  };
+}
+

@@ -1671,3 +1671,59 @@ test('45. Genel amaçlı çoklu ajan motoru (universalBuilder) kod çitlerini te
   }
 });
 
+test('46. API’siz yerel çoklu ajan motoru A*, Portföy ve Fourier laboratuvarlarını doğru yönlendirir, mimari plan + canlı düşünce akışı üretir ve sıfır A1 bulgusu verir', async () => {
+  const cases = [
+    {
+      prompt: 'İnteraktif A* ve Dijkstra yol bulma algoritma görselleştiricisi yap; ızgara üzerinde duvar çizilebilsin',
+      expectedArchetype: 'pathfinder-lab',
+    },
+    {
+      prompt: 'Kişisel yatırım portföyü analiz paneli yap; varlık dağılımı, bileşik getiri eğrisi ve risk skoru olsun',
+      expectedArchetype: 'portfolio-lab',
+    },
+    {
+      prompt: 'Fourier / sinüs dalga girişim ve spektrum laboratuvarı yap; harmonik sürgüler ve canlı canvas osiloskop olsun',
+      expectedArchetype: 'wave-signal-lab',
+    },
+  ];
+
+  for (const c of cases) {
+    const built = buildCodeLocally({ prompt: c.prompt, targetLanguage: 'auto' });
+    assert.equal(built.language, 'HTML', `Yanlış dil: ${c.prompt}`);
+    assert.equal(built.plan.archetype, c.expectedArchetype, `Yanlış arketip: ${c.prompt}`);
+    assert.ok(built.plan.architecture && built.plan.architecture.length > 40, `Eksik mimari plan: ${c.expectedArchetype}`);
+    assert.ok(Array.isArray(built.plan.edgeCases) && built.plan.edgeCases.length >= 2, `Eksik sınır durum: ${c.expectedArchetype}`);
+    assert.ok(
+      Array.isArray(built.plan.verificationChecklist) && built.plan.verificationChecklist.length >= 2,
+      `Eksik doğrulama listesi: ${c.expectedArchetype}`
+    );
+
+    const a1 = await runA1StaticDiscovery(built.code, 'HTML');
+    assert.equal(a1.metrics.hasSyntaxError, false, `Sözdizimi hatası (${c.expectedArchetype})`);
+    assert.equal(
+      a1.findings.length,
+      0,
+      `A1 bulgusu bulundu (${c.expectedArchetype}): ${a1.findings.map((f) => `${f.ruleId}@${f.line}`).join(', ')}`
+    );
+  }
+
+  const emitted: BuildStreamEvent[] = [];
+  const res = await runUniversalStreamingBuild({
+    request: {
+      prompt: 'İnteraktif A* ve Dijkstra yol bulma görselleştiricisi yap',
+      targetLanguage: 'auto',
+      engineMode: 'local',
+      verifyWithPipeline: true,
+      storeData: false,
+    },
+    emit: (ev) => emitted.push(ev),
+    shouldAbort: () => false,
+  });
+
+  assert.equal(res.engineUsed, 'local');
+  assert.equal(res.plan.archetype, 'pathfinder-lab');
+  assert.ok(emitted.some((e) => e.type === 'agent_thought' && e.phase === 'architect'), 'Yerel mimar düşünce akışı eksik');
+  assert.ok(emitted.some((e) => e.type === 'agent_thought' && e.phase === 'coder'), 'Yerel mühendis düşünce akışı eksik');
+  assert.equal(res.verificationReport?.verdict, 'verified_clean');
+});
+

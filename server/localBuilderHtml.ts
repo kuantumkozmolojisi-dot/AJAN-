@@ -3754,4 +3754,872 @@ requestAnimationFrame(loop);`;
   return wrapHtml(opts.title, isDark, body, script);
 }
 
+export function buildPathfinderLabHtml(opts: HtmlBuildOptions & { rawPrompt?: string }): string {
+  const isDark = opts.darkTheme !== false;
+  const body = `    <div class="card">
+      <div class="row" style="justify-content:space-between; align-items:flex-start; margin-bottom:12px">
+        <div>
+          <h1>${escapeHtml(opts.title)}</h1>
+          <p class="sub">Izgarada sürükleyerek engel çizin; A*, Dijkstra ve BFS algoritmalarının en kısa yolu nasıl keşfettiğini adım adım izleyin.</p>
+        </div>
+        <div class="row">
+          <select id="algoSelect" style="width:155px">
+            <option value="astar">A* (Manhattan)</option>
+            <option value="dijkstra">Dijkstra</option>
+            <option value="bfs">BFS (Genişlik Öncelikli)</option>
+          </select>
+          <select id="brushMode" style="width:140px">
+            <option value="wall">Araç: Engel Çiz</option>
+            <option value="erase">Araç: Sil</option>
+            <option value="start">Araç: Başlangıç</option>
+            <option value="end">Araç: Hedef</option>
+          </select>
+          <button id="runBtn" type="button">Çalıştır</button>
+          <button id="mazeBtn" type="button" class="ghost">Engel Üret</button>
+          <button id="clearPathBtn" type="button" class="ghost">Yolu Temizle</button>
+          <button id="resetGridBtn" type="button" class="ghost">Izgarayı Sıfırla</button>
+        </div>
+      </div>
+
+      <div style="border-radius:12px; overflow:hidden; border:1px solid var(--border); background:#0f172a">
+        <canvas id="gridCanvas" width="880" height="440" style="width:100%; height:auto; display:block; cursor:crosshair; touch-action:none"></canvas>
+      </div>
+
+      <div class="row" style="justify-content:space-between; margin-top:12px; flex-wrap:wrap">
+        <div class="row meta" style="gap:14px">
+          <span>■ Başlangıç (Yeşil)</span>
+          <span>■ Hedef (Turuncu)</span>
+          <span>■ Engel (Koyu)</span>
+          <span>■ Ziyaret Edilen (Mavi)</span>
+          <span>■ En Kısa Yol (Sarı)</span>
+        </div>
+        <div class="row" style="min-width:220px">
+          <label class="meta" style="white-space:nowrap">Hız: <span id="speedLabel">4</span> adım/kare</label>
+          <input id="speedRange" type="range" min="1" max="16" step="1" value="4" style="width:120px" />
+        </div>
+      </div>
+
+      <div class="stats" style="margin-top:14px; margin-bottom:0">
+        <div class="stat"><div class="stat-label">Durum</div><div id="stStatus" class="stat-val" style="font-size:15px">Hazır</div></div>
+        <div class="stat"><div class="stat-label">Ziyaret Edilen</div><div id="stVisited" class="stat-val">0</div></div>
+        <div class="stat"><div class="stat-label">Yol Uzunluğu</div><div id="stPathLen" class="stat-val">0</div></div>
+        <div class="stat"><div class="stat-label">Algoritma Süresi</div><div id="stTime" class="stat-val">0.0 ms</div></div>
+      </div>
+    </div>`;
+
+  const script = `const canvas = document.getElementById("gridCanvas");
+const ctx = canvas.getContext("2d");
+const COLS = 40;
+const ROWS = 20;
+const CELL = 22;
+
+let startCell = { r: 10, c: 5 };
+let endCell = { r: 10, c: 34 };
+let walls = new Set();
+let visitedOrder = [];
+let visitedShown = new Set();
+let pathOrder = [];
+let pathShown = new Set();
+let animFrameId = 0;
+let animPhase = "idle";
+let animIndex = 0;
+let speed = 4;
+let isDrawing = false;
+let randSeed = 918273;
+
+function nextRand() {
+  randSeed = (randSeed * 1664525 + 1013904223) >>> 0;
+  return randSeed / 4294967296;
+}
+
+function keyOf(r, c) {
+  return r + "," + c;
+}
+
+function parseKey(k) {
+  const parts = k.split(",");
+  return { r: Number(parts[0]), c: Number(parts[1]) };
+}
+
+function inBounds(r, c) {
+  return r >= 0 && r < ROWS && c >= 0 && c < COLS;
+}
+
+function setStatus(text) {
+  document.getElementById("stStatus").textContent = text;
+}
+
+function clearSearchVisuals() {
+  if (animFrameId) {
+    cancelAnimationFrame(animFrameId);
+    animFrameId = 0;
+  }
+  animPhase = "idle";
+  animIndex = 0;
+  visitedOrder = [];
+  visitedShown.clear();
+  pathOrder = [];
+  pathShown.clear();
+  document.getElementById("stVisited").textContent = "0";
+  document.getElementById("stPathLen").textContent = "0";
+  document.getElementById("stTime").textContent = "0.0 ms";
+  setStatus("Hazır");
+  drawGrid();
+}
+
+function drawCell(r, c, color) {
+  ctx.fillStyle = color;
+  ctx.fillRect(c * CELL + 1, r * CELL + 1, CELL - 2, CELL - 2);
+}
+
+function drawGrid() {
+  ctx.fillStyle = "#0b1220";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const k = keyOf(r, c);
+      let fill = "#1e293b";
+      if (walls.has(k)) fill = "#020617";
+      else if (pathShown.has(k)) fill = "#facc15";
+      else if (visitedShown.has(k)) fill = "#2563eb";
+      drawCell(r, c, fill);
+    }
+  }
+  drawCell(startCell.r, startCell.c, "#22c55e");
+  drawCell(endCell.r, endCell.c, "#f97316");
+}
+
+function manhattan(r1, c1, r2, c2) {
+  return Math.abs(r1 - r2) + Math.abs(c1 - c2);
+}
+
+function getNeighbors(r, c) {
+  const dirs = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+  const out = [];
+  for (const d of dirs) {
+    const nr = r + d[0];
+    const nc = c + d[1];
+    if (inBounds(nr, nc) && !walls.has(keyOf(nr, nc))) {
+      out.push({ r: nr, c: nc });
+    }
+  }
+  return out;
+}
+
+function reconstructPath(prevMap, goalKey) {
+  const result = [];
+  let cur = goalKey;
+  while (cur && prevMap.has(cur)) {
+    result.push(cur);
+    cur = prevMap.get(cur);
+  }
+  result.reverse();
+  return result;
+}
+
+function pickBestIndex(openList, scoreMap) {
+  let bestIdx = 0;
+  let bestScore = scoreMap.get(openList[0]) ?? Infinity;
+  for (let i = 1; i < openList.length; i++) {
+    const sc = scoreMap.get(openList[i]) ?? Infinity;
+    if (sc < bestScore) {
+      bestScore = sc;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+function runSearch(algo) {
+  const t0 = performance.now();
+  const sKey = keyOf(startCell.r, startCell.c);
+  const eKey = keyOf(endCell.r, endCell.c);
+  const openList = [sKey];
+  const closed = new Set();
+  const prevMap = new Map();
+  const gScore = new Map([[sKey, 0]]);
+  const fScore = new Map([[sKey, manhattan(startCell.r, startCell.c, endCell.r, endCell.c)]]);
+  const visited = [];
+  let found = false;
+
+  while (openList.length > 0) {
+    const pickIdx = algo === "bfs" ? 0 : pickBestIndex(openList, algo === "astar" ? fScore : gScore);
+    const curKey = openList.splice(pickIdx, 1)[0];
+    if (closed.has(curKey)) continue;
+    closed.add(curKey);
+    visited.push(curKey);
+    if (curKey === eKey) {
+      found = true;
+      break;
+    }
+    const cur = parseKey(curKey);
+    const curG = gScore.get(curKey) ?? Infinity;
+    const neighbors = getNeighbors(cur.r, cur.c);
+    for (const nb of neighbors) {
+      const nbKey = keyOf(nb.r, nb.c);
+      if (closed.has(nbKey)) continue;
+      const nextG = curG + 1;
+      if (nextG < (gScore.get(nbKey) ?? Infinity)) {
+        prevMap.set(nbKey, curKey);
+        gScore.set(nbKey, nextG);
+        fScore.set(nbKey, nextG + manhattan(nb.r, nb.c, endCell.r, endCell.c));
+        openList.push(nbKey);
+      }
+    }
+  }
+
+  const elapsed = performance.now() - t0;
+  return {
+    visited,
+    path: found ? reconstructPath(prevMap, eKey) : [],
+    found,
+    elapsed
+  };
+}
+
+function stepAnimation() {
+  if (animPhase === "visiting") {
+    for (let i = 0; i < speed && animIndex < visitedOrder.length; i++) {
+      visitedShown.add(visitedOrder[animIndex]);
+      animIndex += 1;
+    }
+    document.getElementById("stVisited").textContent = String(visitedShown.size);
+    if (animIndex >= visitedOrder.length) {
+      animPhase = pathOrder.length > 0 ? "path" : "done";
+      animIndex = 0;
+    }
+    drawGrid();
+    animFrameId = requestAnimationFrame(stepAnimation);
+    return;
+  }
+
+  if (animPhase === "path") {
+    if (animIndex < pathOrder.length) {
+      pathShown.add(pathOrder[animIndex]);
+      animIndex += 1;
+      document.getElementById("stPathLen").textContent = String(pathShown.size);
+      drawGrid();
+      animFrameId = requestAnimationFrame(stepAnimation);
+      return;
+    }
+    animPhase = "done";
+  }
+
+  setStatus(pathOrder.length > 0 ? "Yol Bulundu" : "Yol Yok");
+  animFrameId = 0;
+}
+
+function generateWalls() {
+  clearSearchVisuals();
+  walls.clear();
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const k = keyOf(r, c);
+      if (k === keyOf(startCell.r, startCell.c) || k === keyOf(endCell.r, endCell.c)) continue;
+      if (nextRand() < 0.27) walls.add(k);
+    }
+  }
+  drawGrid();
+}
+
+function applyPointer(ev) {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = canvas.width / Math.max(1, rect.width);
+  const scaleY = canvas.height / Math.max(1, rect.height);
+  const c = Math.floor(((ev.clientX - rect.left) * scaleX) / CELL);
+  const r = Math.floor(((ev.clientY - rect.top) * scaleY) / CELL);
+  if (!inBounds(r, c)) return;
+  const k = keyOf(r, c);
+  const mode = document.getElementById("brushMode").value;
+  if (mode === "wall" && k !== keyOf(startCell.r, startCell.c) && k !== keyOf(endCell.r, endCell.c)) {
+    walls.add(k);
+  } else if (mode === "erase") {
+    walls.delete(k);
+  } else if (mode === "start" && !walls.has(k) && k !== keyOf(endCell.r, endCell.c)) {
+    startCell = { r, c };
+  } else if (mode === "end" && !walls.has(k) && k !== keyOf(startCell.r, startCell.c)) {
+    endCell = { r, c };
+  }
+  drawGrid();
+}
+
+canvas.addEventListener("pointerdown", (ev) => {
+  isDrawing = true;
+  applyPointer(ev);
+});
+window.addEventListener("pointermove", (ev) => {
+  if (isDrawing) applyPointer(ev);
+});
+window.addEventListener("pointerup", () => {
+  isDrawing = false;
+});
+
+document.getElementById("speedRange").addEventListener("input", (e) => {
+  speed = Number(e.target.value);
+  document.getElementById("speedLabel").textContent = String(speed);
+});
+document.getElementById("runBtn").addEventListener("click", () => {
+  clearSearchVisuals();
+  const algo = document.getElementById("algoSelect").value;
+  const res = runSearch(algo);
+  visitedOrder = res.visited;
+  pathOrder = res.path;
+  document.getElementById("stTime").textContent = res.elapsed.toFixed(2) + " ms";
+  setStatus("Aranıyor...");
+  animPhase = "visiting";
+  animIndex = 0;
+  animFrameId = requestAnimationFrame(stepAnimation);
+});
+document.getElementById("mazeBtn").addEventListener("click", generateWalls);
+document.getElementById("clearPathBtn").addEventListener("click", clearSearchVisuals);
+document.getElementById("resetGridBtn").addEventListener("click", () => {
+  walls.clear();
+  startCell = { r: 10, c: 5 };
+  endCell = { r: 10, c: 34 };
+  clearSearchVisuals();
+});
+
+for (let r = 4; r <= 15; r++) {
+  if (r !== 10) walls.add(keyOf(r, 15));
+  if (r !== 6) walls.add(keyOf(r, 25));
+}
+drawGrid();`;
+
+  return wrapHtml(opts.title, isDark, body, script);
+}
+
+export function buildPortfolioLabHtml(opts: HtmlBuildOptions & { rawPrompt?: string }): string {
+  const isDark = opts.darkTheme !== false;
+  const body = `    <div class="card">
+      <div class="row" style="justify-content:space-between; align-items:flex-start; margin-bottom:12px">
+        <div>
+          <h1>${escapeHtml(opts.title)}</h1>
+          <p class="sub">Varlık dağılımı, ağırlıklı beklenen getiri, çeşitlendirme/risk skoru ve bileşik büyüme projeksiyonu.</p>
+        </div>
+        <div class="row">
+          <button id="exportCsvBtn" type="button" class="ghost">CSV İndir</button>
+          <button id="resetDemoBtn" type="button" class="ghost">Varsayılana Dön</button>
+        </div>
+      </div>
+
+      <div class="stats">
+        <div class="stat"><div class="stat-label">Toplam Portföy</div><div id="kpiTotal" class="stat-val">0 TL</div></div>
+        <div class="stat"><div class="stat-label">Yıllık Beklenen Getiri</div><div id="kpiReturn" class="stat-val">%0.0</div></div>
+        <div class="stat"><div class="stat-label">Risk / Volatilite Skoru</div><div id="kpiRisk" class="stat-val">0 / 100</div></div>
+        <div class="stat"><div class="stat-label">Projeksiyon Sonu</div><div id="kpiProj" class="stat-val">0 TL</div></div>
+      </div>
+
+      <div class="grid" style="margin-bottom:14px">
+        <div style="border:1px solid var(--border); border-radius:10px; padding:12px">
+          <div class="meta" style="margin-bottom:6px; font-weight:600">Kategori Dağılımı</div>
+          <svg id="allocSvg" viewBox="0 0 380 175" style="width:100%; height:auto; display:block"></svg>
+        </div>
+        <div style="border:1px solid var(--border); border-radius:10px; padding:12px">
+          <div class="row" style="justify-content:space-between; margin-bottom:6px">
+            <span class="meta" style="font-weight:600">Bileşik Büyüme Projeksiyonu</span>
+            <span class="meta"><span id="projYearsLabel">10</span> yıl · +<span id="projContribLabel">5000</span> TL/ay</span>
+          </div>
+          <svg id="growthSvg" viewBox="0 0 380 140" style="width:100%; height:auto; display:block"></svg>
+          <div class="row" style="margin-top:6px; gap:10px">
+            <input id="yearsRange" type="range" min="1" max="20" step="1" value="10" style="flex:1" />
+            <input id="contribRange" type="range" min="0" max="50000" step="1000" value="5000" style="flex:1" />
+          </div>
+        </div>
+      </div>
+
+      <form id="assetForm" class="row" style="flex-wrap:wrap; margin-bottom:12px">
+        <input id="aName" placeholder="Varlık adı (ör. BIST 30 ETF)" required style="flex:2; min-width:160px" />
+        <select id="aCat" style="flex:1; min-width:120px">
+          <option value="Hisse">Hisse</option>
+          <option value="ETF">ETF</option>
+          <option value="Altın">Altın</option>
+          <option value="Tahvil">Tahvil</option>
+          <option value="Nakit">Nakit</option>
+        </select>
+        <input id="aAmount" type="number" min="1" step="100" placeholder="Tutar (TL)" required style="flex:1; min-width:110px" />
+        <input id="aReturn" type="number" min="-50" max="200" step="0.5" placeholder="Getiri %" value="18" required style="flex:1; min-width:95px" />
+        <input id="aRisk" type="number" min="0" max="100" step="1" placeholder="Risk 0-100" value="45" required style="flex:1; min-width:95px" />
+        <button type="submit">Varlık Ekle</button>
+      </form>
+      <p id="formErr" class="meta" style="color:#ef4444; min-height:16px"></p>
+
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>Varlık</th>
+              <th>Kategori</th>
+              <th>Tutar (TL)</th>
+              <th>Pay</th>
+              <th>Getiri %</th>
+              <th>Risk</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="assetRows"></tbody>
+        </table>
+      </div>
+    </div>`;
+
+  const script = `const STORE_KEY = "portfoy_analiz_v1";
+const SVG_NS = "http://www.w3.org/2000/svg";
+const CAT_COLORS = {
+  "Hisse": "#3b82f6",
+  "ETF": "#10b981",
+  "Altın": "#f59e0b",
+  "Tahvil": "#8b5cf6",
+  "Nakit": "#64748b"
+};
+const DEFAULT_ASSETS = [
+  { id: "p1", name: "Küresel Teknoloji ETF", cat: "ETF", amount: 180000, ret: 22, risk: 58 },
+  { id: "p2", name: "Temettü Hisse Sepeti", cat: "Hisse", amount: 120000, ret: 19, risk: 62 },
+  { id: "p3", name: "Gram Altın Rezervi", cat: "Altın", amount: 85000, ret: 14, risk: 32 },
+  { id: "p4", name: "Kısa Vadeli Tahvil", cat: "Tahvil", amount: 65000, ret: 11, risk: 18 },
+  { id: "p5", name: "Acil Durum Nakit", cat: "Nakit", amount: 50000, ret: 5, risk: 4 }
+];
+
+let assets = loadAssets();
+let projYears = 10;
+let monthlyContrib = 5000;
+
+function loadAssets() {
+  try {
+    const raw = localStorage.getItem(STORE_KEY);
+    if (!raw) return DEFAULT_ASSETS.slice();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : DEFAULT_ASSETS.slice();
+  } catch (err) {
+    return DEFAULT_ASSETS.slice();
+  }
+}
+
+function saveAssets() {
+  try {
+    localStorage.setItem(STORE_KEY, JSON.stringify(assets));
+  } catch (err) {
+    document.getElementById("formErr").textContent = "Yerel depolama kullanılamıyor; değişiklikler geçici tutuluyor.";
+  }
+}
+
+function fmtTL(val) {
+  return Math.round(val).toLocaleString("tr-TR") + " TL";
+}
+
+function svgEl(tag, attrs) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const k of Object.keys(attrs)) {
+    el.setAttribute(k, String(attrs[k]));
+  }
+  return el;
+}
+
+function computeMetrics() {
+  let total = 0;
+  const catTotals = new Map();
+  for (const a of assets) {
+    total += a.amount;
+    catTotals.set(a.cat, (catTotals.get(a.cat) || 0) + a.amount);
+  }
+  if (total <= 0) {
+    return { total: 0, wReturn: 0, riskScore: 0, hhi: 1, catTotals };
+  }
+  let wReturn = 0;
+  let wRisk = 0;
+  let hhi = 0;
+  for (const a of assets) {
+    const w = a.amount / total;
+    wReturn += w * a.ret;
+    wRisk += w * a.risk;
+    hhi += w * w;
+  }
+  const riskScore = Math.min(100, Math.round(wRisk * 0.78 + hhi * 22));
+  return { total, wReturn, riskScore, hhi, catTotals };
+}
+
+function renderAllocChart(metrics) {
+  const svg = document.getElementById("allocSvg");
+  svg.replaceChildren();
+  const entries = [...metrics.catTotals.entries()].sort((a, b) => b[1] - a[1]);
+  if (entries.length === 0 || metrics.total <= 0) {
+    const empty = svgEl("text", { x: 16, y: 80, fill: "#94a3b8", "font-size": 12 });
+    empty.textContent = "Grafik için en az bir varlık ekleyin.";
+    svg.appendChild(empty);
+    return;
+  }
+  entries.forEach((entry, idx) => {
+    const cat = entry[0];
+    const amt = entry[1];
+    const share = amt / metrics.total;
+    const y = 14 + idx * 30;
+    const barW = Math.max(4, Math.round(share * 225));
+    const color = CAT_COLORS[cat] || "#3b82f6";
+
+    const lbl = svgEl("text", { x: 4, y: y + 14, fill: "currentColor", "font-size": 12 });
+    lbl.textContent = cat;
+    svg.appendChild(lbl);
+
+    svg.appendChild(svgEl("rect", { x: 74, y: y + 2, width: 225, height: 14, rx: 4, fill: "rgba(148,163,184,0.22)" }));
+    svg.appendChild(svgEl("rect", { x: 74, y: y + 2, width: barW, height: 14, rx: 4, fill: color }));
+
+    const pct = svgEl("text", { x: 308, y: y + 14, fill: "currentColor", "font-size": 11 });
+    pct.textContent = "%" + (share * 100).toFixed(1);
+    svg.appendChild(pct);
+  });
+}
+
+function renderGrowthChart(metrics) {
+  const svg = document.getElementById("growthSvg");
+  svg.replaceChildren();
+  const r = metrics.wReturn / 100;
+  const pts = [];
+  let bal = metrics.total;
+  pts.push(bal);
+  for (let y = 1; y <= projYears; y++) {
+    bal = bal * (1 + r) + monthlyContrib * 12;
+    pts.push(bal);
+  }
+  const finalBal = pts[pts.length - 1];
+  document.getElementById("kpiProj").textContent = fmtTL(finalBal);
+  document.getElementById("projYearsLabel").textContent = String(projYears);
+  document.getElementById("projContribLabel").textContent = monthlyContrib.toLocaleString("tr-TR");
+
+  const maxVal = Math.max(1, finalBal * 1.08);
+  const coords = pts.map((v, i) => {
+    const x = 14 + (i / Math.max(1, projYears)) * 352;
+    const y = 122 - (v / maxVal) * 102;
+    return x.toFixed(1) + "," + y.toFixed(1);
+  });
+
+  svg.appendChild(svgEl("line", { x1: 14, y1: 122, x2: 366, y2: 122, stroke: "rgba(148,163,184,0.35)", "stroke-width": 1 }));
+  svg.appendChild(svgEl("polyline", { fill: "none", stroke: "#10b981", "stroke-width": 2.5, points: coords.join(" ") }));
+
+  const lastX = 14 + 352;
+  const lastY = 122 - (finalBal / maxVal) * 102;
+  svg.appendChild(svgEl("circle", { cx: lastX, cy: lastY, r: 4, fill: "#10b981" }));
+
+  const tStart = svgEl("text", { x: 14, y: 136, fill: "#94a3b8", "font-size": 10 });
+  tStart.textContent = "Bugün";
+  svg.appendChild(tStart);
+  const tEnd = svgEl("text", { x: 325, y: 136, fill: "#94a3b8", "font-size": 10 });
+  tEnd.textContent = projYears + ". yıl";
+  svg.appendChild(tEnd);
+}
+
+function renderTable(metrics) {
+  const tbody = document.getElementById("assetRows");
+  tbody.replaceChildren();
+  for (const a of assets) {
+    const tr = document.createElement("tr");
+    const share = metrics.total > 0 ? ((a.amount / metrics.total) * 100).toFixed(1) : "0.0";
+    const cols = [a.name, a.cat, fmtTL(a.amount), "%" + share, "%" + a.ret.toFixed(1), String(a.risk)];
+    for (const val of cols) {
+      const td = document.createElement("td");
+      td.textContent = val;
+      tr.appendChild(td);
+    }
+    const tdAct = document.createElement("td");
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "ghost";
+    delBtn.textContent = "Sil";
+    delBtn.addEventListener("click", () => {
+      assets = assets.filter((item) => item.id !== a.id);
+      saveAssets();
+      renderAll();
+    });
+    tdAct.appendChild(delBtn);
+    tr.appendChild(tdAct);
+    tbody.appendChild(tr);
+  }
+}
+
+function renderAll() {
+  const metrics = computeMetrics();
+  document.getElementById("kpiTotal").textContent = fmtTL(metrics.total);
+  document.getElementById("kpiReturn").textContent = "%" + metrics.wReturn.toFixed(1);
+  document.getElementById("kpiRisk").textContent = metrics.riskScore + " / 100";
+  renderAllocChart(metrics);
+  renderGrowthChart(metrics);
+  renderTable(metrics);
+}
+
+function safeCsvCell(value) {
+  let s = String(value);
+  if (/^[=+\\-@]/.test(s)) s = "'" + s;
+  return '"' + s.replace(/"/g, '""') + '"';
+}
+
+document.getElementById("assetForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById("formErr");
+  errEl.textContent = "";
+  const name = document.getElementById("aName").value.trim();
+  const cat = document.getElementById("aCat").value;
+  const amount = Number(document.getElementById("aAmount").value);
+  const ret = Number(document.getElementById("aReturn").value);
+  const risk = Number(document.getElementById("aRisk").value);
+  if (!name || !Number.isFinite(amount) || amount <= 0) {
+    errEl.textContent = "Geçerli bir varlık adı ve pozitif tutar girin.";
+    return;
+  }
+  assets.push({ id: "p-" + Date.now(), name, cat, amount, ret, risk: Math.max(0, Math.min(100, risk)) });
+  saveAssets();
+  e.target.reset();
+  document.getElementById("aReturn").value = "18";
+  document.getElementById("aRisk").value = "45";
+  renderAll();
+});
+
+document.getElementById("yearsRange").addEventListener("input", (e) => {
+  projYears = Number(e.target.value);
+  renderGrowthChart(computeMetrics());
+});
+document.getElementById("contribRange").addEventListener("input", (e) => {
+  monthlyContrib = Number(e.target.value);
+  renderGrowthChart(computeMetrics());
+});
+document.getElementById("resetDemoBtn").addEventListener("click", () => {
+  assets = DEFAULT_ASSETS.slice();
+  saveAssets();
+  renderAll();
+});
+document.getElementById("exportCsvBtn").addEventListener("click", () => {
+  const header = ["Varlık", "Kategori", "TutarTL", "GetiriYuzde", "Risk"];
+  const rows = assets.map((a) => [a.name, a.cat, a.amount, a.ret, a.risk].map(safeCsvCell).join(","));
+  const csv = [header.join(","), ...rows].join("\\n");
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "portfoy_analizi.csv";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
+renderAll();`;
+
+  return wrapHtml(opts.title, isDark, body, script);
+}
+
+export function buildWaveSignalLabHtml(opts: HtmlBuildOptions & { rawPrompt?: string }): string {
+  const isDark = opts.darkTheme !== false;
+  const body = `    <div class="card">
+      <div class="row" style="justify-content:space-between; align-items:flex-start; margin-bottom:12px">
+        <div>
+          <h1>${escapeHtml(opts.title)}</h1>
+          <p class="sub">Üç harmonik sinüs bileşenini birleştirip anlık zaman alanı osiloskobunu ve gerçek DFT frekans spektrumunu inceleyin.</p>
+        </div>
+        <div class="row">
+          <select id="presetSelect" style="width:175px">
+            <option value="custom">Özel Girişim</option>
+            <option value="square">Kare Dalga Yaklaşımı</option>
+            <option value="saw">Testere Dişi Yaklaşımı</option>
+            <option value="beat">Vuru (Beat) Girişimi</option>
+          </select>
+          <button id="playBtn" type="button">Duraklat</button>
+        </div>
+      </div>
+
+      <div style="border-radius:12px; overflow:hidden; border:1px solid var(--border); background:#0b1220; margin-bottom:10px">
+        <canvas id="scopeCanvas" width="880" height="250" style="width:100%; height:auto; display:block"></canvas>
+      </div>
+      <div style="border-radius:12px; overflow:hidden; border:1px solid var(--border); background:#0b1220">
+        <canvas id="specCanvas" width="880" height="170" style="width:100%; height:auto; display:block"></canvas>
+      </div>
+
+      <div class="grid" style="margin-top:14px">
+        <div style="border:1px solid var(--border); border-radius:10px; padding:10px">
+          <div class="meta" style="font-weight:600; color:#38bdf8">1. Bileşen (Ana Harmonik)</div>
+          <label class="meta">Frekans: <span id="f1v">2</span> Hz</label>
+          <input id="f1" type="range" min="1" max="16" step="0.5" value="2" />
+          <label class="meta">Genlik: <span id="a1v">1.0</span></label>
+          <input id="a1" type="range" min="0" max="1.5" step="0.05" value="1" />
+        </div>
+        <div style="border:1px solid var(--border); border-radius:10px; padding:10px">
+          <div class="meta" style="font-weight:600; color:#f97316">2. Bileşen</div>
+          <label class="meta">Frekans: <span id="f2v">6</span> Hz</label>
+          <input id="f2" type="range" min="1" max="20" step="0.5" value="6" />
+          <label class="meta">Genlik: <span id="a2v">0.35</span></label>
+          <input id="a2" type="range" min="0" max="1.5" step="0.05" value="0.35" />
+        </div>
+        <div style="border:1px solid var(--border); border-radius:10px; padding:10px">
+          <div class="meta" style="font-weight:600; color:#a78bfa">3. Bileşen</div>
+          <label class="meta">Frekans: <span id="f3v">10</span> Hz</label>
+          <input id="f3" type="range" min="1" max="24" step="0.5" value="10" />
+          <label class="meta">Genlik: <span id="a3v">0.2</span></label>
+          <input id="a3" type="range" min="0" max="1.5" step="0.05" value="0.2" />
+        </div>
+      </div>
+
+      <div class="stats" style="margin-top:14px; margin-bottom:0">
+        <div class="stat"><div class="stat-label">RMS Genlik</div><div id="stRms" class="stat-val">0.00</div></div>
+        <div class="stat"><div class="stat-label">Tepe Değer</div><div id="stPeak" class="stat-val">0.00</div></div>
+        <div class="stat"><div class="stat-label">Baskın Frekans</div><div id="stDom" class="stat-val">0.0 Hz</div></div>
+        <div class="stat"><div class="stat-label">DFT Örnek Sayısı</div><div class="stat-val">128</div></div>
+      </div>
+    </div>`;
+
+  const script = `const scopeCanvas = document.getElementById("scopeCanvas");
+const scopeCtx = scopeCanvas.getContext("2d");
+const specCanvas = document.getElementById("specCanvas");
+const specCtx = specCanvas.getContext("2d");
+const SAMPLES = 128;
+
+const state = { f1: 2, a1: 1.0, f2: 6, a2: 0.35, f3: 10, a3: 0.2, phase: 0, playing: true };
+
+function syncLabels() {
+  document.getElementById("f1v").textContent = String(state.f1);
+  document.getElementById("a1v").textContent = state.a1.toFixed(2);
+  document.getElementById("f2v").textContent = String(state.f2);
+  document.getElementById("a2v").textContent = state.a2.toFixed(2);
+  document.getElementById("f3v").textContent = String(state.f3);
+  document.getElementById("a3v").textContent = state.a3.toFixed(2);
+}
+
+function sampleWave(t) {
+  const w1 = state.a1 * Math.sin(2 * Math.PI * state.f1 * t + state.phase);
+  const w2 = state.a2 * Math.sin(2 * Math.PI * state.f2 * t + state.phase * 1.15);
+  const w3 = state.a3 * Math.sin(2 * Math.PI * state.f3 * t + state.phase * 1.3);
+  return { w1, w2, w3, sum: w1 + w2 + w3 };
+}
+
+function computeDft(signal) {
+  const half = 28;
+  const mags = [];
+  for (let k = 1; k <= half; k++) {
+    let re = 0;
+    let im = 0;
+    for (let n = 0; n < signal.length; n++) {
+      const ang = (2 * Math.PI * k * n) / signal.length;
+      re += signal[n] * Math.cos(ang);
+      im -= signal[n] * Math.sin(ang);
+    }
+    mags.push({ freq: k, mag: (Math.hypot(re, im) * 2) / signal.length });
+  }
+  return mags;
+}
+
+function drawTrace(ctx, values, color, width, midY, scaleY) {
+  ctx.beginPath();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  for (let i = 0; i < values.length; i++) {
+    const x = (i / (values.length - 1)) * scopeCanvas.width;
+    const y = midY - values[i] * scaleY;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+}
+
+function renderFrame() {
+  const midY = scopeCanvas.height * 0.5;
+  const scaleY = 58;
+  scopeCtx.fillStyle = "#0b1220";
+  scopeCtx.fillRect(0, 0, scopeCanvas.width, scopeCanvas.height);
+
+  scopeCtx.strokeStyle = "rgba(148,163,184,0.18)";
+  scopeCtx.lineWidth = 1;
+  scopeCtx.beginPath();
+  scopeCtx.moveTo(0, midY);
+  scopeCtx.lineTo(scopeCanvas.width, midY);
+  scopeCtx.stroke();
+
+  const w1Arr = [];
+  const w2Arr = [];
+  const w3Arr = [];
+  const sumArr = [];
+  let sumSq = 0;
+  let peak = 0;
+
+  for (let i = 0; i < SAMPLES; i++) {
+    const t = i / SAMPLES;
+    const s = sampleWave(t);
+    w1Arr.push(s.w1);
+    w2Arr.push(s.w2);
+    w3Arr.push(s.w3);
+    sumArr.push(s.sum);
+    sumSq += s.sum * s.sum;
+    const absV = Math.abs(s.sum);
+    if (absV > peak) peak = absV;
+  }
+
+  drawTrace(scopeCtx, w1Arr, "rgba(56,189,248,0.45)", 1.3, midY, scaleY);
+  drawTrace(scopeCtx, w2Arr, "rgba(249,115,22,0.42)", 1.3, midY, scaleY);
+  drawTrace(scopeCtx, w3Arr, "rgba(167,139,250,0.42)", 1.3, midY, scaleY);
+  drawTrace(scopeCtx, sumArr, "#4ade80", 2.6, midY, scaleY);
+
+  const mags = computeDft(sumArr);
+  specCtx.fillStyle = "#0b1220";
+  specCtx.fillRect(0, 0, specCanvas.width, specCanvas.height);
+  let maxMag = 0.25;
+  let domFreq = 0;
+  let domMag = 0;
+  for (const m of mags) {
+    if (m.mag > maxMag) maxMag = m.mag;
+    if (m.mag > domMag) {
+      domMag = m.mag;
+      domFreq = m.freq;
+    }
+  }
+  const slotW = specCanvas.width / mags.length;
+  for (let i = 0; i < mags.length; i++) {
+    const h = (mags[i].mag / maxMag) * (specCanvas.height - 34);
+    specCtx.fillStyle = mags[i].freq === domFreq ? "#4ade80" : "#38bdf8";
+    specCtx.fillRect(i * slotW + 5, specCanvas.height - 20 - h, Math.max(6, slotW - 10), h);
+    if (i % 2 === 0) {
+      specCtx.fillStyle = "#94a3b8";
+      specCtx.font = "10px monospace";
+      specCtx.fillText(String(mags[i].freq), i * slotW + 8, specCanvas.height - 6);
+    }
+  }
+
+  document.getElementById("stRms").textContent = Math.sqrt(sumSq / SAMPLES).toFixed(2);
+  document.getElementById("stPeak").textContent = peak.toFixed(2);
+  document.getElementById("stDom").textContent = domFreq.toFixed(1) + " Hz";
+}
+
+function loop() {
+  if (state.playing) {
+    state.phase += 0.045;
+  }
+  renderFrame();
+  requestAnimationFrame(loop);
+}
+
+for (const key of ["f1", "a1", "f2", "a2", "f3", "a3"]) {
+  document.getElementById(key).addEventListener("input", (e) => {
+    state[key] = Number(e.target.value);
+    syncLabels();
+  });
+}
+
+document.getElementById("presetSelect").addEventListener("change", (e) => {
+  const v = e.target.value;
+  if (v === "square") {
+    Object.assign(state, { f1: 2, a1: 1.1, f2: 6, a2: 0.37, f3: 10, a3: 0.22 });
+  } else if (v === "saw") {
+    Object.assign(state, { f1: 2, a1: 1.0, f2: 4, a2: 0.5, f3: 6, a3: 0.33 });
+  } else if (v === "beat") {
+    Object.assign(state, { f1: 7, a1: 0.85, f2: 8, a2: 0.85, f3: 1, a3: 0 });
+  }
+  for (const key of ["f1", "a1", "f2", "a2", "f3", "a3"]) {
+    document.getElementById(key).value = String(state[key]);
+  }
+  syncLabels();
+});
+
+document.getElementById("playBtn").addEventListener("click", (e) => {
+  state.playing = !state.playing;
+  e.target.textContent = state.playing ? "Duraklat" : "Devam Et";
+});
+
+syncLabels();
+requestAnimationFrame(loop);`;
+
+  return wrapHtml(opts.title, isDark, body, script);
+}
+
+
 
