@@ -1,12 +1,14 @@
 /**
- * Gerçek Sıfırdan Decoder-Only GPT Transformer Motoru (Saf TypeScript + SQLite)
+ * Gerçek Sıfırdan İleri Seviye Decoder-Only GPT Transformer Motoru (Saf TypeScript + SQLite)
  *
- * Sıfır harici API, sıfır harici ML kütüphanesi. Tüm ileri yayılım (forward pass),
- * analitik geri yayılım (backpropagation), RoPE dönüşümleri, Causal Mask,
- * Multi-Head Scaled Dot-Product Attention, Pre-LayerNorm, GELU FFN,
- * Cross-Entropy Loss (dL/dz_i = p_i - y_i), SGD / Adam / AdamW optimizasyonları,
- * BPE tokenleştirme, SFT (asistan maskeli kayıp) ve DPO tercih optimizasyonu
- * doğrudan bu dosyada gerçek matematikle yürütülür.
+ * Sıfır harici API, sıfır harici ML kütüphanesi.
+ * Modern Llama-3 / Gemma / Qwen2 sınıfı mimari:
+ * - RMSNorm (Pre-Norm kararlılığı)
+ * - RoPE (Rotary Position Embedding)
+ * - GQA (Grouped-Query Attention: Q başlıkları KV başlıklarını paylaşır + 4× sıkıştırılmış KV-Cache)
+ * - SwiGLU FFN: (SiLU(x W_gate) ⊙ (x W_up)) W_down
+ * - Varsayılan 256 boyutlu, 8 katmanlı (~4.52M parametre) yapı + 11.2M+ parametreye kadar seçilebilir profiller
+ * - Analitik geri yayılım, Activation Checkpointing, Length-Bucket Batching, Cosine Warmup, AdamW, SFT ve DPO
  */
 
 import fs from 'node:fs';
@@ -16,6 +18,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 export type OptimizerKind = 'sgd' | 'adam' | 'adamw';
 export type TrainingStage = 'pretrain' | 'sft' | 'dpo';
+export type ArchitecturePresetId = 'compact-128' | 'frontier-256' | 'deep-256x12' | 'mega-256x20' | 'custom';
 
 export const SPECIAL_TOKENS = ['<PAD>', '<BOS>', '<EOS>', '<UNK>'] as const;
 export const PAD_ID = 0;
@@ -23,9 +26,19 @@ export const BOS_ID = 1;
 export const EOS_ID = 2;
 export const UNK_ID = 3;
 
+export const BASELINE_LEGACY_STATS = {
+  dModel: 24,
+  nLayers: 2,
+  nHeads: 2,
+  maxSeqLen: 36,
+  params: 15382,
+} as const;
+
 export interface TransformerConfig {
+  presetId: ArchitecturePresetId;
   dModel: number;
   nHeads: number;
+  nKvHeads: number;
   headDim: number;
   nLayers: number;
   dFF: number;
@@ -34,16 +47,101 @@ export interface TransformerConfig {
   ropeBase: number;
 }
 
-export const DEFAULT_CONFIG: TransformerConfig = {
-  dModel: 24,
-  nHeads: 2,
-  headDim: 12,
-  nLayers: 2,
-  dFF: 48,
-  maxSeqLen: 128,
-  normEps: 1e-5,
-  ropeBase: 10000,
+export interface ArchitecturePresetInfo {
+  id: Exclude<ArchitecturePresetId, 'custom'>;
+  label: string;
+  description: string;
+  config: TransformerConfig;
+  estimatedParams: number;
+}
+
+export const ARCHITECTURE_PRESETS: Record<Exclude<ArchitecturePresetId, 'custom'>, ArchitecturePresetInfo> = {
+  'compact-128': {
+    id: 'compact-128',
+    label: 'Kompakt (128d · 4L)',
+    description: 'Hızlı CPU denemeleri için ~670K parametreli GQA + SwiGLU modeli (eski modelin ~43× katı).',
+    config: {
+      presetId: 'compact-128',
+      dModel: 128,
+      nHeads: 4,
+      nKvHeads: 2,
+      headDim: 32,
+      nLayers: 4,
+      dFF: 320,
+      maxSeqLen: 256,
+      normEps: 1e-5,
+      ropeBase: 10000,
+    },
+    estimatedParams: 669_560,
+  },
+  'frontier-256': {
+    id: 'frontier-256',
+    label: '10×+ Temel (256d · 8L)',
+    description: 'Varsayılan 256 boyutlu, 8 katmanlı, 8Q/2KV GQA + SwiGLU modeli (~4.52M parametre · ~294× kapasite).',
+    config: {
+      presetId: 'frontier-256',
+      dModel: 256,
+      nHeads: 8,
+      nKvHeads: 2,
+      headDim: 32,
+      nLayers: 8,
+      dFF: 512,
+      maxSeqLen: 256,
+      normEps: 1e-5,
+      ropeBase: 10000,
+    },
+    estimatedParams: 4_522_360,
+  },
+  'deep-256x12': {
+    id: 'deep-256x12',
+    label: 'Derin (256d · 12L · 512 ctx)',
+    description: '12 katmanlı, 512 bağlamlı ileri seviye yapı (~8.02M parametre · ~521× kapasite).',
+    config: {
+      presetId: 'deep-256x12',
+      dModel: 256,
+      nHeads: 8,
+      nKvHeads: 2,
+      headDim: 32,
+      nLayers: 12,
+      dFF: 640,
+      maxSeqLen: 512,
+      normEps: 1e-5,
+      ropeBase: 10000,
+    },
+    estimatedParams: 8_019_576,
+  },
+  'mega-256x20': {
+    id: 'mega-256x20',
+    label: 'Mega 10×10 (256d · 20L · 512 ctx)',
+    description: 'Hem gizli boyutta (>10×) hem katman sayısında (10× = 20L) tam ölçek (~11.2M parametre · ~729× kapasite).',
+    config: {
+      presetId: 'mega-256x20',
+      dModel: 256,
+      nHeads: 8,
+      nKvHeads: 2,
+      headDim: 32,
+      nLayers: 20,
+      dFF: 512,
+      maxSeqLen: 512,
+      normEps: 1e-5,
+      ropeBase: 10000,
+    },
+    estimatedParams: 11_217_272,
+  },
 };
+
+export const DEFAULT_CONFIG: TransformerConfig = ARCHITECTURE_PRESETS['frontier-256'].config;
+
+export interface CapacityComparison {
+  baselineParams: number;
+  baselineDModel: number;
+  baselineNLayers: number;
+  baselineMaxSeqLen: number;
+  paramMultiplier: number;
+  dModelMultiplier: number;
+  layersMultiplier: number;
+  contextMultiplier: number;
+}
 
 export interface DatasetSplits {
   train: string[];
@@ -143,41 +241,40 @@ export interface PreferenceExample {
 }
 
 export interface LayerParams {
-  ln1Gamma: Float64Array;
-  ln1Beta: Float64Array;
-  wq: Float64Array; // [dModel * dModel]
-  wk: Float64Array;
-  wv: Float64Array;
-  wo: Float64Array;
-  ln2Gamma: Float64Array;
-  ln2Beta: Float64Array;
-  w1: Float64Array; // [dModel * dFF]
-  b1: Float64Array; // [dFF]
-  w2: Float64Array; // [dFF * dModel]
-  b2: Float64Array; // [dModel]
+  rms1Gamma: Float64Array; // [D]
+  wq: Float64Array;        // [D * D]
+  wk: Float64Array;        // [D * kvDim]
+  wv: Float64Array;        // [D * kvDim]
+  wo: Float64Array;        // [D * D]
+  rms2Gamma: Float64Array; // [D]
+  wGate: Float64Array;     // [D * F]
+  wUp: Float64Array;       // [D * F]
+  wDown: Float64Array;     // [F * D]
 }
 
 export interface ModelWeights {
-  tokenEmb: Float64Array; // [vocabSize * dModel]
+  tokenEmb: Float64Array;  // [V * D]
   layers: LayerParams[];
-  lnFGamma: Float64Array;
-  lnFBeta: Float64Array;
-  lmHeadW: Float64Array; // [dModel * vocabSize]
-  lmHeadB: Float64Array; // [vocabSize]
+  rmsFGamma: Float64Array; // [D]
+  lmHeadW: Float64Array;   // [D * V]
+  lmHeadB: Float64Array;   // [V]
 }
 
-export interface FlatParamRef {
+export interface WeightGradPair {
   name: string;
   data: Float64Array;
   grad: Float64Array;
-  m: Float64Array;
-  v: Float64Array;
   decay: boolean;
 }
 
+export interface FlatParamRef extends WeightGradPair {
+  m: Float64Array;
+  v: Float64Array;
+}
+
 export interface KvCacheLayer {
-  k: Float64Array; // [maxLen * D]
-  v: Float64Array; // [maxLen * D]
+  k: Float64Array; // [maxLen * kvDim]
+  v: Float64Array; // [maxLen * kvDim]
 }
 
 export interface KvCache {
@@ -187,43 +284,41 @@ export interface KvCache {
 }
 
 interface LayerCache {
-  xIn: Float64Array; // [T * D]
-  ln1Mean: Float64Array; // [T]
-  ln1InvStd: Float64Array; // [T]
-  ln1Norm: Float64Array; // [T * D]
-  ln1Out: Float64Array; // [T * D]
-  qRaw: Float64Array; // [T * D]
-  kRaw: Float64Array; // [T * D]
-  vRaw: Float64Array; // [T * D]
-  qRope: Float64Array; // [T * D]
-  kRope: Float64Array; // [T * D]
-  attnScoresRaw: Float64Array; // [H * T * T]
-  attnScoresMasked: Float64Array; // [H * T * T]
-  attnWeights: Float64Array; // [H * T * T]
-  attnConcat: Float64Array; // [T * D]
-  attnProj: Float64Array; // [T * D]
-  xMid: Float64Array; // [T * D]
-  ln2Mean: Float64Array; // [T]
-  ln2InvStd: Float64Array; // [T]
-  ln2Norm: Float64Array; // [T * D]
-  ln2Out: Float64Array; // [T * D]
-  ffPre: Float64Array; // [T * F]
-  ffAct: Float64Array; // [T * F]
-  ffOut: Float64Array; // [T * D]
-  xOut: Float64Array; // [T * D]
+  xIn: Float64Array;
+  rms1Inv: Float64Array;
+  rms1Norm: Float64Array;
+  rms1Out: Float64Array;
+  qRaw: Float64Array;
+  kRaw: Float64Array;
+  vRaw: Float64Array;
+  qRope: Float64Array;
+  kRope: Float64Array;
+  attnScoresRaw: Float64Array;
+  attnScoresMasked: Float64Array;
+  attnWeights: Float64Array;
+  attnConcat: Float64Array;
+  attnProj: Float64Array;
+  xMid: Float64Array;
+  rms2Inv: Float64Array;
+  rms2Norm: Float64Array;
+  rms2Out: Float64Array;
+  ffGatePre: Float64Array;
+  ffUp: Float64Array;
+  ffAct: Float64Array;
+  ffOut: Float64Array;
+  xOut: Float64Array;
 }
 
 export interface ForwardCache {
   seqLen: number;
   tokenIds: number[];
-  xEmb: Float64Array; // [T * D]
+  xEmb: Float64Array;
   layers: LayerCache[];
-  lnFMean: Float64Array;
-  lnFInvStd: Float64Array;
-  lnFNorm: Float64Array;
-  lnFOut: Float64Array;
-  logits: Float64Array; // [T * V]
-  probs: Float64Array; // [T * V]
+  rmsFInv: Float64Array;
+  rmsFNorm: Float64Array;
+  rmsFOut: Float64Array;
+  logits: Float64Array;
+  probs: Float64Array;
 }
 
 export interface InspectionReport {
@@ -239,7 +334,7 @@ export interface InspectionReport {
   ropePreview: Array<{ pos: number; dimPair: number; theta: number; cos: number; sin: number }>;
   sinusoidalPreview: Array<{ pos: number; vector: number[] }>;
   layer0: {
-    ln1Stats: Array<{ pos: number; token: string; mean: number; variance: number; xFirst4: number[]; normFirst4: number[] }>;
+    ln1Stats: Array<{ pos: number; token: string; mean: number; variance: number; rms?: number; xFirst4: number[]; normFirst4: number[] }>;
     qFirst4: number[][];
     kFirst4: number[][];
     vFirst4: number[][];
@@ -285,6 +380,8 @@ export interface TransformerStatusSnapshot {
   apiDependency: 'none';
   architecture: string;
   config: TransformerConfig;
+  capacityVsBaseline: CapacityComparison;
+  architecturePresets: ArchitecturePresetInfo[];
   vocabSize: number;
   totalParameters: number;
   step: number;
@@ -340,7 +437,9 @@ export const DEFAULT_CORPUS: string[] = [
   "Softmax fonksiyonu logit değerlerini olasılıklara çevirir.",
   "Cross-Entropy kaybı doğru token olasılığı düştükçe büyür.",
   "RoPE pozisyon kodlaması sorgu ve anahtar vektörlerini döndürür.",
-  "Katman normalizasyonu eğitim sırasında sayısal kararlılığı artırır.",
+  "RMSNorm katman normalizasyonu eğitim sırasında sayısal kararlılığı artırır.",
+  "SwiGLU aktivasyonu kapılı doğrusal olmayan dönüşümle temsil gücünü yükseltir.",
+  "Grouped-Query Attention KV önbellek boyutunu dört kat küçültür.",
   "AdamW optimizasyonu ağırlık çürümesini gradyandan ayrı uygular.",
   "Merhaba nasılsın? İyiyim teşekkürler.",
   "Elma ve armut tatlı meyvelerdir.",
@@ -359,7 +458,7 @@ export const DEFAULT_VAL_CORPUS: string[] = [
 export const DEFAULT_TEST_CORPUS: string[] = [
   "Mısır'ın başkenti Kahire'dir.",
   "Yunanistan'ın başkenti Atina'dır.",
-  "Antalya Akdeniz kıyısında sıcak bir şehirdir.",
+  "Antalya Akdeniz kıyısında sıcak bir şehridir.",
   "Öğrenme oranı çok büyük olursa kayıp fonksiyonu salınır.",
   "Causal maske gelecek token bilgisinin sızmasını engeller.",
   "Kiraz ve çilek yaz aylarında yetişen meyvelerdir.",
@@ -400,21 +499,84 @@ function nextGaussian(std: number): number {
   return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2) * std;
 }
 
+// --- Konfigürasyon Doğrulama ---
+export function normalizeConfig(input: Partial<TransformerConfig> & { presetId?: ArchitecturePresetId }): TransformerConfig {
+  const basePreset =
+    input.presetId && input.presetId !== 'custom' && ARCHITECTURE_PRESETS[input.presetId]
+      ? ARCHITECTURE_PRESETS[input.presetId].config
+      : DEFAULT_CONFIG;
+
+  if (input.presetId && input.presetId !== 'custom' && input.dModel === undefined && input.nLayers === undefined) {
+    return { ...basePreset };
+  }
+
+  const dModel = Math.max(8, Math.min(384, Math.round(input.dModel ?? basePreset.dModel)));
+  let nHeads = Math.max(1, Math.min(16, Math.round(input.nHeads ?? basePreset.nHeads)));
+  while (nHeads > 1 && (dModel % nHeads !== 0 || (dModel / nHeads) % 2 !== 0)) {
+    nHeads -= 1;
+  }
+  const headDim = Math.floor(dModel / nHeads);
+  if (headDim % 2 !== 0) {
+    throw new Error(`dModel (${dModel}) / nHeads (${nHeads}) = headDim (${headDim}) RoPE için çift sayı olmalıdır.`);
+  }
+  let nKvHeads = Math.max(1, Math.min(nHeads, Math.round(input.nKvHeads ?? basePreset.nKvHeads)));
+  while (nKvHeads > 1 && nHeads % nKvHeads !== 0) {
+    nKvHeads -= 1;
+  }
+  const nLayers = Math.max(1, Math.min(24, Math.round(input.nLayers ?? basePreset.nLayers)));
+  const dFF = Math.max(16, Math.min(1536, Math.round(input.dFF ?? Math.max(32, dModel * 2))));
+  const maxSeqLen = Math.max(16, Math.min(512, Math.round(input.maxSeqLen ?? basePreset.maxSeqLen)));
+
+  const matchesPreset = (Object.values(ARCHITECTURE_PRESETS)).find(
+    (p) =>
+      p.config.dModel === dModel &&
+      p.config.nHeads === nHeads &&
+      p.config.nKvHeads === nKvHeads &&
+      p.config.nLayers === nLayers &&
+      p.config.dFF === dFF &&
+      p.config.maxSeqLen === maxSeqLen
+  );
+
+  return {
+    presetId: matchesPreset ? matchesPreset.id : 'custom',
+    dModel,
+    nHeads,
+    nKvHeads,
+    headDim,
+    nLayers,
+    dFF,
+    maxSeqLen,
+    normEps: input.normEps ?? 1e-5,
+    ropeBase: input.ropeBase ?? 10000,
+  };
+}
+
+export function computeCapacityComparison(cfg: TransformerConfig, paramCount: number): CapacityComparison {
+  return {
+    baselineParams: BASELINE_LEGACY_STATS.params,
+    baselineDModel: BASELINE_LEGACY_STATS.dModel,
+    baselineNLayers: BASELINE_LEGACY_STATS.nLayers,
+    baselineMaxSeqLen: BASELINE_LEGACY_STATS.maxSeqLen,
+    paramMultiplier: Number((paramCount / BASELINE_LEGACY_STATS.params).toFixed(1)),
+    dModelMultiplier: Number((cfg.dModel / BASELINE_LEGACY_STATS.dModel).toFixed(1)),
+    layersMultiplier: Number((cfg.nLayers / BASELINE_LEGACY_STATS.nLayers).toFixed(1)),
+    contextMultiplier: Number((cfg.maxSeqLen / BASELINE_LEGACY_STATS.maxSeqLen).toFixed(1)),
+  };
+}
+
 // --- 1. Gerçek Byte-Pair Encoding (BPE) Tokenleştirici ---
 
 function preTokenizeText(text: string): string[] {
-  // Kelimelerden önceki boşluğu '▁' sembolüyle koru (SentencePiece/GPT-2 benzeri geri dönüşümlü kodlama)
   const norm = text.replace(/\r\n/g, '\n');
   const pieces = norm.match(/\s*[^\s]+|\s+/g) ?? [];
   return pieces.map((p) => p.replace(/ /g, '▁'));
 }
 
-export function trainBpeTokenizer(corpus: string[], targetMerges = 48): BpeModel {
+export function trainBpeTokenizer(corpus: string[], targetMerges = 64): BpeModel {
   const vocab: string[] = [...SPECIAL_TOKENS];
   const tokenToId = new Map<string, number>();
   vocab.forEach((t, i) => tokenToId.set(t, i));
 
-  // Taban karakter sözlüğü
   const charSet = new Set<string>();
   const wordsFreq = new Map<string[], number>();
   const keyToTokens = new Map<string, string[]>();
@@ -443,7 +605,7 @@ export function trainBpeTokenizer(corpus: string[], targetMerges = 48): BpeModel
   }
 
   const merges: BpeMergeRule[] = [];
-  let working = Array.from(wordsFreq.entries()).map(([tokens, freq]) => ({
+  const working = Array.from(wordsFreq.entries()).map(([tokens, freq]) => ({
     tokens: [...tokens],
     freq,
   }));
@@ -484,7 +646,6 @@ export function trainBpeTokenizer(corpus: string[], targetMerges = 48): BpeModel
       newTokenId: newId,
     });
 
-    // Birleşimi tüm kelimelere uygula
     for (const entry of working) {
       const next: string[] = [];
       let i = 0;
@@ -550,25 +711,7 @@ export function decodeBpeIds(bpe: BpeModel, ids: number[]): string {
     .replace(/▁/g, ' ');
 }
 
-// --- 2. Matematiksel Aktivasyon, Normalizasyon ve RoPE Fonksiyonları ---
-
-const SQRT_2_OVER_PI = Math.sqrt(2 / Math.PI);
-
-function geluForward(x: number): number {
-  const inner = SQRT_2_OVER_PI * (x + 0.044715 * x * x * x);
-  return 0.5 * x * (1 + Math.tanh(inner));
-}
-
-function geluBackward(x: number, dy: number): number {
-  const x2 = x * x;
-  const x3 = x2 * x;
-  const inner = SQRT_2_OVER_PI * (x + 0.044715 * x3);
-  const t = Math.tanh(inner);
-  const sech2 = 1 - t * t;
-  const dInner = SQRT_2_OVER_PI * (1 + 3 * 0.044715 * x2);
-  const dGelu = 0.5 * (1 + t) + 0.5 * x * sech2 * dInner;
-  return dy * dGelu;
-}
+// --- 2. RoPE & RMSNorm & Cache-Friendly MatMul Çekirdekleri ---
 
 function applyRopeInPlace(
   vec: Float64Array,
@@ -591,73 +734,128 @@ function applyRopeInPlace(
   }
 }
 
-function layerNormForward(
+function rmsNormForward(
   x: Float64Array,
   gamma: Float64Array,
-  beta: Float64Array,
   T: number,
   D: number,
   eps: number
-): { mean: Float64Array; invStd: Float64Array; norm: Float64Array; out: Float64Array } {
-  const mean = new Float64Array(T);
-  const invStd = new Float64Array(T);
+): { invRms: Float64Array; norm: Float64Array; out: Float64Array } {
+  const invRms = new Float64Array(T);
   const norm = new Float64Array(T * D);
   const out = new Float64Array(T * D);
 
   for (let t = 0; t < T; t++) {
     const off = t * D;
-    let mu = 0;
-    for (let i = 0; i < D; i++) mu += x[off + i];
-    mu /= D;
-    let varSum = 0;
+    let sqSum = 0;
     for (let i = 0; i < D; i++) {
-      const diff = x[off + i] - mu;
-      varSum += diff * diff;
+      const v = x[off + i];
+      sqSum += v * v;
     }
-    const variance = varSum / D;
-    const rstd = 1 / Math.sqrt(variance + eps);
-    mean[t] = mu;
-    invStd[t] = rstd;
+    const r = 1 / Math.sqrt(sqSum / D + eps);
+    invRms[t] = r;
     for (let i = 0; i < D; i++) {
-      const n = (x[off + i] - mu) * rstd;
+      const n = x[off + i] * r;
       norm[off + i] = n;
-      out[off + i] = n * gamma[i] + beta[i];
+      out[off + i] = n * gamma[i];
     }
   }
-  return { mean, invStd, norm, out };
+  return { invRms, norm, out };
 }
 
-function layerNormBackward(
+function rmsNormBackward(
   dOut: Float64Array,
   norm: Float64Array,
-  invStd: Float64Array,
+  invRms: Float64Array,
   gamma: Float64Array,
   dGamma: Float64Array,
-  dBeta: Float64Array,
   T: number,
   D: number
 ): Float64Array {
   const dX = new Float64Array(T * D);
   for (let t = 0; t < T; t++) {
     const off = t * D;
-    let sumDyG = 0;
-    let sumDyGN = 0;
+    let dot = 0;
     for (let i = 0; i < D; i++) {
       const dy = dOut[off + i];
       const n = norm[off + i];
       dGamma[i] += dy * n;
-      dBeta[i] += dy;
-      const dg = dy * gamma[i];
-      sumDyG += dg;
-      sumDyGN += dg * n;
+      dot += dy * gamma[i] * n;
     }
-    const rstd = invStd[t];
+    const r = invRms[t];
+    const meanDot = dot / D;
     for (let i = 0; i < D; i++) {
-      const dyG = dOut[off + i] * gamma[i];
-      dX[off + i] = (rstd / D) * (D * dyG - sumDyG - norm[off + i] * sumDyGN);
+      const g = dOut[off + i] * gamma[i];
+      dX[off + i] = r * (g - norm[off + i] * meanDot);
     }
   }
   return dX;
+}
+
+/**
+ * Sıralı (cache-friendly) i-dış / j-iç matris çarpımı: out[T×outDim] = x[T×inDim] · W[inDim×outDim] + b
+ */
+function matMulAddBias(
+  x: Float64Array,
+  w: Float64Array,
+  b: Float64Array | null,
+  T: number,
+  inDim: number,
+  outDim: number
+): Float64Array {
+  const out = new Float64Array(T * outDim);
+  for (let t = 0; t < T; t++) {
+    const xOff = t * inDim;
+    const oOff = t * outDim;
+    if (b) {
+      for (let j = 0; j < outDim; j++) out[oOff + j] = b[j];
+    }
+    for (let i = 0; i < inDim; i++) {
+      const xi = x[xOff + i];
+      if (xi === 0) continue;
+      const wOff = i * outDim;
+      for (let j = 0; j < outDim; j++) {
+        out[oOff + j] += xi * w[wOff + j];
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Sıralı matris geri yayılımı:
+ * dW[inDim×outDim] += x^T · dOut
+ * dX[T×inDim]     += dOut · W^T
+ */
+function matMulBackwardAccum(
+  x: Float64Array,
+  w: Float64Array,
+  dOut: Float64Array,
+  dW: Float64Array,
+  dX: Float64Array,
+  T: number,
+  inDim: number,
+  outDim: number,
+  dB: Float64Array | null = null
+): void {
+  for (let t = 0; t < T; t++) {
+    const xOff = t * inDim;
+    const oOff = t * outDim;
+    if (dB) {
+      for (let j = 0; j < outDim; j++) dB[j] += dOut[oOff + j];
+    }
+    for (let i = 0; i < inDim; i++) {
+      const xi = x[xOff + i];
+      const wOff = i * outDim;
+      let accDx = 0;
+      for (let j = 0; j < outDim; j++) {
+        const dy = dOut[oOff + j];
+        dW[wOff + j] += xi * dy;
+        accDx += dy * w[wOff + j];
+      }
+      dX[xOff + i] += accDx;
+    }
+  }
 }
 
 // --- 3. Ağırlık Oluşturma & Parametre Listesi ---
@@ -666,8 +864,11 @@ export function initWeights(cfg: TransformerConfig, vocabSize: number, seed = 20
   seedPrng(seed);
   const D = cfg.dModel;
   const F = cfg.dFF;
-  const embStd = 0.08;
-  const linStd = 0.08;
+  const kvDim = cfg.nKvHeads * cfg.headDim;
+  const embStd = Math.min(0.05, 0.5 / Math.sqrt(D));
+  const linStd = Math.min(0.05, 0.65 / Math.sqrt(D));
+  const downStd = Math.min(0.05, 0.65 / Math.sqrt(F)) / Math.sqrt(2 * cfg.nLayers);
+  const outStd = Math.min(0.05, 0.65 / Math.sqrt(D)) / Math.sqrt(2 * cfg.nLayers);
 
   const randArr = (len: number, std: number): Float64Array => {
     const a = new Float64Array(len);
@@ -683,26 +884,22 @@ export function initWeights(cfg: TransformerConfig, vocabSize: number, seed = 20
   const layers: LayerParams[] = [];
   for (let l = 0; l < cfg.nLayers; l++) {
     layers.push({
-      ln1Gamma: ones(D),
-      ln1Beta: new Float64Array(D),
+      rms1Gamma: ones(D),
       wq: randArr(D * D, linStd),
-      wk: randArr(D * D, linStd),
-      wv: randArr(D * D, linStd),
-      wo: randArr(D * D, linStd / Math.sqrt(2 * cfg.nLayers)),
-      ln2Gamma: ones(D),
-      ln2Beta: new Float64Array(D),
-      w1: randArr(D * F, linStd),
-      b1: new Float64Array(F),
-      w2: randArr(F * D, linStd / Math.sqrt(2 * cfg.nLayers)),
-      b2: new Float64Array(D),
+      wk: randArr(D * kvDim, linStd),
+      wv: randArr(D * kvDim, linStd),
+      wo: randArr(D * D, outStd),
+      rms2Gamma: ones(D),
+      wGate: randArr(D * F, linStd),
+      wUp: randArr(D * F, linStd),
+      wDown: randArr(F * D, downStd),
     });
   }
 
   return {
     tokenEmb: randArr(vocabSize * D, embStd),
     layers,
-    lnFGamma: ones(D),
-    lnFBeta: new Float64Array(D),
+    rmsFGamma: ones(D),
     lmHeadW: randArr(D * vocabSize, linStd),
     lmHeadB: new Float64Array(vocabSize),
   };
@@ -712,24 +909,46 @@ export function createZeroGrads(weights: ModelWeights): ModelWeights {
   return {
     tokenEmb: new Float64Array(weights.tokenEmb.length),
     layers: weights.layers.map((l) => ({
-      ln1Gamma: new Float64Array(l.ln1Gamma.length),
-      ln1Beta: new Float64Array(l.ln1Beta.length),
+      rms1Gamma: new Float64Array(l.rms1Gamma.length),
       wq: new Float64Array(l.wq.length),
       wk: new Float64Array(l.wk.length),
       wv: new Float64Array(l.wv.length),
       wo: new Float64Array(l.wo.length),
-      ln2Gamma: new Float64Array(l.ln2Gamma.length),
-      ln2Beta: new Float64Array(l.ln2Beta.length),
-      w1: new Float64Array(l.w1.length),
-      b1: new Float64Array(l.b1.length),
-      w2: new Float64Array(l.w2.length),
-      b2: new Float64Array(l.b2.length),
+      rms2Gamma: new Float64Array(l.rms2Gamma.length),
+      wGate: new Float64Array(l.wGate.length),
+      wUp: new Float64Array(l.wUp.length),
+      wDown: new Float64Array(l.wDown.length),
     })),
-    lnFGamma: new Float64Array(weights.lnFGamma.length),
-    lnFBeta: new Float64Array(weights.lnFBeta.length),
+    rmsFGamma: new Float64Array(weights.rmsFGamma.length),
     lmHeadW: new Float64Array(weights.lmHeadW.length),
     lmHeadB: new Float64Array(weights.lmHeadB.length),
   };
+}
+
+export function collectWeightGradPairs(w: ModelWeights, g: ModelWeights): WeightGradPair[] {
+  const pairs: WeightGradPair[] = [
+    { name: 'tokenEmb', data: w.tokenEmb, grad: g.tokenEmb, decay: true },
+  ];
+  w.layers.forEach((l, i) => {
+    const gl = g.layers[i];
+    pairs.push(
+      { name: `L${i}.rms1Gamma`, data: l.rms1Gamma, grad: gl.rms1Gamma, decay: false },
+      { name: `L${i}.wq`, data: l.wq, grad: gl.wq, decay: true },
+      { name: `L${i}.wk`, data: l.wk, grad: gl.wk, decay: true },
+      { name: `L${i}.wv`, data: l.wv, grad: gl.wv, decay: true },
+      { name: `L${i}.wo`, data: l.wo, grad: gl.wo, decay: true },
+      { name: `L${i}.rms2Gamma`, data: l.rms2Gamma, grad: gl.rms2Gamma, decay: false },
+      { name: `L${i}.wGate`, data: l.wGate, grad: gl.wGate, decay: true },
+      { name: `L${i}.wUp`, data: l.wUp, grad: gl.wUp, decay: true },
+      { name: `L${i}.wDown`, data: l.wDown, grad: gl.wDown, decay: true }
+    );
+  });
+  pairs.push(
+    { name: 'rmsFGamma', data: w.rmsFGamma, grad: g.rmsFGamma, decay: false },
+    { name: 'lmHeadW', data: w.lmHeadW, grad: g.lmHeadW, decay: true },
+    { name: 'lmHeadB', data: w.lmHeadB, grad: g.lmHeadB, decay: false }
+  );
+  return pairs;
 }
 
 export function collectParamRefs(
@@ -746,23 +965,19 @@ export function collectParamRefs(
     const ml = m.layers[i];
     const vl = v.layers[i];
     refs.push(
-      { name: `L${i}.ln1Gamma`, data: l.ln1Gamma, grad: gl.ln1Gamma, m: ml.ln1Gamma, v: vl.ln1Gamma, decay: false },
-      { name: `L${i}.ln1Beta`, data: l.ln1Beta, grad: gl.ln1Beta, m: ml.ln1Beta, v: vl.ln1Beta, decay: false },
+      { name: `L${i}.rms1Gamma`, data: l.rms1Gamma, grad: gl.rms1Gamma, m: ml.rms1Gamma, v: vl.rms1Gamma, decay: false },
       { name: `L${i}.wq`, data: l.wq, grad: gl.wq, m: ml.wq, v: vl.wq, decay: true },
       { name: `L${i}.wk`, data: l.wk, grad: gl.wk, m: ml.wk, v: vl.wk, decay: true },
       { name: `L${i}.wv`, data: l.wv, grad: gl.wv, m: ml.wv, v: vl.wv, decay: true },
       { name: `L${i}.wo`, data: l.wo, grad: gl.wo, m: ml.wo, v: vl.wo, decay: true },
-      { name: `L${i}.ln2Gamma`, data: l.ln2Gamma, grad: gl.ln2Gamma, m: ml.ln2Gamma, v: vl.ln2Gamma, decay: false },
-      { name: `L${i}.ln2Beta`, data: l.ln2Beta, grad: gl.ln2Beta, m: ml.ln2Beta, v: vl.ln2Beta, decay: false },
-      { name: `L${i}.w1`, data: l.w1, grad: gl.w1, m: ml.w1, v: vl.w1, decay: true },
-      { name: `L${i}.b1`, data: l.b1, grad: gl.b1, m: ml.b1, v: vl.b1, decay: false },
-      { name: `L${i}.w2`, data: l.w2, grad: gl.w2, m: ml.w2, v: vl.w2, decay: true },
-      { name: `L${i}.b2`, data: l.b2, grad: gl.b2, m: ml.b2, v: vl.b2, decay: false }
+      { name: `L${i}.rms2Gamma`, data: l.rms2Gamma, grad: gl.rms2Gamma, m: ml.rms2Gamma, v: vl.rms2Gamma, decay: false },
+      { name: `L${i}.wGate`, data: l.wGate, grad: gl.wGate, m: ml.wGate, v: vl.wGate, decay: true },
+      { name: `L${i}.wUp`, data: l.wUp, grad: gl.wUp, m: ml.wUp, v: vl.wUp, decay: true },
+      { name: `L${i}.wDown`, data: l.wDown, grad: gl.wDown, m: ml.wDown, v: vl.wDown, decay: true }
     );
   });
   refs.push(
-    { name: 'lnFGamma', data: w.lnFGamma, grad: g.lnFGamma, m: m.lnFGamma, v: v.lnFGamma, decay: false },
-    { name: 'lnFBeta', data: w.lnFBeta, grad: g.lnFBeta, m: m.lnFBeta, v: v.lnFBeta, decay: false },
+    { name: 'rmsFGamma', data: w.rmsFGamma, grad: g.rmsFGamma, m: m.rmsFGamma, v: v.rmsFGamma, decay: false },
     { name: 'lmHeadW', data: w.lmHeadW, grad: g.lmHeadW, m: m.lmHeadW, v: v.lmHeadW, decay: true },
     { name: 'lmHeadB', data: w.lmHeadB, grad: g.lmHeadB, m: m.lmHeadB, v: v.lmHeadB, decay: false }
   );
@@ -770,34 +985,31 @@ export function collectParamRefs(
 }
 
 export function countParameters(w: ModelWeights): number {
-  const zero = createZeroGrads(w);
-  return collectParamRefs(w, zero, zero, zero).reduce((sum, r) => sum + r.data.length, 0);
-}
-
-// --- 4. İleri Yayılım (Forward Pass) ---
-
-function matMulAddBias(
-  x: Float64Array, // [T * inDim]
-  w: Float64Array, // [inDim * outDim]
-  b: Float64Array | null,
-  T: number,
-  inDim: number,
-  outDim: number
-): Float64Array {
-  const out = new Float64Array(T * outDim);
-  for (let t = 0; t < T; t++) {
-    const xOff = t * inDim;
-    const oOff = t * outDim;
-    for (let j = 0; j < outDim; j++) {
-      let sum = b ? b[j] : 0;
-      for (let i = 0; i < inDim; i++) {
-        sum += x[xOff + i] * w[i * outDim + j];
-      }
-      out[oOff + j] = sum;
-    }
+  let total = w.tokenEmb.length + w.rmsFGamma.length + w.lmHeadW.length + w.lmHeadB.length;
+  for (const l of w.layers) {
+    total +=
+      l.rms1Gamma.length +
+      l.wq.length +
+      l.wk.length +
+      l.wv.length +
+      l.wo.length +
+      l.rms2Gamma.length +
+      l.wGate.length +
+      l.wUp.length +
+      l.wDown.length;
   }
-  return out;
+  return total;
 }
+
+export function estimateParameterCount(cfg: TransformerConfig, vocabSize = 118): number {
+  const D = cfg.dModel;
+  const kvDim = cfg.nKvHeads * cfg.headDim;
+  const F = cfg.dFF;
+  const perLayer = 2 * D + 2 * D * D + 2 * D * kvDim + 3 * D * F;
+  return vocabSize * D + cfg.nLayers * perLayer + D + D * vocabSize + vocabSize;
+}
+
+// --- 4. İleri Yayılım (RMSNorm + GQA + RoPE + Causal Mask + SwiGLU) ---
 
 function forwardSingleLayer(
   cfg: TransformerConfig,
@@ -807,22 +1019,26 @@ function forwardSingleLayer(
 ): LayerCache {
   const D = cfg.dModel;
   const H = cfg.nHeads;
+  const kvH = cfg.nKvHeads;
   const dk = cfg.headDim;
+  const kvDim = kvH * dk;
+  const groupSize = Math.max(1, Math.floor(H / kvH));
   const F = cfg.dFF;
   const scale = 1 / Math.sqrt(dk);
 
-  const ln1 = layerNormForward(currentX, lp.ln1Gamma, lp.ln1Beta, T, D, cfg.normEps);
-  const qRaw = matMulAddBias(ln1.out, lp.wq, null, T, D, D);
-  const kRaw = matMulAddBias(ln1.out, lp.wk, null, T, D, D);
-  const vRaw = matMulAddBias(ln1.out, lp.wv, null, T, D, D);
+  const rms1 = rmsNormForward(currentX, lp.rms1Gamma, T, D, cfg.normEps);
+  const qRaw = matMulAddBias(rms1.out, lp.wq, null, T, D, D);
+  const kRaw = matMulAddBias(rms1.out, lp.wk, null, T, D, kvDim);
+  const vRaw = matMulAddBias(rms1.out, lp.wv, null, T, D, kvDim);
 
   const qRope = new Float64Array(qRaw);
   const kRope = new Float64Array(kRaw);
   for (let t = 0; t < T; t++) {
     for (let h = 0; h < H; h++) {
-      const off = t * D + h * dk;
-      applyRopeInPlace(qRope, off, t, dk, cfg.ropeBase, false);
-      applyRopeInPlace(kRope, off, t, dk, cfg.ropeBase, false);
+      applyRopeInPlace(qRope, t * D + h * dk, t, dk, cfg.ropeBase, false);
+    }
+    for (let kvh = 0; kvh < kvH; kvh++) {
+      applyRopeInPlace(kRope, t * kvDim + kvh * dk, t, dk, cfg.ropeBase, false);
     }
   }
 
@@ -833,13 +1049,15 @@ function forwardSingleLayer(
 
   for (let h = 0; h < H; h++) {
     const hOff = h * dk;
+    const kvh = Math.floor(h / groupSize);
+    const kvOff = kvh * dk;
     const matOff = h * T * T;
     for (let i = 0; i < T; i++) {
       let maxScore = -Infinity;
+      const qiOff = i * D + hOff;
       for (let j = 0; j < T; j++) {
         let dot = 0;
-        const qiOff = i * D + hOff;
-        const kjOff = j * D + hOff;
+        const kjOff = j * kvDim + kvOff;
         for (let d = 0; d < dk; d++) {
           dot += qRope[qiOff + d] * kRope[kjOff + d];
         }
@@ -865,7 +1083,7 @@ function forwardSingleLayer(
       for (let d = 0; d < dk; d++) {
         let out = 0;
         for (let j = 0; j <= i; j++) {
-          out += attnWeights[matOff + i * T + j] * vRaw[j * D + hOff + d];
+          out += attnWeights[matOff + i * T + j] * vRaw[j * kvDim + kvOff + d];
         }
         attnConcat[i * D + hOff + d] = out;
       }
@@ -876,21 +1094,25 @@ function forwardSingleLayer(
   const xMid = new Float64Array(T * D);
   for (let idx = 0; idx < xMid.length; idx++) xMid[idx] = currentX[idx] + attnProj[idx];
 
-  const ln2 = layerNormForward(xMid, lp.ln2Gamma, lp.ln2Beta, T, D, cfg.normEps);
-  const ffPre = matMulAddBias(ln2.out, lp.w1, lp.b1, T, D, F);
-  const ffAct = new Float64Array(ffPre.length);
-  for (let idx = 0; idx < ffPre.length; idx++) ffAct[idx] = geluForward(ffPre[idx]);
-  const ffOut = matMulAddBias(ffAct, lp.w2, lp.b2, T, F, D);
+  const rms2 = rmsNormForward(xMid, lp.rms2Gamma, T, D, cfg.normEps);
+  const ffGatePre = matMulAddBias(rms2.out, lp.wGate, null, T, D, F);
+  const ffUp = matMulAddBias(rms2.out, lp.wUp, null, T, D, F);
+  const ffAct = new Float64Array(T * F);
+  for (let idx = 0; idx < ffAct.length; idx++) {
+    const g = ffGatePre[idx];
+    const sig = 1 / (1 + Math.exp(-Math.max(-45, Math.min(45, g))));
+    ffAct[idx] = g * sig * ffUp[idx];
+  }
+  const ffOut = matMulAddBias(ffAct, lp.wDown, null, T, F, D);
 
   const xOut = new Float64Array(T * D);
   for (let idx = 0; idx < xOut.length; idx++) xOut[idx] = xMid[idx] + ffOut[idx];
 
   return {
     xIn: currentX,
-    ln1Mean: ln1.mean,
-    ln1InvStd: ln1.invStd,
-    ln1Norm: ln1.norm,
-    ln1Out: ln1.out,
+    rms1Inv: rms1.invRms,
+    rms1Norm: rms1.norm,
+    rms1Out: rms1.out,
     qRaw,
     kRaw,
     vRaw,
@@ -902,11 +1124,11 @@ function forwardSingleLayer(
     attnConcat,
     attnProj,
     xMid,
-    ln2Mean: ln2.mean,
-    ln2InvStd: ln2.invStd,
-    ln2Norm: ln2.norm,
-    ln2Out: ln2.out,
-    ffPre,
+    rms2Inv: rms2.invRms,
+    rms2Norm: rms2.norm,
+    rms2Out: rms2.out,
+    ffGatePre,
+    ffUp,
     ffAct,
     ffOut,
     xOut,
@@ -923,79 +1145,63 @@ function backwardSingleLayer(
 ): Float64Array {
   const D = cfg.dModel;
   const H = cfg.nHeads;
+  const kvH = cfg.nKvHeads;
   const dk = cfg.headDim;
+  const kvDim = kvH * dk;
+  const groupSize = Math.max(1, Math.floor(H / kvH));
   const F = cfg.dFF;
   const scale = 1 / Math.sqrt(dk);
 
   const dFfOut = dCurrentX;
   const dXMid = new Float64Array(dCurrentX);
 
+  // 1. SwiGLU backward
   const dFfAct = new Float64Array(T * F);
-  for (let t = 0; t < T; t++) {
-    const oOff = t * D;
-    const aOff = t * F;
-    for (let j = 0; j < D; j++) {
-      const dy = dFfOut[oOff + j];
-      gl.b2[j] += dy;
-      for (let i = 0; i < F; i++) {
-        gl.w2[i * D + j] += lc.ffAct[aOff + i] * dy;
-        dFfAct[aOff + i] += dy * lp.w2[i * D + j];
-      }
-    }
+  matMulBackwardAccum(lc.ffAct, lp.wDown, dFfOut, gl.wDown, dFfAct, T, F, D);
+
+  const dGate = new Float64Array(T * F);
+  const dUp = new Float64Array(T * F);
+  for (let idx = 0; idx < dFfAct.length; idx++) {
+    const da = dFfAct[idx];
+    const g = lc.ffGatePre[idx];
+    const u = lc.ffUp[idx];
+    const sig = 1 / (1 + Math.exp(-Math.max(-45, Math.min(45, g))));
+    const silu = g * sig;
+    dUp[idx] = da * silu;
+    const dSilu = da * u;
+    dGate[idx] = dSilu * sig * (1 + g * (1 - sig));
   }
 
-  const dFfPre = new Float64Array(T * F);
-  for (let idx = 0; idx < dFfPre.length; idx++) {
-    dFfPre[idx] = geluBackward(lc.ffPre[idx], dFfAct[idx]);
-  }
+  const dRms2Out = new Float64Array(T * D);
+  matMulBackwardAccum(lc.rms2Out, lp.wGate, dGate, gl.wGate, dRms2Out, T, D, F);
+  matMulBackwardAccum(lc.rms2Out, lp.wUp, dUp, gl.wUp, dRms2Out, T, D, F);
 
-  const dLn2Out = new Float64Array(T * D);
-  for (let t = 0; t < T; t++) {
-    const pOff = t * F;
-    const xOff = t * D;
-    for (let j = 0; j < F; j++) {
-      const dy = dFfPre[pOff + j];
-      gl.b1[j] += dy;
-      for (let i = 0; i < D; i++) {
-        gl.w1[i * F + j] += lc.ln2Out[xOff + i] * dy;
-        dLn2Out[xOff + i] += dy * lp.w1[i * F + j];
-      }
-    }
-  }
-
-  const dXMidFromLn2 = layerNormBackward(
-    dLn2Out,
-    lc.ln2Norm,
-    lc.ln2InvStd,
-    lp.ln2Gamma,
-    gl.ln2Gamma,
-    gl.ln2Beta,
+  const dXMidFromRms2 = rmsNormBackward(
+    dRms2Out,
+    lc.rms2Norm,
+    lc.rms2Inv,
+    lp.rms2Gamma,
+    gl.rms2Gamma,
     T,
     D
   );
-  for (let idx = 0; idx < dXMid.length; idx++) dXMid[idx] += dXMidFromLn2[idx];
+  for (let idx = 0; idx < dXMid.length; idx++) dXMid[idx] += dXMidFromRms2[idx];
 
+  // 2. Attention Wo backward
   const dAttnProj = dXMid;
   const dXIn = new Float64Array(dXMid);
-
   const dAttnConcat = new Float64Array(T * D);
-  for (let t = 0; t < T; t++) {
-    const off = t * D;
-    for (let j = 0; j < D; j++) {
-      const dy = dAttnProj[off + j];
-      for (let i = 0; i < D; i++) {
-        gl.wo[i * D + j] += lc.attnConcat[off + i] * dy;
-        dAttnConcat[off + i] += dy * lp.wo[i * D + j];
-      }
-    }
-  }
+  matMulBackwardAccum(lc.attnConcat, lp.wo, dAttnProj, gl.wo, dAttnConcat, T, D, D);
 
+  // 3. GQA Attention backward
   const dQRope = new Float64Array(T * D);
-  const dKRope = new Float64Array(T * D);
-  const dVRaw = new Float64Array(T * D);
+  const dKRope = new Float64Array(T * kvDim);
+  const dVRaw = new Float64Array(T * kvDim);
 
   for (let h = 0; h < H; h++) {
     const hOff = h * dk;
+    const kvh = Math.floor(h / groupSize);
+    const kvOff = kvh * dk;
     const matOff = h * T * T;
     for (let i = 0; i < T; i++) {
       const dA = new Float64Array(i + 1);
@@ -1004,8 +1210,8 @@ function backwardSingleLayer(
         let dotGrad = 0;
         for (let d = 0; d < dk; d++) {
           const doVal = dAttnConcat[i * D + hOff + d];
-          dVRaw[j * D + hOff + d] += aw * doVal;
-          dotGrad += doVal * lc.vRaw[j * D + hOff + d];
+          dVRaw[j * kvDim + kvOff + d] += aw * doVal;
+          dotGrad += doVal * lc.vRaw[j * kvDim + kvOff + d];
         }
         dA[j] = dotGrad;
       }
@@ -1014,11 +1220,11 @@ function backwardSingleLayer(
       for (let j = 0; j <= i; j++) {
         dotADa += lc.attnWeights[matOff + i * T + j] * dA[j];
       }
+      const qiOff = i * D + hOff;
       for (let j = 0; j <= i; j++) {
         const aw = lc.attnWeights[matOff + i * T + j];
         const dScore = aw * (dA[j] - dotADa) * scale;
-        const qiOff = i * D + hOff;
-        const kjOff = j * D + hOff;
+        const kjOff = j * kvDim + kvOff;
         for (let d = 0; d < dk; d++) {
           dQRope[qiOff + d] += dScore * lc.kRope[kjOff + d];
           dKRope[kjOff + d] += dScore * lc.qRope[qiOff + d];
@@ -1027,44 +1233,33 @@ function backwardSingleLayer(
     }
   }
 
-  const dQRaw = new Float64Array(dQRope);
-  const dKRaw = new Float64Array(dKRope);
+  // Inverse RoPE on dQ and dK
+  const dQRaw = dQRope;
+  const dKRaw = dKRope;
   for (let t = 0; t < T; t++) {
     for (let h = 0; h < H; h++) {
-      const off = t * D + h * dk;
-      applyRopeInPlace(dQRaw, off, t, dk, cfg.ropeBase, true);
-      applyRopeInPlace(dKRaw, off, t, dk, cfg.ropeBase, true);
+      applyRopeInPlace(dQRaw, t * D + h * dk, t, dk, cfg.ropeBase, true);
+    }
+    for (let kvh = 0; kvh < kvH; kvh++) {
+      applyRopeInPlace(dKRaw, t * kvDim + kvh * dk, t, dk, cfg.ropeBase, true);
     }
   }
 
-  const dLn1Out = new Float64Array(T * D);
-  for (let t = 0; t < T; t++) {
-    const off = t * D;
-    for (let j = 0; j < D; j++) {
-      const gq = dQRaw[off + j];
-      const gk = dKRaw[off + j];
-      const gv = dVRaw[off + j];
-      for (let i = 0; i < D; i++) {
-        const xi = lc.ln1Out[off + i];
-        gl.wq[i * D + j] += xi * gq;
-        gl.wk[i * D + j] += xi * gk;
-        gl.wv[i * D + j] += xi * gv;
-        dLn1Out[off + i] += gq * lp.wq[i * D + j] + gk * lp.wk[i * D + j] + gv * lp.wv[i * D + j];
-      }
-    }
-  }
+  const dRms1Out = new Float64Array(T * D);
+  matMulBackwardAccum(lc.rms1Out, lp.wq, dQRaw, gl.wq, dRms1Out, T, D, D);
+  matMulBackwardAccum(lc.rms1Out, lp.wk, dKRaw, gl.wk, dRms1Out, T, D, kvDim);
+  matMulBackwardAccum(lc.rms1Out, lp.wv, dVRaw, gl.wv, dRms1Out, T, D, kvDim);
 
-  const dXInFromLn1 = layerNormBackward(
-    dLn1Out,
-    lc.ln1Norm,
-    lc.ln1InvStd,
-    lp.ln1Gamma,
-    gl.ln1Gamma,
-    gl.ln1Beta,
+  const dXInFromRms1 = rmsNormBackward(
+    dRms1Out,
+    lc.rms1Norm,
+    lc.rms1Inv,
+    lp.rms1Gamma,
+    gl.rms1Gamma,
     T,
     D
   );
-  for (let idx = 0; idx < dXIn.length; idx++) dXIn[idx] += dXInFromLn1[idx];
+  for (let idx = 0; idx < dXIn.length; idx++) dXIn[idx] += dXInFromRms1[idx];
   return dXIn;
 }
 
@@ -1094,8 +1289,8 @@ export function transformerForward(
     currentX = lc.xOut;
   }
 
-  const lnF = layerNormForward(currentX, weights.lnFGamma, weights.lnFBeta, T, D, cfg.normEps);
-  const logits = matMulAddBias(lnF.out, weights.lmHeadW, weights.lmHeadB, T, D, vocabSize);
+  const rmsF = rmsNormForward(currentX, weights.rmsFGamma, T, D, cfg.normEps);
+  const logits = matMulAddBias(rmsF.out, weights.lmHeadW, weights.lmHeadB, T, D, vocabSize);
   const probs = new Float64Array(T * vocabSize);
 
   for (let t = 0; t < T; t++) {
@@ -1119,16 +1314,15 @@ export function transformerForward(
     tokenIds: seqIds,
     xEmb,
     layers: layerCaches,
-    lnFMean: lnF.mean,
-    lnFInvStd: lnF.invStd,
-    lnFNorm: lnF.norm,
-    lnFOut: lnF.out,
+    rmsFInv: rmsF.invRms,
+    rmsFNorm: rmsF.norm,
+    rmsFOut: rmsF.out,
     logits,
     probs,
   };
 }
 
-// --- 5. Analitik Geri Yayılım + Gerçek Activation Checkpointing + KV-Cache ---
+// --- 5. Analitik Geri Yayılım + Gerçek Activation Checkpointing + GQA KV-Cache ---
 
 export function transformerBackwardFromLogitGrad(
   cfg: TransformerConfig,
@@ -1141,28 +1335,15 @@ export function transformerBackwardFromLogitGrad(
   const T = cache.seqLen;
   const D = cfg.dModel;
 
-  const dLnFOut = new Float64Array(T * D);
-  for (let t = 0; t < T; t++) {
-    const lOff = t * vocabSize;
-    const xOff = t * D;
-    for (let v = 0; v < vocabSize; v++) {
-      const dl = dLogits[lOff + v];
-      if (dl === 0) continue;
-      grads.lmHeadB[v] += dl;
-      for (let i = 0; i < D; i++) {
-        grads.lmHeadW[i * vocabSize + v] += cache.lnFOut[xOff + i] * dl;
-        dLnFOut[xOff + i] += dl * weights.lmHeadW[i * vocabSize + v];
-      }
-    }
-  }
+  const dRmsFOut = new Float64Array(T * D);
+  matMulBackwardAccum(cache.rmsFOut, weights.lmHeadW, dLogits, grads.lmHeadW, dRmsFOut, T, D, vocabSize, grads.lmHeadB);
 
-  let dCurrentX = layerNormBackward(
-    dLnFOut,
-    cache.lnFNorm,
-    cache.lnFInvStd,
-    weights.lnFGamma,
-    grads.lnFGamma,
-    grads.lnFBeta,
+  let dCurrentX = rmsNormBackward(
+    dRmsFOut,
+    cache.rmsFNorm,
+    cache.rmsFInv,
+    weights.rmsFGamma,
+    grads.rmsFGamma,
     T,
     D
   );
@@ -1181,12 +1362,6 @@ export function transformerBackwardFromLogitGrad(
   }
 }
 
-/**
- * Gerçek Activation Checkpointing (Gradient Checkpointing):
- * İleri yayılımda yalnızca her katmanın giriş vektörü (xIn) saklanır; ara Q/K/V,
- * Attention skorları ve FFN matrisleri atılır ve geri yayılımda katman başına
- * yeniden hesaplanarak tepe aktivasyon belleği ciddi biçimde düşürülür.
- */
 export function transformerForwardAndBackwardCheckpointed(
   cfg: TransformerConfig,
   weights: ModelWeights,
@@ -1213,11 +1388,10 @@ export function transformerForwardAndBackwardCheckpointed(
     layerInputs.push(currentX);
     const tmp = forwardSingleLayer(cfg, weights.layers[l], currentX, T);
     currentX = tmp.xOut;
-    // tmp referansı döngü sonunda GC için serbest kalır — ara aktivasyonlar tutulmaz!
   }
 
-  const lnF = layerNormForward(currentX, weights.lnFGamma, weights.lnFBeta, T, D, cfg.normEps);
-  const logits = matMulAddBias(lnF.out, weights.lmHeadW, weights.lmHeadB, T, D, vocabSize);
+  const rmsF = rmsNormForward(currentX, weights.rmsFGamma, T, D, cfg.normEps);
+  const logits = matMulAddBias(rmsF.out, weights.lmHeadW, weights.lmHeadB, T, D, vocabSize);
   const probs = new Float64Array(T * vocabSize);
   for (let t = 0; t < T; t++) {
     const off = t * vocabSize;
@@ -1250,33 +1424,19 @@ export function transformerForwardAndBackwardCheckpointed(
     }
   }
 
-  const dLnFOut = new Float64Array(T * D);
-  for (let t = 0; t < T; t++) {
-    const lOff = t * vocabSize;
-    const xOff = t * D;
-    for (let v = 0; v < vocabSize; v++) {
-      const dl = dLogits[lOff + v];
-      if (dl === 0) continue;
-      grads.lmHeadB[v] += dl;
-      for (let i = 0; i < D; i++) {
-        grads.lmHeadW[i * vocabSize + v] += lnF.out[xOff + i] * dl;
-        dLnFOut[xOff + i] += dl * weights.lmHeadW[i * vocabSize + v];
-      }
-    }
-  }
+  const dRmsFOut = new Float64Array(T * D);
+  matMulBackwardAccum(rmsF.out, weights.lmHeadW, dLogits, grads.lmHeadW, dRmsFOut, T, D, vocabSize, grads.lmHeadB);
 
-  let dCurrentX = layerNormBackward(
-    dLnFOut,
-    lnF.norm,
-    lnF.invStd,
-    weights.lnFGamma,
-    grads.lnFGamma,
-    grads.lnFBeta,
+  let dCurrentX = rmsNormBackward(
+    dRmsFOut,
+    rmsF.norm,
+    rmsF.invRms,
+    weights.rmsFGamma,
+    grads.rmsFGamma,
     T,
     D
   );
 
-  // Katmanları ters sırada recompute + backward!
   for (let l = cfg.nLayers - 1; l >= 0; l--) {
     const recomputed = forwardSingleLayer(cfg, weights.layers[l], layerInputs[l], T);
     dCurrentX = backwardSingleLayer(cfg, weights.layers[l], grads.layers[l], recomputed, dCurrentX, T);
@@ -1294,22 +1454,21 @@ export function transformerForwardAndBackwardCheckpointed(
   return { loss: lossSum / active, activePositions: active };
 }
 
-export function createKvCache(cfg: TransformerConfig, maxLen = 256): KvCache {
-  const D = cfg.dModel;
+export function createKvCache(cfg: TransformerConfig, maxLen = 512): KvCache {
+  const kvDim = cfg.nKvHeads * cfg.headDim;
   return {
     maxLen,
     length: 0,
     layers: Array.from({ length: cfg.nLayers }, () => ({
-      k: new Float64Array(maxLen * D),
-      v: new Float64Array(maxLen * D),
+      k: new Float64Array(maxLen * kvDim),
+      v: new Float64Array(maxLen * kvDim),
     })),
   };
 }
 
 /**
- * Gerçek KV-Cache İleri Yayılımı (Tek token decode veya prefill):
- * Geçmiş tokenların K (RoPE uygulanmış) ve V vektörleri önbellekte tutulur;
- * her yeni token yalnızca 1×D projeksiyon ve 1×(pos+1) attention hesaplar.
+ * Gerçek GQA KV-Cache İleri Yayılımı:
+ * Yalnızca `nKvHeads` kadar K ve V vektörü saklar (MHA'ya kıyasla H/nKvHeads kat bellek tasarrufu).
  */
 export function transformerStepWithKvCache(
   cfg: TransformerConfig,
@@ -1320,7 +1479,10 @@ export function transformerStepWithKvCache(
 ): Float64Array {
   const D = cfg.dModel;
   const H = cfg.nHeads;
+  const kvH = cfg.nKvHeads;
   const dk = cfg.headDim;
+  const kvDim = kvH * dk;
+  const groupSize = Math.max(1, Math.floor(H / kvH));
   const F = cfg.dFF;
   const scale = 1 / Math.sqrt(dk);
   const pos = kv.length;
@@ -1333,20 +1495,21 @@ export function transformerStepWithKvCache(
   for (let l = 0; l < cfg.nLayers; l++) {
     const lp = weights.layers[l];
     const cl = kv.layers[l];
-    const ln1 = layerNormForward(x, lp.ln1Gamma, lp.ln1Beta, 1, D, cfg.normEps);
+    const rms1 = rmsNormForward(x, lp.rms1Gamma, 1, D, cfg.normEps);
 
-    const q = matMulAddBias(ln1.out, lp.wq, null, 1, D, D);
-    const k = matMulAddBias(ln1.out, lp.wk, null, 1, D, D);
-    const v = matMulAddBias(ln1.out, lp.wv, null, 1, D, D);
+    const q = matMulAddBias(rms1.out, lp.wq, null, 1, D, D);
+    const k = matMulAddBias(rms1.out, lp.wk, null, 1, D, kvDim);
+    const v = matMulAddBias(rms1.out, lp.wv, null, 1, D, kvDim);
 
     for (let h = 0; h < H; h++) {
       applyRopeInPlace(q, h * dk, pos, dk, cfg.ropeBase, false);
-      applyRopeInPlace(k, h * dk, pos, dk, cfg.ropeBase, false);
+    }
+    for (let kvh = 0; kvh < kvH; kvh++) {
+      applyRopeInPlace(k, kvh * dk, pos, dk, cfg.ropeBase, false);
     }
 
-    // Cache'e yaz
-    cl.k.set(k, pos * D);
-    cl.v.set(v, pos * D);
+    cl.k.set(k, pos * kvDim);
+    cl.v.set(v, pos * kvDim);
 
     const attnConcat = new Float64Array(D);
     const seqLenNow = pos + 1;
@@ -1354,10 +1517,11 @@ export function transformerStepWithKvCache(
 
     for (let h = 0; h < H; h++) {
       const hOff = h * dk;
+      const kvOff = Math.floor(h / groupSize) * dk;
       let maxS = -Infinity;
       for (let j = 0; j < seqLenNow; j++) {
         let dot = 0;
-        const kOff = j * D + hOff;
+        const kOff = j * kvDim + kvOff;
         for (let d = 0; d < dk; d++) dot += q[hOff + d] * cl.k[kOff + d];
         const s = dot * scale;
         scores[j] = s;
@@ -1373,7 +1537,7 @@ export function transformerStepWithKvCache(
       for (let d = 0; d < dk; d++) {
         let acc = 0;
         for (let j = 0; j < seqLenNow; j++) {
-          acc += scores[j] * inv * cl.v[j * D + hOff + d];
+          acc += scores[j] * inv * cl.v[j * kvDim + kvOff + d];
         }
         attnConcat[hOff + d] = acc;
       }
@@ -1383,11 +1547,16 @@ export function transformerStepWithKvCache(
     const xMid = new Float64Array(D);
     for (let i = 0; i < D; i++) xMid[i] = x[i] + attnProj[i];
 
-    const ln2 = layerNormForward(xMid, lp.ln2Gamma, lp.ln2Beta, 1, D, cfg.normEps);
-    const ffPre = matMulAddBias(ln2.out, lp.w1, lp.b1, 1, D, F);
+    const rms2 = rmsNormForward(xMid, lp.rms2Gamma, 1, D, cfg.normEps);
+    const ffGatePre = matMulAddBias(rms2.out, lp.wGate, null, 1, D, F);
+    const ffUp = matMulAddBias(rms2.out, lp.wUp, null, 1, D, F);
     const ffAct = new Float64Array(F);
-    for (let i = 0; i < F; i++) ffAct[i] = geluForward(ffPre[i]);
-    const ffOut = matMulAddBias(ffAct, lp.w2, lp.b2, 1, F, D);
+    for (let i = 0; i < F; i++) {
+      const g = ffGatePre[i];
+      const sig = 1 / (1 + Math.exp(-Math.max(-45, Math.min(45, g))));
+      ffAct[i] = g * sig * ffUp[i];
+    }
+    const ffOut = matMulAddBias(ffAct, lp.wDown, null, 1, F, D);
 
     const xOut = new Float64Array(D);
     for (let i = 0; i < D; i++) xOut[i] = xMid[i] + ffOut[i];
@@ -1395,8 +1564,8 @@ export function transformerStepWithKvCache(
   }
 
   kv.length = pos + 1;
-  const lnF = layerNormForward(x, weights.lnFGamma, weights.lnFBeta, 1, D, cfg.normEps);
-  return matMulAddBias(lnF.out, weights.lmHeadW, weights.lmHeadB, 1, D, vocabSize);
+  const rmsF = rmsNormForward(x, weights.rmsFGamma, 1, D, cfg.normEps);
+  return matMulAddBias(rmsF.out, weights.lmHeadW, weights.lmHeadB, 1, D, vocabSize);
 }
 
 export function computeSequenceLossAndGrad(
@@ -1418,7 +1587,6 @@ export function computeSequenceLossAndGrad(
     const off = t * vocabSize;
     const pTarget = Math.max(1e-12, cache.probs[off + targetId]);
     lossSum += -Math.log(pTarget);
-    // Legendary gradient identity: dL / dz_i = (p_i - y_i) / N
     for (let v = 0; v < vocabSize; v++) {
       dLogits[off + v] = (cache.probs[off + v] - (v === targetId ? 1 : 0)) * invN;
     }
@@ -1453,7 +1621,7 @@ export function applyOptimizerStep(
   step: number,
   lr: number,
   weightDecay = 0.01,
-  clipNorm = 5.0
+  clipNorm = 1.0
 ): number {
   const gNorm = computeGradNorm(refs);
   const clipScale = gNorm > clipNorm ? clipNorm / gNorm : 1.0;
@@ -1479,7 +1647,6 @@ export function applyOptimizerStep(
         const vHat = v[i] / b2Corr;
         data[i] -= lr * (mHat / (Math.sqrt(vHat) + eps));
       } else {
-        // AdamW: decoupled weight decay!
         if (decay) data[i] *= 1 - lr * weightDecay;
         m[i] = beta1 * m[i] + (1 - beta1) * g;
         v[i] = beta2 * v[i] + (1 - beta2) * g * g;
@@ -1493,7 +1660,7 @@ export function applyOptimizerStep(
   return gNorm;
 }
 
-// --- 6b. Ölçekleme Yardımcıları: Sliding Window, Length-Bucket Batching, Cosine Warmup, Flat Transfer ---
+// --- 6b. Ölçekleme Yardımcıları ---
 
 export function computeScheduledLr(
   stepIdx: number,
@@ -1513,10 +1680,6 @@ export function computeScheduledLr(
   return peakLr * (minLrRatio + (1 - minLrRatio) * cosine);
 }
 
-/**
- * Uzun belgeleri sessizce kesmek (truncate) yerine kayan pencere (sliding window)
- * ile maxSeqLen boyutunda örtüşen eğitim bloklarına böler.
- */
 export function chunkSequenceSlidingWindow(
   ids: number[],
   maxSeqLen: number,
@@ -1535,11 +1698,6 @@ export function chunkSequenceSlidingWindow(
   return chunks;
 }
 
-/**
- * Dinamik Uzunluk Gruplamalı (Length-Sorted Bucket) Mini-Batching:
- * Benzer uzunluktaki dizileri aynı batch'e koyarak gereksiz dolgu (padding) oranını
- * en aza indirir ve gerçek paddingWastePct yüzdesini raporlar.
- */
 export function bucketAndBatchSequences(
   sequences: number[][],
   batchSize: number,
@@ -1559,7 +1717,6 @@ export function bucketAndBatchSequences(
     batches.push(chunk);
   }
 
-  // Deterministik veya rastgele batch karıştırma (sıralı uzunluk yanlılığını önler)
   if (seed !== undefined && batches.length > 1) {
     let s = seed >>> 0 || 1;
     for (let i = batches.length - 1; i > 0; i--) {
@@ -1577,12 +1734,12 @@ export function bucketAndBatchSequences(
 }
 
 export function exportFlatWeights(w: ModelWeights): Float64Array {
-  const dummy = createZeroGrads(w);
-  const refs = collectParamRefs(w, dummy, dummy, dummy);
-  const total = refs.reduce((s, r) => s + r.data.length, 0);
+  const zero = createZeroGrads(w);
+  const pairs = collectWeightGradPairs(w, zero);
+  const total = pairs.reduce((s, r) => s + r.data.length, 0);
   const flat = new Float64Array(total);
   let off = 0;
-  for (const r of refs) {
+  for (const r of pairs) {
     flat.set(r.data, off);
     off += r.data.length;
   }
@@ -1590,10 +1747,10 @@ export function exportFlatWeights(w: ModelWeights): Float64Array {
 }
 
 export function importFlatWeights(flat: Float64Array, target: ModelWeights): void {
-  const dummy = createZeroGrads(target);
-  const refs = collectParamRefs(target, dummy, dummy, dummy);
+  const zero = createZeroGrads(target);
+  const pairs = collectWeightGradPairs(target, zero);
   let off = 0;
-  for (const r of refs) {
+  for (const r of pairs) {
     r.data.set(flat.subarray(off, off + r.data.length));
     off += r.data.length;
   }
@@ -1655,19 +1812,19 @@ export function computeMemoryReport(
   batchSize = 4
 ): MemoryReport {
   const paramCount = countParameters(weights);
-  // Float64Array = 8 byte/eleman (AdamW m + v = 2x ek bellek)
   const paramMemoryKb = Number(((paramCount * 8) / 1024).toFixed(1));
   const optimizerMemoryKb = Number(((paramCount * 8 * 2) / 1024).toFixed(1));
   const D = cfg.dModel;
   const H = cfg.nHeads;
+  const kvDim = cfg.nKvHeads * cfg.headDim;
   const F = cfg.dFF;
   const T = Math.min(seqLen, cfg.maxSeqLen);
   const floatsPerLayerStd =
-    T * D * 12 + // xIn, ln1Norm/Out, q/k/vRaw, q/kRope, attnConcat/Proj, xMid, ln2Norm/Out
-    H * T * T * 3 + // attnScoresRaw/Masked/Weights
-    T * F * 2; // ffPre, ffAct
+    T * D * 8 +      // xIn, rms1Norm/Out, qRaw/Rope, attnConcat/Proj, xMid, rms2Norm/Out
+    T * kvDim * 5 +  // kRaw/Rope, vRaw, dKRope, dVRaw
+    H * T * T * 3 +  // attnScoresRaw/Masked/Weights
+    T * F * 3;       // ffGatePre, ffUp, ffAct
   const stdFloats = batchSize * cfg.nLayers * floatsPerLayerStd;
-  // Activation checkpointing yalnızca katman girdisi + 1 aktif katmanın geçici belleğini tutar
   const ckptFloats = batchSize * (cfg.nLayers * T * D + floatsPerLayerStd);
   const stdKb = Number(((stdFloats * 8) / 1024).toFixed(1));
   const ckptKb = Number(((ckptFloats * 8) / 1024).toFixed(1));
@@ -1732,25 +1889,16 @@ function blobToF64(raw: unknown, len: number): Float64Array {
 }
 
 function serializeWeights(w: ModelWeights): Buffer {
-  const dummy = createZeroGrads(w);
-  const refs = collectParamRefs(w, dummy, dummy, dummy);
-  const totalFloats = refs.reduce((s, r) => s + r.data.length, 0);
-  const merged = new Float64Array(totalFloats);
-  let off = 0;
-  for (const r of refs) {
-    merged.set(r.data, off);
-    off += r.data.length;
-  }
-  return f64ToBlob(merged);
+  return f64ToBlob(exportFlatWeights(w));
 }
 
 function deserializeWeights(raw: unknown, target: ModelWeights): void {
-  const dummy = createZeroGrads(target);
-  const refs = collectParamRefs(target, dummy, dummy, dummy);
-  const totalFloats = refs.reduce((s, r) => s + r.data.length, 0);
+  const zero = createZeroGrads(target);
+  const pairs = collectWeightGradPairs(target, zero);
+  const totalFloats = pairs.reduce((s, r) => s + r.data.length, 0);
   const merged = blobToF64(raw, totalFloats);
   let off = 0;
-  for (const r of refs) {
+  for (const r of pairs) {
     r.data.set(merged.subarray(off, off + r.data.length));
     off += r.data.length;
   }
@@ -1837,7 +1985,6 @@ export function ensureDb(): DatabaseSync {
       points_json TEXT NOT NULL
     );
   `);
-  // Eski DB şemalarından güvenli geçiş: val_loss sütunu yoksa ekle
   try {
     db.exec('ALTER TABLE gpt_history ADD COLUMN val_loss REAL;');
   } catch {
@@ -1895,6 +2042,7 @@ export function saveCheckpoint(db: DatabaseSync, st: EngineState): void {
     serializeWeights(st.adamV),
     now
   );
+  setMeta(db, 'config_json', JSON.stringify(st.cfg));
   setMeta(db, 'step', String(st.step));
   setMeta(db, 'total_tokens', String(st.totalTokensTrained));
   setMeta(db, 'current_loss', String(st.currentLoss));
@@ -1951,7 +2099,17 @@ export function loadEngine(db: DatabaseSync): EngineState {
   const tokenToId = new Map<string, number>();
   vocab.forEach((t, i) => tokenToId.set(t, i));
 
-  const weights = initWeights(DEFAULT_CONFIG, vocab.length, 20261223);
+  let cfg = DEFAULT_CONFIG;
+  const rawCfg = getMeta(db, 'config_json', '');
+  if (rawCfg) {
+    try {
+      cfg = normalizeConfig(JSON.parse(rawCfg) as Partial<TransformerConfig>);
+    } catch {
+      cfg = DEFAULT_CONFIG;
+    }
+  }
+
+  const weights = initWeights(cfg, vocab.length, 20261223);
   const adamM = createZeroGrads(weights);
   const adamV = createZeroGrads(weights);
   deserializeWeights(row.weights_blob, weights);
@@ -1959,7 +2117,7 @@ export function loadEngine(db: DatabaseSync): EngineState {
   deserializeWeights(row.v_blob, adamV);
 
   const st: EngineState = {
-    cfg: DEFAULT_CONFIG,
+    cfg,
     bpe: { vocab, tokenToId, merges },
     weights,
     adamM,
@@ -1973,7 +2131,7 @@ export function loadEngine(db: DatabaseSync): EngineState {
     bestStep: parseNullableNum(getMeta(db, 'best_step', '')),
     lastGradNorm: Number(getMeta(db, 'last_grad_norm', '0')) || 0,
     lastOptimizer: (getMeta(db, 'last_optimizer', 'adamw') as OptimizerKind) || 'adamw',
-    lastLr: Number(getMeta(db, 'last_lr', '0.02')) || 0.02,
+    lastLr: Number(getMeta(db, 'last_lr', '0.004')) || 0.004,
   };
   cachedEngine = st;
   return st;
@@ -2005,92 +2163,122 @@ export function getDatasetSplits(db: DatabaseSync): DatasetSplits {
       test: rows.filter((r) => r.split === 'test').map((r) => r.text),
     };
   }
-  // Eski DB uyumluluğu: gpt_corpus varsa onu train olarak yükle
-  const legacy = (db.prepare('SELECT text FROM gpt_corpus ORDER BY id ASC').all() as unknown as Array<{ text: string }>).map(
-    (r) => r.text
-  );
   return {
-    train: legacy.length > 0 ? legacy : [...DEFAULT_CORPUS],
+    train: [...DEFAULT_CORPUS],
     val: [...DEFAULT_VAL_CORPUS],
     test: [...DEFAULT_TEST_CORPUS],
   };
 }
 
-function ensureInitialized(db: DatabaseSync): void {
+function initializeFreshModelOnSplits(
+  db: DatabaseSync,
+  cfg: TransformerConfig,
+  splits: DatasetSplits,
+  targetMerges = 64
+): EngineState {
   const now = new Date().toISOString();
-  // Eski gpt_boot_v1 veritabanında bağımsız val/test splitleri yoksa sessizce doldur
-  const existingSplitCount = (
-    db.prepare('SELECT COUNT(*) AS cnt FROM gpt_dataset').get() as unknown as { cnt: number }
-  ).cnt;
-  if (getMeta(db, 'gpt_boot_v1', '') === 'true') {
-    if (existingSplitCount === 0) {
-      const splits = getDatasetSplits(db);
-      seedDatasetRows(db, splits, now);
-    }
-    return;
-  }
-
-  seedDatasetRows(db, { train: DEFAULT_CORPUS, val: DEFAULT_VAL_CORPUS, test: DEFAULT_TEST_CORPUS }, now);
-  for (const p of DEFAULT_SFT_PAIRS) {
-    db.prepare('INSERT INTO gpt_sft (prompt, response, created_at) VALUES (?, ?, ?)').run(p.prompt, p.response, now);
-  }
-  for (const pref of DEFAULT_PREFERENCE_PAIRS) {
-    db.prepare('INSERT INTO gpt_preferences (prompt, chosen, rejected, created_at) VALUES (?, ?, ?, ?)').run(
-      pref.prompt,
-      pref.chosen,
-      pref.rejected,
-      now
-    );
-  }
+  db.exec('DELETE FROM gpt_history; DELETE FROM gpt_best_checkpoint;');
 
   // SIFIR VERİ SIZINTISI: BPE sözlüğü YALNIZCA eğitim (train) seti üzerinde eğitilir!
-  const bpe = trainBpeTokenizer(DEFAULT_CORPUS, 64);
-  const weights = initWeights(DEFAULT_CONFIG, bpe.vocab.length, 20261223);
+  const bpe = trainBpeTokenizer(splits.train, targetMerges);
+  const weights = initWeights(cfg, bpe.vocab.length, 20261223);
   const adamM = createZeroGrads(weights);
   const adamV = createZeroGrads(weights);
 
-  const trainSeqs = DEFAULT_CORPUS.flatMap((line) =>
-    chunkSequenceSlidingWindow(encodeBpe(bpe, line, true).ids, DEFAULT_CONFIG.maxSeqLen)
+  const trainSeqs = splits.train.flatMap((line) =>
+    chunkSequenceSlidingWindow(encodeBpe(bpe, line, true).ids, cfg.maxSeqLen)
   );
-  const valSeqs = DEFAULT_VAL_CORPUS.flatMap((line) =>
-    chunkSequenceSlidingWindow(encodeBpe(bpe, line, true).ids, DEFAULT_CONFIG.maxSeqLen)
+  const valSeqs = splits.val.flatMap((line) =>
+    chunkSequenceSlidingWindow(encodeBpe(bpe, line, true).ids, cfg.maxSeqLen)
   );
-  const initTrainEval = evaluateDatasetLoss(DEFAULT_CONFIG, weights, trainSeqs, bpe.vocab.length);
-  const initValEval = evaluateDatasetLoss(DEFAULT_CONFIG, weights, valSeqs, bpe.vocab.length);
+  const initTrain = evaluateDatasetLoss(cfg, weights, trainSeqs, bpe.vocab.length);
+  const initVal = splits.val.length > 0 ? evaluateDatasetLoss(cfg, weights, valSeqs, bpe.vocab.length) : null;
 
   const st: EngineState = {
-    cfg: DEFAULT_CONFIG,
+    cfg,
     bpe,
     weights,
     adamM,
     adamV,
     step: 0,
     totalTokensTrained: 0,
-    currentLoss: initTrainEval.loss,
-    lastValLoss: initValEval.loss,
+    currentLoss: initTrain.loss,
+    lastValLoss: initVal ? initVal.loss : null,
     lastTestLoss: null,
-    bestValLoss: initValEval.loss,
-    bestStep: 0,
+    bestValLoss: initVal ? initVal.loss : null,
+    bestStep: initVal ? 0 : null,
     lastGradNorm: 0,
     lastOptimizer: 'adamw',
-    lastLr: 0.02,
+    lastLr: 0.004,
   };
   saveCheckpoint(db, st);
-  saveBestCheckpoint(db, st, initValEval.loss);
+  if (initVal) saveBestCheckpoint(db, st, initVal.loss);
   db.prepare(`
     INSERT INTO gpt_history (step, stage, optimizer, loss, val_loss, perplexity, grad_norm, lr, tokens_processed, created_at)
-    VALUES (0, 'pretrain', 'adamw', ?, ?, ?, 0, 0.02, 0, ?)
-  `).run(initTrainEval.loss, initValEval.loss, initTrainEval.perplexity, now);
+    VALUES (0, 'pretrain', 'adamw', ?, ?, ?, 0, 0.004, 0, ?)
+  `).run(initTrain.loss, st.lastValLoss, initTrain.perplexity, now);
 
-  setMeta(db, 'gpt_boot_v1', 'true');
   cachedEngine = st;
+  return st;
 }
 
-// --- 8. Eğitim: Pretrain, SFT (Prompt-Masked) ve DPO (Tercih Optimizasyonu) ---
+function ensureInitialized(db: DatabaseSync): void {
+  // Eski v1 (24d/2L GELU) DB'den veya ilk kurulumdan otomatik olarak v2 GQA+SwiGLU+RMSNorm 256d/8L mimarisine geç
+  if (getMeta(db, 'gpt_boot_v2_gqa_swiglu', '') === 'true') {
+    return;
+  }
 
-function getCorpusLines(db: DatabaseSync): string[] {
-  const rows = db.prepare('SELECT text FROM gpt_corpus ORDER BY id ASC').all() as unknown as Array<{ text: string }>;
-  return rows.map((r) => r.text);
+  const now = new Date().toISOString();
+  const existingSplits = getDatasetSplits(db);
+  const hasExistingData = (db.prepare('SELECT COUNT(*) AS cnt FROM gpt_dataset').get() as { cnt: number }).cnt > 0;
+  const splits = hasExistingData
+    ? existingSplits
+    : { train: [...DEFAULT_CORPUS], val: [...DEFAULT_VAL_CORPUS], test: [...DEFAULT_TEST_CORPUS] };
+
+  if (!hasExistingData) {
+    seedDatasetRows(db, splits, now);
+  }
+  const sftCnt = (db.prepare('SELECT COUNT(*) AS cnt FROM gpt_sft').get() as { cnt: number }).cnt;
+  if (sftCnt === 0) {
+    for (const p of DEFAULT_SFT_PAIRS) {
+      db.prepare('INSERT INTO gpt_sft (prompt, response, created_at) VALUES (?, ?, ?)').run(p.prompt, p.response, now);
+    }
+  }
+  const prefCnt = (db.prepare('SELECT COUNT(*) AS cnt FROM gpt_preferences').get() as { cnt: number }).cnt;
+  if (prefCnt === 0) {
+    for (const pref of DEFAULT_PREFERENCE_PAIRS) {
+      db.prepare('INSERT INTO gpt_preferences (prompt, chosen, rejected, created_at) VALUES (?, ?, ?, ?)').run(
+        pref.prompt,
+        pref.chosen,
+        pref.rejected,
+        now
+      );
+    }
+  }
+
+  initializeFreshModelOnSplits(db, DEFAULT_CONFIG, splits, 64);
+  setMeta(db, 'gpt_boot_v2_gqa_swiglu', 'true');
+}
+
+// --- 8. Mimari Değiştirme, Veri Kümesi Ayrımı, Eğitim (Pretrain / SFT / DPO) ---
+
+export function updateModelArchitecture(params: {
+  presetId?: ArchitecturePresetId;
+  dModel?: number;
+  nHeads?: number;
+  nKvHeads?: number;
+  nLayers?: number;
+  dFF?: number;
+  maxSeqLen?: number;
+}): TransformerStatusSnapshot {
+  const db = ensureDb();
+  const st = loadEngine(db);
+  const nextCfg = normalizeConfig(params);
+  const splits = getDatasetSplits(db);
+  const mergesCount = Math.max(8, Math.min(256, st.bpe.merges.length || 64));
+  initializeFreshModelOnSplits(db, nextCfg, splits, mergesCount);
+  setMeta(db, 'gpt_boot_v2_gqa_swiglu', 'true');
+  return getTransformerStatus();
 }
 
 export function updateDatasetSplits(params: {
@@ -2100,6 +2288,7 @@ export function updateDatasetSplits(params: {
   targetMerges?: number;
 }): TransformerStatusSnapshot {
   const db = ensureDb();
+  const currentSt = loadEngine(db);
   const cleanTrain = params.train.map((l) => l.trim()).filter((l) => l.length >= 2).slice(0, 400);
   if (cleanTrain.length === 0) throw new Error('En az bir eğitim (train) cümlesi gereklidir.');
 
@@ -2114,50 +2303,10 @@ export function updateDatasetSplits(params: {
     .slice(0, 120);
 
   const now = new Date().toISOString();
-  seedDatasetRows(db, { train: cleanTrain, val: cleanVal, test: cleanTest }, now);
-  db.exec('DELETE FROM gpt_history; DELETE FROM gpt_best_checkpoint;');
-
-  // SIFIR VERİ SIZINTISI: BPE sözlüğü YALNIZCA eğitim (train) verisi üzerinde eğitilir!
+  const nextSplits = { train: cleanTrain, val: cleanVal, test: cleanTest };
+  seedDatasetRows(db, nextSplits, now);
   const targetMerges = Math.max(8, Math.min(256, params.targetMerges ?? 64));
-  const bpe = trainBpeTokenizer(cleanTrain, targetMerges);
-  const weights = initWeights(DEFAULT_CONFIG, bpe.vocab.length, 20261223);
-  const adamM = createZeroGrads(weights);
-  const adamV = createZeroGrads(weights);
-
-  const trainSeqs = cleanTrain.flatMap((line) =>
-    chunkSequenceSlidingWindow(encodeBpe(bpe, line, true).ids, DEFAULT_CONFIG.maxSeqLen)
-  );
-  const valSeqs = cleanVal.flatMap((line) =>
-    chunkSequenceSlidingWindow(encodeBpe(bpe, line, true).ids, DEFAULT_CONFIG.maxSeqLen)
-  );
-  const initTrain = evaluateDatasetLoss(DEFAULT_CONFIG, weights, trainSeqs, bpe.vocab.length);
-  const initVal = evaluateDatasetLoss(DEFAULT_CONFIG, weights, valSeqs, bpe.vocab.length);
-
-  const st: EngineState = {
-    cfg: DEFAULT_CONFIG,
-    bpe,
-    weights,
-    adamM,
-    adamV,
-    step: 0,
-    totalTokensTrained: 0,
-    currentLoss: initTrain.loss,
-    lastValLoss: cleanVal.length > 0 ? initVal.loss : null,
-    lastTestLoss: null,
-    bestValLoss: cleanVal.length > 0 ? initVal.loss : null,
-    bestStep: cleanVal.length > 0 ? 0 : null,
-    lastGradNorm: 0,
-    lastOptimizer: 'adamw',
-    lastLr: 0.02,
-  };
-  saveCheckpoint(db, st);
-  if (cleanVal.length > 0) saveBestCheckpoint(db, st, initVal.loss);
-  db.prepare(`
-    INSERT INTO gpt_history (step, stage, optimizer, loss, val_loss, perplexity, grad_norm, lr, tokens_processed, created_at)
-    VALUES (0, 'pretrain', 'adamw', ?, ?, ?, 0, 0.02, 0, ?)
-  `).run(initTrain.loss, st.lastValLoss, initTrain.perplexity, now);
-
-  cachedEngine = st;
+  initializeFreshModelOnSplits(db, currentSt.cfg, nextSplits, targetMerges);
   return getTransformerStatus();
 }
 
@@ -2302,8 +2451,8 @@ export function runPretrainSteps(params: {
   const { trainSeqs, valSeqs } = encodeSplitsToWindows(db, st);
   if (trainSeqs.length === 0) throw new Error('Eğitim (train) kümesi boş.');
 
-  const numSteps = Math.max(1, Math.min(80, params.steps ?? 20));
-  const peakLr = Math.max(1e-4, Math.min(0.25, params.lr ?? 0.02));
+  const numSteps = Math.max(1, Math.min(80, params.steps ?? 10));
+  const peakLr = Math.max(1e-4, Math.min(0.25, params.lr ?? 0.004));
   const opt: OptimizerKind = params.optimizer ?? 'adamw';
   const wd = Math.max(0, Math.min(0.2, params.weightDecay ?? 0.01));
   const microBatch = Math.max(1, Math.min(trainSeqs.length, params.batchSize ?? Math.min(4, trainSeqs.length)));
@@ -2314,7 +2463,6 @@ export function runPretrainSteps(params: {
   const warmupSteps = Math.max(0, Math.min(numSteps, params.warmupSteps ?? Math.min(3, Math.floor(numSteps / 4))));
   const vocabSize = st.bpe.vocab.length;
 
-  // GERÇEK EĞİTİM ÖNCESİ DEĞERLENDİRME (tüm Train & Val split üzerinde ileri yayılım)
   const preTrainEval = evaluateDatasetLoss(st.cfg, st.weights, trainSeqs, vocabSize);
   const preValEval = valSeqs.length > 0 ? evaluateDatasetLoss(st.cfg, st.weights, valSeqs, vocabSize) : null;
   const lossBefore = preTrainEval.loss;
@@ -2390,7 +2538,6 @@ export function runPretrainSteps(params: {
     st.lastOptimizer = opt;
     st.lastLr = Number(effLr.toFixed(6));
 
-    // Ara geçmiş noktalarını güncelleme öncesi batch kaybı yerine son noktada post-update ile kaydet
     if (s < numSteps - 1 && (s + 1) % Math.max(1, Math.floor(numSteps / 10)) === 0) {
       db.prepare(`
         INSERT INTO gpt_history (step, stage, optimizer, loss, val_loss, perplexity, grad_norm, lr, tokens_processed, created_at)
@@ -2411,7 +2558,7 @@ export function runPretrainSteps(params: {
   const durationMs = Math.max(1, Math.round(performance.now() - tStart));
   const tokensPerSec = Math.round((tokensThisRun / durationMs) * 1000);
 
-  // KRİTİK DÜZELTME: Son ağırlık güncellemesinden SONRA tam Train & Val seti yeniden ölçülür!
+  // Son ağırlık güncellemesinden SONRA tam Train & Val seti yeniden ölçülür!
   const postTrainEval = evaluateDatasetLoss(st.cfg, st.weights, trainSeqs, vocabSize);
   const postValEval = valSeqs.length > 0 ? evaluateDatasetLoss(st.cfg, st.weights, valSeqs, vocabSize) : null;
 
@@ -2489,8 +2636,8 @@ export function runSftSteps(params: {
   }>;
   if (rows.length === 0) throw new Error('SFT çifti bulunamadı.');
 
-  const numSteps = Math.max(1, Math.min(40, params.steps ?? 10));
-  const lr = Math.max(1e-4, Math.min(0.15, params.lr ?? 0.015));
+  const numSteps = Math.max(1, Math.min(40, params.steps ?? 8));
+  const lr = Math.max(1e-4, Math.min(0.15, params.lr ?? 0.003));
   const vocabSize = st.bpe.vocab.length;
 
   const encodedPairs = rows.map((pair) => {
@@ -2509,7 +2656,6 @@ export function runSftSteps(params: {
     return Number((sum / encodedPairs.length).toFixed(4));
   };
 
-  // Gerçek güncelleme öncesi SFT kaybı
   const lossBefore = evalSftLoss();
   let lastBatchPreUpdateLoss = lossBefore;
 
@@ -2539,7 +2685,6 @@ export function runSftSteps(params: {
     st.lastLr = lr;
   }
 
-  // KRİTİK DÜZELTME: Son ağırlık güncellemesinden SONRA SFT yanıt kaybını yeniden ölç!
   const lossAfter = evalSftLoss();
   const { valSeqs } = encodeSplitsToWindows(db, st);
   const postVal = valSeqs.length > 0 ? evaluateDatasetLoss(st.cfg, st.weights, valSeqs, vocabSize) : null;
@@ -2588,7 +2733,7 @@ export function runDpoPreferenceStep(params: {
   const db = ensureDb();
   const st = loadEngine(db);
   const beta = Math.max(0.05, Math.min(2.0, params.beta ?? 0.4));
-  const lr = Math.max(1e-4, Math.min(0.1, params.lr ?? 0.015));
+  const lr = Math.max(1e-4, Math.min(0.1, params.lr ?? 0.01));
   const vocabSize = st.bpe.vocab.length;
 
   db.prepare('INSERT INTO gpt_preferences (prompt, chosen, rejected, created_at) VALUES (?, ?, ?, ?)').run(
@@ -2608,14 +2753,12 @@ export function runDpoPreferenceStep(params: {
   const lpPosBefore = sequenceLogProb(cPosBefore, vocabSize, startPos);
   const lpNegBefore = sequenceLogProb(cNegBefore, vocabSize, startPos);
 
-  // DPO-benzeri tercih kaybı: -log(sigmoid(beta * (log pi+ - log pi-)))
   const diff = beta * (lpPosBefore - lpNegBefore);
   const sig = 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, diff))));
   const dpoLoss = -Math.log(Math.max(1e-12, sig));
   const gradFactor = beta * (1 - sig);
 
   const grads = createZeroGrads(st.weights);
-  // Pozitif (chosen) olasılığını artır: -gradFactor * d(log pi+)/dz
   const dPosLogits = new Float64Array(cPosBefore.seqLen * vocabSize);
   for (let t = startPos; t < cPosBefore.seqLen - 1; t++) {
     const tgt = cPosBefore.tokenIds[t + 1];
@@ -2626,7 +2769,6 @@ export function runDpoPreferenceStep(params: {
   }
   transformerBackwardFromLogitGrad(st.cfg, st.weights, grads, cPosBefore, dPosLogits, vocabSize);
 
-  // Negatif (rejected) olasılığını düşür: +gradFactor * d(log pi-)/dz
   const dNegLogits = new Float64Array(cNegBefore.seqLen * vocabSize);
   for (let t = startPos; t < cNegBefore.seqLen - 1; t++) {
     const tgt = cNegBefore.tokenIds[t + 1];
@@ -2638,9 +2780,8 @@ export function runDpoPreferenceStep(params: {
   transformerBackwardFromLogitGrad(st.cfg, st.weights, grads, cNegBefore, dNegLogits, vocabSize);
 
   st.step += 1;
-  // Stale Pretrain/SFT momentum (adamM) küçük gradFactor ile çakışıp margin'i ters yöne itmesin
   const dpoRefs = collectParamRefs(st.weights, grads, createZeroGrads(st.weights), createZeroGrads(st.weights));
-  const gNorm = applyOptimizerStep(dpoRefs, 'sgd', st.step, lr, 0);
+  const gNorm = applyOptimizerStep(dpoRefs, 'sgd', st.step, lr, 0, 5.0);
   st.lastGradNorm = Number(gNorm.toFixed(4));
   st.lastOptimizer = 'sgd';
   st.lastLr = lr;
@@ -2698,21 +2839,17 @@ function cloneWeights(w: ModelWeights): ModelWeights {
   return {
     tokenEmb: new Float64Array(w.tokenEmb),
     layers: w.layers.map((l) => ({
-      ln1Gamma: new Float64Array(l.ln1Gamma),
-      ln1Beta: new Float64Array(l.ln1Beta),
+      rms1Gamma: new Float64Array(l.rms1Gamma),
       wq: new Float64Array(l.wq),
       wk: new Float64Array(l.wk),
       wv: new Float64Array(l.wv),
       wo: new Float64Array(l.wo),
-      ln2Gamma: new Float64Array(l.ln2Gamma),
-      ln2Beta: new Float64Array(l.ln2Beta),
-      w1: new Float64Array(l.w1),
-      b1: new Float64Array(l.b1),
-      w2: new Float64Array(l.w2),
-      b2: new Float64Array(l.b2),
+      rms2Gamma: new Float64Array(l.rms2Gamma),
+      wGate: new Float64Array(l.wGate),
+      wUp: new Float64Array(l.wUp),
+      wDown: new Float64Array(l.wDown),
     })),
-    lnFGamma: new Float64Array(w.lnFGamma),
-    lnFBeta: new Float64Array(w.lnFBeta),
+    rmsFGamma: new Float64Array(w.rmsFGamma),
     lmHeadW: new Float64Array(w.lmHeadW),
     lmHeadB: new Float64Array(w.lmHeadB),
   };
@@ -2720,7 +2857,7 @@ function cloneWeights(w: ModelWeights): ModelWeights {
 
 export function inspectTransformerStep(
   text = "Türkiye'nin başkenti Ankara'dır.",
-  probeLr = 0.02
+  probeLr = 0.004
 ): InspectionReport {
   const db = ensureDb();
   const st = loadEngine(db);
@@ -2742,7 +2879,6 @@ export function inspectTransformerStep(
   const refs = collectParamRefs(st.weights, grads, zeroM, zeroV);
   const gradNorm = computeGradNorm(refs);
 
-  // Tek adımlık gerçek klon güncelleme kanıtı (modelin durumunu bozmadan önce/sonra loss karşılaştırması!)
   const probeW = cloneWeights(st.weights);
   const probeM = cloneWeights(st.adamM);
   const probeV = cloneWeights(st.adamV);
@@ -2752,13 +2888,13 @@ export function inspectTransformerStep(
   const afterCache = transformerForward(st.cfg, probeW, tokenIds, vocabSize);
   const lossAfter = computeSequenceLossAndGrad(afterCache, vocabSize).loss;
 
-  // Örnek parametrelerin SGD ve AdamW güncelleme karşılaştırması
   const parameterGradSamples: InspectionReport['parameterGradSamples'] = [];
   const sampleTargets: Array<{ name: string; arr: Float64Array; g: Float64Array; idx: number }> = [
     { name: 'lmHeadW[0]', arr: st.weights.lmHeadW, g: grads.lmHeadW, idx: 0 },
     { name: 'lmHeadB[target]', arr: st.weights.lmHeadB, g: grads.lmHeadB, idx: Math.min(vocabSize - 1, tokenIds[1] ?? 0) },
     { name: 'L0.wq[0]', arr: st.weights.layers[0].wq, g: grads.layers[0].wq, idx: 0 },
-    { name: 'L0.w1[0]', arr: st.weights.layers[0].w1, g: grads.layers[0].w1, idx: 0 },
+    { name: 'L0.wk[0]', arr: st.weights.layers[0].wk, g: grads.layers[0].wk, idx: 0 },
+    { name: 'L0.wGate[0]', arr: st.weights.layers[0].wGate, g: grads.layers[0].wGate, idx: 0 },
     { name: `tokenEmb[${tokenIds[1] ?? 0}][0]`, arr: st.weights.tokenEmb, g: grads.tokenEmb, idx: (tokenIds[1] ?? 0) * D },
   ];
   for (const s of sampleTargets) {
@@ -2777,7 +2913,6 @@ export function inspectTransformerStep(
     });
   }
 
-  // Layer 0 tensör özetleri
   const l0 = cache.layers[0];
   const dispT = Math.min(T, 10);
   const scoresScaledHead0: number[][] = [];
@@ -2798,7 +2933,6 @@ export function inspectTransformerStep(
     attentionWeightsHead0.push(aw);
   }
 
-  // RoPE + Sinüzoidal pozisyon tablosu
   const ropePreview: InspectionReport['ropePreview'] = [];
   const sinusoidalPreview: InspectionReport['sinusoidalPreview'] = [];
   for (let pos = 0; pos < Math.min(T, 6); pos++) {
@@ -2818,7 +2952,6 @@ export function inspectTransformerStep(
     sinusoidalPreview.push({ pos, vector: sv });
   }
 
-  // Next-token logits + dL/dz = p - y tablosu
   const nextTokenAnalysis: InspectionReport['nextTokenAnalysis'] = [];
   for (let t = 0; t < T - 1; t++) {
     const off = t * vocabSize;
@@ -2853,6 +2986,7 @@ export function inspectTransformerStep(
     });
   }
 
+  const kvDim = st.cfg.nKvHeads * st.cfg.headDim;
   return {
     inputText: text,
     config: st.cfg,
@@ -2872,20 +3006,29 @@ export function inspectTransformerStep(
     sinusoidalPreview,
     layer0: {
       ln1Stats: tokens.slice(0, 6).map((tok, pos) => {
-        const inv = l0.ln1InvStd[pos];
-        const variance = Math.max(0, 1 / (inv * inv) - st.cfg.normEps);
+        const off = pos * D;
+        let mean = 0;
+        for (let i = 0; i < D; i++) mean += l0.xIn[off + i];
+        mean /= D;
+        let vSum = 0;
+        for (let i = 0; i < D; i++) {
+          const diff = l0.xIn[off + i] - mean;
+          vSum += diff * diff;
+        }
+        const rms = 1 / Math.max(1e-12, l0.rms1Inv[pos]);
         return {
           pos,
           token: tok,
-          mean: Number(l0.ln1Mean[pos].toFixed(4)),
-          variance: Number(variance.toFixed(4)),
+          mean: Number(mean.toFixed(4)),
+          variance: Number((vSum / D).toFixed(4)),
+          rms: Number(rms.toFixed(4)),
           xFirst4: roundVec(l0.xIn, pos * D, 4),
-          normFirst4: roundVec(l0.ln1Norm, pos * D, 4),
+          normFirst4: roundVec(l0.rms1Norm, pos * D, 4),
         };
       }),
       qFirst4: Array.from({ length: Math.min(dispT, 6) }, (_, pos) => roundVec(l0.qRope, pos * D, 4)),
-      kFirst4: Array.from({ length: Math.min(dispT, 6) }, (_, pos) => roundVec(l0.kRope, pos * D, 4)),
-      vFirst4: Array.from({ length: Math.min(dispT, 6) }, (_, pos) => roundVec(l0.vRaw, pos * D, 4)),
+      kFirst4: Array.from({ length: Math.min(dispT, 6) }, (_, pos) => roundVec(l0.kRope, pos * kvDim, 4)),
+      vFirst4: Array.from({ length: Math.min(dispT, 6) }, (_, pos) => roundVec(l0.vRaw, pos * kvDim, 4)),
       scoresScaledHead0,
       scoresMaskedHead0,
       attentionWeightsHead0,
@@ -2908,11 +3051,12 @@ export function inspectTransformerStep(
   };
 }
 
-// --- 10. Gerçek Autoregressive Çıkarım (Inference) ---
+// --- 10. Gerçek Autoregressive Çıkarım (Inference + GQA KV-Cache) ---
 
 export function generateWithTransformer(params: {
   prompt: string;
   maxNewTokens?: number;
+  minNewTokens?: number;
   temperature?: number;
   topK?: number;
   useKvCache?: boolean;
@@ -2931,12 +3075,13 @@ export function generateWithTransformer(params: {
   const db = ensureDb();
   const st = loadEngine(db);
   const vocabSize = st.bpe.vocab.length;
-  const maxNew = Math.max(1, Math.min(64, params.maxNewTokens ?? 14));
+  const maxNew = Math.max(1, Math.min(64, params.maxNewTokens ?? 16));
+  const minNew = Math.max(0, Math.min(maxNew, params.minNewTokens ?? (maxNew > 1 ? 1 : 0)));
   const temp = Math.max(0.05, Math.min(2.0, params.temperature ?? 0.6));
   const topK = Math.max(1, Math.min(vocabSize, params.topK ?? 5));
   const useKvCache = params.useKvCache !== false;
 
-  const ids = encodeBpe(st.bpe, params.prompt, true).ids.slice(0, -1); // EOS olmadan devam et
+  const ids = encodeBpe(st.bpe, params.prompt, true).ids.slice(0, -1);
   const prefillIds = ids.slice(-st.cfg.maxSeqLen);
   const prefillTokens = prefillIds.length;
   const trace: GenerateStepTrace[] = [];
@@ -2948,7 +3093,7 @@ export function generateWithTransformer(params: {
   let naiveForwardTokens = 0;
 
   if (useKvCache) {
-    kv = createKvCache(st.cfg, Math.max(256, prefillTokens + maxNew + 4));
+    kv = createKvCache(st.cfg, Math.max(512, prefillTokens + maxNew + 4));
     for (const tid of prefillIds) {
       lastLogits = transformerStepWithKvCache(st.cfg, st.weights, kv, tid, vocabSize);
       cachedForwardTokens += 1;
@@ -2973,6 +3118,7 @@ export function generateWithTransformer(params: {
     let maxScaled = -Infinity;
     for (let v = 0; v < vocabSize; v++) {
       if (v === PAD_ID || v === BOS_ID) continue;
+      if (v === EOS_ID && step < minNew && vocabSize > 4) continue;
       const logit = logitsRow[v];
       candidates.push({ tokenId: v, logit, scaled: logit / temp });
     }
@@ -3045,24 +3191,26 @@ export function generateWithTransformer(params: {
   };
 }
 
-// --- 11. Sayısal Gradyan Doğrulama Yardımcısı (Testler için) ---
+// --- 11. Sayısal Gradyan Doğrulama Yardımcısı (GQA + SwiGLU + RMSNorm + RoPE) ---
 
 export function verifyAnalyticalGradientNumerical(epsilon = 1e-5): {
   checks: Array<{ name: string; analytical: number; numerical: number; absError: number }>;
   maxAbsError: number;
 } {
   const cfg: TransformerConfig = {
-    dModel: 8,
-    nHeads: 2,
+    presetId: 'custom',
+    dModel: 16,
+    nHeads: 4,
+    nKvHeads: 2,
     headDim: 4,
-    nLayers: 1,
-    dFF: 16,
-    maxSeqLen: 8,
+    nLayers: 2,
+    dFF: 24,
+    maxSeqLen: 16,
     normEps: 1e-5,
     ropeBase: 10000,
   };
-  const vocabSize = 12;
-  const ids = [1, 4, 7, 5, 2];
+  const vocabSize = 14;
+  const ids = [1, 4, 7, 5, 9, 2];
   const weights = initWeights(cfg, vocabSize, 42);
   const grads = createZeroGrads(weights);
 
@@ -3071,17 +3219,18 @@ export function verifyAnalyticalGradientNumerical(epsilon = 1e-5): {
   transformerBackwardFromLogitGrad(cfg, weights, grads, cache, dLogits, vocabSize);
 
   const targets: Array<{ name: string; w: Float64Array; g: Float64Array; idx: number }> = [
-    { name: 'lmHeadW[0]', w: weights.lmHeadW, g: grads.lmHeadW, idx: 0 },
+    { name: 'lmHeadW[3]', w: weights.lmHeadW, g: grads.lmHeadW, idx: 3 },
     { name: 'lmHeadB[2]', w: weights.lmHeadB, g: grads.lmHeadB, idx: 2 },
-    { name: 'lnFGamma[3]', w: weights.lnFGamma, g: grads.lnFGamma, idx: 3 },
-    { name: 'L0.w2[5]', w: weights.layers[0].w2, g: grads.layers[0].w2, idx: 5 },
-    { name: 'L0.w1[3]', w: weights.layers[0].w1, g: grads.layers[0].w1, idx: 3 },
-    { name: 'L0.wo[1]', w: weights.layers[0].wo, g: grads.layers[0].wo, idx: 1 },
-    { name: 'L0.wq[2]', w: weights.layers[0].wq, g: grads.layers[0].wq, idx: 2 },
-    { name: 'L0.wk[4]', w: weights.layers[0].wk, g: grads.layers[0].wk, idx: 4 },
-    { name: 'L0.wv[0]', w: weights.layers[0].wv, g: grads.layers[0].wv, idx: 0 },
-    { name: 'L0.ln1Gamma[1]', w: weights.layers[0].ln1Gamma, g: grads.layers[0].ln1Gamma, idx: 1 },
-    { name: 'tokenEmb[4*8+2]', w: weights.tokenEmb, g: grads.tokenEmb, idx: 4 * 8 + 2 },
+    { name: 'rmsFGamma[5]', w: weights.rmsFGamma, g: grads.rmsFGamma, idx: 5 },
+    { name: 'L1.wDown[7]', w: weights.layers[1].wDown, g: grads.layers[1].wDown, idx: 7 },
+    { name: 'L1.wGate[4]', w: weights.layers[1].wGate, g: grads.layers[1].wGate, idx: 4 },
+    { name: 'L1.wUp[9]', w: weights.layers[1].wUp, g: grads.layers[1].wUp, idx: 9 },
+    { name: 'L0.wo[11]', w: weights.layers[0].wo, g: grads.layers[0].wo, idx: 11 },
+    { name: 'L0.wq[6]', w: weights.layers[0].wq, g: grads.layers[0].wq, idx: 6 },
+    { name: 'L0.wk[5]', w: weights.layers[0].wk, g: grads.layers[0].wk, idx: 5 },
+    { name: 'L0.wv[3]', w: weights.layers[0].wv, g: grads.layers[0].wv, idx: 3 },
+    { name: 'L0.rms1Gamma[2]', w: weights.layers[0].rms1Gamma, g: grads.layers[0].rms1Gamma, idx: 2 },
+    { name: 'tokenEmb[4*16+2]', w: weights.tokenEmb, g: grads.tokenEmb, idx: 4 * 16 + 2 },
   ];
 
   const checks: Array<{ name: string; analytical: number; numerical: number; absError: number }> = [];
@@ -3119,6 +3268,7 @@ export function getTransformerStatus(): TransformerStatusSnapshot {
   const db = ensureDb();
   const st = loadEngine(db);
   const splits = getDatasetSplits(db);
+  const totalParameters = countParameters(st.weights);
   const sftExamples = db
     .prepare('SELECT id, prompt, response, created_at AS createdAt FROM gpt_sft ORDER BY id ASC')
     .all() as unknown as SftExample[];
@@ -3135,13 +3285,20 @@ export function getTransformerStatus(): TransformerStatusSnapshot {
     )
     .all() as unknown as TrainingHistoryPoint[];
 
+  const architecturePresets = Object.values(ARCHITECTURE_PRESETS).map((preset) => ({
+    ...preset,
+    estimatedParams: estimateParameterCount(preset.config, st.bpe.vocab.length),
+  }));
+
   return {
     apiDependency: 'none',
     architecture:
-      'Decoder-Only GPT Transformer (BPE + RoPE + KV-Cache + Pre-LN + Multi-Head Causal Attention + GELU FFN + Activation Checkpointing + AdamW)',
+      'Decoder-Only Frontier GPT (BPE + RMSNorm + RoPE + Grouped-Query Attention + 4× GQA KV-Cache + SwiGLU FFN + Activation Checkpointing + AdamW)',
     config: st.cfg,
+    capacityVsBaseline: computeCapacityComparison(st.cfg, totalParameters),
+    architecturePresets,
     vocabSize: st.bpe.vocab.length,
-    totalParameters: countParameters(st.weights),
+    totalParameters,
     step: st.step,
     totalTokensTrained: st.totalTokensTrained,
     currentLoss: st.currentLoss,
@@ -3174,8 +3331,11 @@ export function getTransformerStatus(): TransformerStatusSnapshot {
   };
 }
 
-export function resetTransformerToScratch(): TransformerStatusSnapshot {
+export function resetTransformerToScratch(presetId?: ArchitecturePresetId): TransformerStatusSnapshot {
   const db = ensureDb();
+  const nextCfg = presetId && presetId !== 'custom' && ARCHITECTURE_PRESETS[presetId]
+    ? ARCHITECTURE_PRESETS[presetId].config
+    : DEFAULT_CONFIG;
   db.exec(`
     DELETE FROM gpt_meta;
     DELETE FROM gpt_checkpoint;
@@ -3188,6 +3348,21 @@ export function resetTransformerToScratch(): TransformerStatusSnapshot {
     DELETE FROM gpt_benchmarks;
   `);
   cachedEngine = null;
-  ensureInitialized(db);
+  const now = new Date().toISOString();
+  const splits = { train: [...DEFAULT_CORPUS], val: [...DEFAULT_VAL_CORPUS], test: [...DEFAULT_TEST_CORPUS] };
+  seedDatasetRows(db, splits, now);
+  for (const p of DEFAULT_SFT_PAIRS) {
+    db.prepare('INSERT INTO gpt_sft (prompt, response, created_at) VALUES (?, ?, ?)').run(p.prompt, p.response, now);
+  }
+  for (const pref of DEFAULT_PREFERENCE_PAIRS) {
+    db.prepare('INSERT INTO gpt_preferences (prompt, chosen, rejected, created_at) VALUES (?, ?, ?, ?)').run(
+      pref.prompt,
+      pref.chosen,
+      pref.rejected,
+      now
+    );
+  }
+  initializeFreshModelOnSplits(db, nextCfg, splits, 64);
+  setMeta(db, 'gpt_boot_v2_gqa_swiglu', 'true');
   return getTransformerStatus();
 }

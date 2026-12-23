@@ -67,19 +67,46 @@ interface MemoryReport {
   processRssMb: number;
 }
 
+type ArchitecturePresetId = 'compact-128' | 'frontier-256' | 'deep-256x12' | 'mega-256x20' | 'custom';
+
+interface TransformerConfigUi {
+  presetId: ArchitecturePresetId;
+  dModel: number;
+  nHeads: number;
+  nKvHeads: number;
+  headDim: number;
+  nLayers: number;
+  dFF: number;
+  maxSeqLen: number;
+  normEps: number;
+  ropeBase: number;
+}
+
+interface ArchitecturePresetInfo {
+  id: Exclude<ArchitecturePresetId, 'custom'>;
+  label: string;
+  description: string;
+  config: TransformerConfigUi;
+  estimatedParams: number;
+}
+
+interface CapacityComparison {
+  baselineParams: number;
+  baselineDModel: number;
+  baselineNLayers: number;
+  baselineMaxSeqLen: number;
+  paramMultiplier: number;
+  dModelMultiplier: number;
+  layersMultiplier: number;
+  contextMultiplier: number;
+}
+
 interface TransformerStatus {
   apiDependency: 'none';
   architecture: string;
-  config: {
-    dModel: number;
-    nHeads: number;
-    headDim: number;
-    nLayers: number;
-    dFF: number;
-    maxSeqLen: number;
-    normEps: number;
-    ropeBase: number;
-  };
+  config: TransformerConfigUi;
+  capacityVsBaseline: CapacityComparison;
+  architecturePresets: ArchitecturePresetInfo[];
   vocabSize: number;
   totalParameters: number;
   step: number;
@@ -121,7 +148,7 @@ interface InspectionReport {
   ropePreview: Array<{ pos: number; dimPair: number; theta: number; cos: number; sin: number }>;
   sinusoidalPreview: Array<{ pos: number; vector: number[] }>;
   layer0: {
-    ln1Stats: Array<{ pos: number; token: string; mean: number; variance: number; xFirst4: number[]; normFirst4: number[] }>;
+    ln1Stats: Array<{ pos: number; token: string; mean: number; variance: number; rms?: number; xFirst4: number[]; normFirst4: number[] }>;
     qFirst4: number[][];
     kFirst4: number[][];
     vFirst4: number[][];
@@ -333,11 +360,11 @@ export function TransformerLab() {
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   // Eğitim ayarları
-  const [steps, setSteps] = useState(20);
-  const [lr, setLr] = useState(0.025);
+  const [steps, setSteps] = useState(12);
+  const [lr, setLr] = useState(0.004);
   const [optimizer, setOptimizer] = useState<OptimizerKind>('adamw');
   const [weightDecay, setWeightDecay] = useState(0.01);
-  const [batchSize, setBatchSize] = useState(4);
+  const [batchSize, setBatchSize] = useState(2);
   const [accumSteps, setAccumSteps] = useState(1);
   const [warmupSteps, setWarmupSteps] = useState(3);
   const [bucketBatching, setBucketBatching] = useState(true);
@@ -345,6 +372,15 @@ export function TransformerLab() {
   const [cosineSchedule, setCosineSchedule] = useState(true);
   const [numWorkers, setNumWorkers] = useState(2);
   const [lastTrainSummary, setLastTrainSummary] = useState<TrainSummary | null>(null);
+
+  // Mimari ölçek seçici (128d -> 256d/20L 11.2M+ parametre)
+  const [showCustomArch, setShowCustomArch] = useState(false);
+  const [customDModel, setCustomDModel] = useState(256);
+  const [customNLayers, setCustomNLayers] = useState(8);
+  const [customNHeads, setCustomNHeads] = useState(8);
+  const [customNKvHeads, setCustomNKvHeads] = useState(2);
+  const [customDFF, setCustomDFF] = useState(512);
+  const [customMaxSeqLen, setCustomMaxSeqLen] = useState(256);
 
   // 3 yollu veri kümesi (Train / Val / Test — sıfır sızıntı)
   const [splitTab, setSplitTab] = useState<SplitTab>('train');
@@ -373,12 +409,21 @@ export function TransformerLab() {
   // SFT & DPO
   const [sftPrompt, setSftPrompt] = useState("Türkiye'nin başkenti");
   const [sftResponse, setSftResponse] = useState(" Ankara'dır.");
-  const [sftSteps, setSftSteps] = useState(10);
+  const [sftSteps, setSftSteps] = useState(8);
   const [dpoPrompt, setDpoPrompt] = useState("Türkiye'nin başkenti");
   const [dpoChosen, setDpoChosen] = useState(" Ankara'dır.");
   const [dpoRejected, setDpoRejected] = useState(" Paris'tir.");
   const [dpoBeta, setDpoBeta] = useState(0.5);
   const [lastDpo, setLastDpo] = useState<DpoResult | null>(null);
+
+  const syncArchInputs = useCallback((cfg: TransformerConfigUi) => {
+    setCustomDModel(cfg.dModel);
+    setCustomNLayers(cfg.nLayers);
+    setCustomNHeads(cfg.nHeads);
+    setCustomNKvHeads(cfg.nKvHeads);
+    setCustomDFF(cfg.dFF);
+    setCustomMaxSeqLen(cfg.maxSeqLen);
+  }, []);
 
   const syncDraftsFromStatus = useCallback((st: TransformerStatus, force = false) => {
     if (force || !splitsDirty) {
@@ -396,12 +441,13 @@ export function TransformerLab() {
       if (!res.ok) throw new Error(data.error || 'Transformer durumu alınamadı.');
       const st = data as TransformerStatus;
       setStatus(st);
+      syncArchInputs(st.config);
       setNumWorkers((prev) => Math.min(Math.max(1, prev), st.hardware.maxRecommendedWorkers));
       syncDraftsFromStatus(st, false);
     } catch (err) {
       setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Bağlantı hatası.' });
     }
-  }, [syncDraftsFromStatus]);
+  }, [syncArchInputs, syncDraftsFromStatus]);
 
   const runInspect = useCallback(async (text?: string) => {
     const target = (text ?? inspectText).trim() || "Türkiye'nin başkenti Ankara'dır.";
@@ -692,7 +738,7 @@ export function TransformerLab() {
       const res = await fetch('/api/transformer/sft', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: sftPrompt, response: sftResponse, steps: sftSteps, lr: 0.015 }),
+        body: JSON.stringify({ prompt: sftPrompt, response: sftResponse, steps: sftSteps, lr: 0.003 }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'SFT başarısız.');
@@ -720,7 +766,7 @@ export function TransformerLab() {
           chosen: dpoChosen,
           rejected: dpoRejected,
           beta: dpoBeta,
-          lr: 0.02,
+          lr: 0.01,
         }),
       });
       const data = await res.json();
@@ -739,6 +785,46 @@ export function TransformerLab() {
     }
   };
 
+  const handleApplyArchitecture = async (presetId?: ArchitecturePresetId) => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const payload =
+        presetId && presetId !== 'custom'
+          ? { presetId }
+          : {
+              presetId: 'custom' as const,
+              dModel: customDModel,
+              nLayers: customNLayers,
+              nHeads: customNHeads,
+              nKvHeads: customNKvHeads,
+              dFF: customDFF,
+              maxSeqLen: customMaxSeqLen,
+            };
+      const res = await fetch('/api/transformer/architecture', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Mimari güncellenemedi.');
+      const st = data as TransformerStatus;
+      setStatus(st);
+      syncArchInputs(st.config);
+      setGenResult(null);
+      setLastTrainSummary(null);
+      setNotice({
+        kind: 'ok',
+        text: `Mimari güncellendi: ${st.config.nLayers}L · d=${st.config.dModel} · ${st.config.nHeads}Q/${st.config.nKvHeads}KV GQA · ${st.totalParameters.toLocaleString('tr-TR')} parametre (~${Math.round(st.capacityVsBaseline.paramMultiplier)}× kapasite).`,
+      });
+      void runInspect(inspectText);
+    } catch (err) {
+      setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleReset = async () => {
     setBusy(true);
     setNotice(null);
@@ -748,11 +834,15 @@ export function TransformerLab() {
       if (!res.ok) throw new Error(data.error || 'Sıfırlama başarısız.');
       const st = data as TransformerStatus;
       setStatus(st);
+      syncArchInputs(st.config);
       syncDraftsFromStatus(st, true);
       setGenResult(null);
       setLastDpo(null);
       setLastTrainSummary(null);
-      setNotice({ kind: 'ok', text: 'Transformer sıfırdan 128-token bağlam ve bağımsız Train/Val/Test ayrımıyla yeniden kuruldu.' });
+      setNotice({
+        kind: 'ok',
+        text: `Transformer sıfırdan ${st.config.dModel}d · ${st.config.nLayers} katman · ${st.config.nHeads}Q/${st.config.nKvHeads}KV GQA (${st.totalParameters.toLocaleString('tr-TR')} param) olarak yeniden kuruldu.`,
+      });
       void runInspect("Türkiye'nin başkenti Ankara'dır.");
     } catch (err) {
       setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
@@ -768,17 +858,21 @@ export function TransformerLab() {
         <div className="rounded-lg border border-[#E2E5EA] bg-white p-3">
           <div className="text-[11px] font-medium text-[#64748B]">Mimari &amp; Bağlam</div>
           <div className="mt-1 font-mono text-sm font-bold text-[#111827]">
-            {status ? `${status.config.nLayers}L · ${status.config.nHeads}H · ctx=${status.config.maxSeqLen}` : '…'}
+            {status ? `${status.config.nLayers}L · d=${status.config.dModel} · ${status.config.nHeads}Q/${status.config.nKvHeads}KV` : '…'}
           </div>
-          <div className="mt-0.5 text-[10px] text-[#64748B]">RoPE + KV-Cache + Checkpointing</div>
+          <div className="mt-0.5 text-[10px] text-[#64748B]">
+            ctx={status?.config.maxSeqLen ?? '…'} · RMSNorm · RoPE · SwiGLU
+          </div>
         </div>
         <div className="rounded-lg border border-[#E2E5EA] bg-white p-3">
-          <div className="text-[11px] font-medium text-[#64748B]">Parametre &amp; Sözlük</div>
+          <div className="text-[11px] font-medium text-[#64748B]">Parametre &amp; Ölçek</div>
           <div className="mt-1 font-mono text-lg font-bold tabular-nums text-[#111827]">
             {status ? status.totalParameters.toLocaleString('tr-TR') : '…'}
           </div>
-          <div className="mt-0.5 text-[10px] text-[#64748B]">
-            V={status?.vocabSize ?? '…'} · {status?.memory.paramMemoryKb ?? 0} KB
+          <div className="mt-0.5 text-[10px] text-[#15803D]">
+            {status
+              ? `~${Math.round(status.capacityVsBaseline.paramMultiplier)}× kapasite (${status.capacityVsBaseline.dModelMultiplier}× boyut) · V=${status.vocabSize}`
+              : '…'}
           </div>
         </div>
         <div className="rounded-lg border border-[#E2E5EA] bg-white p-3">
@@ -872,6 +966,146 @@ export function TransformerLab() {
       {tab === 'train' && (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
           <div className="space-y-4 lg:col-span-2">
+            {/* Mimari Kapasite & Ölçek Seçici */}
+            {status && (
+              <div className="rounded-lg border border-[#E2E5EA] bg-white p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2 text-sm font-semibold text-[#111827]">
+                      <Layers className="h-4 w-4 text-[#1D4ED8]" />
+                      <span>Model Kapasitesi &amp; İleri Seviye Mimari Ölçeği</span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[#64748B]">
+                      Eski 24d / 2L (15.382 param) temelinden {status.capacityVsBaseline.dModelMultiplier}× boyut ·{' '}
+                      {status.capacityVsBaseline.layersMultiplier}× katman ·{' '}
+                      <b>~{Math.round(status.capacityVsBaseline.paramMultiplier)}× parametre</b> ölçeğine yükseltildi (GQA + SwiGLU + RMSNorm).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowCustomArch((prev) => !prev)}
+                    className="rounded border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-medium text-[#334155] hover:bg-[#F8FAFC]"
+                  >
+                    {showCustomArch ? 'Özel Ayarı Gizle' : 'Özel Boyut / Katman'}
+                  </button>
+                </div>
+
+                <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                  {status.architecturePresets.map((preset) => {
+                    const active = status.config.presetId === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleApplyArchitecture(preset.id)}
+                        className={`rounded-md border p-2.5 text-left transition-colors disabled:opacity-50 ${
+                          active
+                            ? 'border-[#1D4ED8] bg-[#EFF6FF]'
+                            : 'border-[#E2E5EA] bg-[#FAFBFD] hover:border-[#94A3B8]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className={`text-xs font-semibold ${active ? 'text-[#1D4ED8]' : 'text-[#111827]'}`}>
+                            {preset.label}
+                          </span>
+                        </div>
+                        <div className="mt-1 font-mono text-[10px] text-[#475569]">
+                          {(preset.estimatedParams / 1_000_000).toFixed(2)}M param · {preset.config.nHeads}Q/{preset.config.nKvHeads}KV
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {showCustomArch && (
+                  <div className="mt-3 rounded-md border border-[#E2E5EA] bg-[#FAFBFD] p-3">
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+                      <label className="text-[11px] font-medium text-[#475569]">
+                        <span className="mb-1 block">dModel (24–512)</span>
+                        <input
+                          type="number"
+                          min={24}
+                          max={512}
+                          step={8}
+                          value={customDModel}
+                          onChange={(e) => setCustomDModel(Math.max(24, Math.min(512, Number(e.target.value) || 256)))}
+                          className="w-full rounded border border-[#CBD5E1] bg-white px-2 py-1 font-mono text-xs tabular-nums"
+                        />
+                      </label>
+                      <label className="text-[11px] font-medium text-[#475569]">
+                        <span className="mb-1 block">Katman (2–24)</span>
+                        <input
+                          type="number"
+                          min={2}
+                          max={24}
+                          value={customNLayers}
+                          onChange={(e) => setCustomNLayers(Math.max(2, Math.min(24, Number(e.target.value) || 8)))}
+                          className="w-full rounded border border-[#CBD5E1] bg-white px-2 py-1 font-mono text-xs tabular-nums"
+                        />
+                      </label>
+                      <label className="text-[11px] font-medium text-[#475569]">
+                        <span className="mb-1 block">Q Başlık</span>
+                        <input
+                          type="number"
+                          min={2}
+                          max={16}
+                          value={customNHeads}
+                          onChange={(e) => setCustomNHeads(Math.max(2, Math.min(16, Number(e.target.value) || 8)))}
+                          className="w-full rounded border border-[#CBD5E1] bg-white px-2 py-1 font-mono text-xs tabular-nums"
+                        />
+                      </label>
+                      <label className="text-[11px] font-medium text-[#475569]">
+                        <span className="mb-1 block">KV Başlık (GQA)</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={16}
+                          value={customNKvHeads}
+                          onChange={(e) => setCustomNKvHeads(Math.max(1, Math.min(16, Number(e.target.value) || 2)))}
+                          className="w-full rounded border border-[#CBD5E1] bg-white px-2 py-1 font-mono text-xs tabular-nums"
+                        />
+                      </label>
+                      <label className="text-[11px] font-medium text-[#475569]">
+                        <span className="mb-1 block">FFN (dFF)</span>
+                        <input
+                          type="number"
+                          min={48}
+                          max={2048}
+                          step={32}
+                          value={customDFF}
+                          onChange={(e) => setCustomDFF(Math.max(48, Math.min(2048, Number(e.target.value) || 512)))}
+                          className="w-full rounded border border-[#CBD5E1] bg-white px-2 py-1 font-mono text-xs tabular-nums"
+                        />
+                      </label>
+                      <label className="text-[11px] font-medium text-[#475569]">
+                        <span className="mb-1 block">Bağlam (ctx)</span>
+                        <input
+                          type="number"
+                          min={32}
+                          max={512}
+                          step={32}
+                          value={customMaxSeqLen}
+                          onChange={(e) => setCustomMaxSeqLen(Math.max(32, Math.min(512, Number(e.target.value) || 256)))}
+                          className="w-full rounded border border-[#CBD5E1] bg-white px-2 py-1 font-mono text-xs tabular-nums"
+                        />
+                      </label>
+                    </div>
+                    <div className="mt-2.5 flex justify-end">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleApplyArchitecture('custom')}
+                        className="rounded-md bg-[#0F172A] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1E293B] disabled:opacity-50"
+                      >
+                        Özel Mimariyi Uygula
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="rounded-lg border border-[#E2E5EA] bg-white p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-sm font-semibold text-[#111827]">
@@ -1498,7 +1732,7 @@ export function TransformerLab() {
 
                 <div className="rounded-lg border border-[#E2E5EA] bg-white p-4">
                   <h4 className="mb-2 text-xs font-semibold text-[#111827]">
-                    Adım 4a: RoPE (cos/sin) ve Pre-LayerNorm İstatistikleri
+                    Adım 4a: RoPE (cos/sin) ve Pre-RMSNorm İstatistikleri
                   </h4>
                   <div className="max-h-56 overflow-y-auto rounded border border-[#E2E5EA]">
                     <table className="w-full text-left font-mono text-[10px] tabular-nums">
@@ -1507,8 +1741,8 @@ export function TransformerLab() {
                           <th className="px-2 py-1">Pos</th>
                           <th className="px-2 py-1">cos(mθ)</th>
                           <th className="px-2 py-1">sin(mθ)</th>
-                          <th className="px-2 py-1">LN μ</th>
-                          <th className="px-2 py-1">LN σ²</th>
+                          <th className="px-2 py-1">RMS</th>
+                          <th className="px-2 py-1">Var</th>
                           <th className="px-2 py-1">‖x_in‖→‖x_out‖</th>
                         </tr>
                       </thead>
@@ -1516,12 +1750,13 @@ export function TransformerLab() {
                         {inspection.layer0.ln1Stats.map((ln, idx) => {
                           const rp = inspection.ropePreview[idx];
                           const rn = inspection.layer0.residualNorms[idx];
+                          const rmsVal = ln.rms ?? Math.sqrt(Math.max(0, ln.variance));
                           return (
                             <tr key={ln.pos}>
                               <td className="px-2 py-1 text-[#111827]">{ln.pos}:{ln.token}</td>
                               <td className="px-2 py-1">{rp?.cos.toFixed(3) ?? '-'}</td>
                               <td className="px-2 py-1">{rp?.sin.toFixed(3) ?? '-'}</td>
-                              <td className="px-2 py-1">{ln.mean.toFixed(3)}</td>
+                              <td className="px-2 py-1">{rmsVal.toFixed(3)}</td>
                               <td className="px-2 py-1">{ln.variance.toFixed(3)}</td>
                               <td className="px-2 py-1 text-[#1D4ED8]">
                                 {rn ? `${rn.inNorm.toFixed(2)}→${rn.outNorm.toFixed(2)}` : '-'}
@@ -1538,10 +1773,10 @@ export function TransformerLab() {
               {/* Attention Isı Haritası */}
               <div className="rounded-lg border border-[#E2E5EA] bg-white p-4">
                 <h4 className="mb-1 text-xs font-semibold text-[#111827]">
-                  Adım 4b: Layer 0, Head 0 — Causal Multi-Head Attention Ağırlıkları Softmax(QKᵀ/√dₖ)
+                  Adım 4b: Layer 0, Head 0 — Causal GQA (Grouped-Query Attention) &amp; SwiGLU Ağırlıkları Softmax(QKᵀ/√dₖ)
                 </h4>
                 <p className="mb-2.5 text-[11px] text-[#64748B]">
-                  Üst üçgendeki tüm hücreler Causal Mask nedeniyle kesin olarak 0.000’dır (gelecek token sızıntısı yok).
+                  Üst üçgendeki tüm hücreler Causal Mask nedeniyle kesin olarak 0.000’dır (gelecek token sızıntısı yok); Q başlıkları K/V başlıklarını paylaşır.
                 </p>
                 <div className="overflow-x-auto">
                   <table className="border-collapse font-mono text-[10px] tabular-nums">

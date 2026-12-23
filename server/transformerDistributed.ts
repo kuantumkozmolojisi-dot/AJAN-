@@ -16,6 +16,7 @@ import {
   bucketAndBatchSequences,
   chunkSequenceSlidingWindow,
   collectParamRefs,
+  collectWeightGradPairs,
   computeScheduledLr,
   computeSequenceLossAndGrad,
   countParameters,
@@ -29,6 +30,7 @@ import {
   getTransformerStatus,
   initWeights,
   loadEngine,
+  normalizeConfig,
   saveBenchmarkRecord,
   saveBestCheckpoint,
   saveCheckpoint,
@@ -125,11 +127,9 @@ class DistributedWorkerPool {
 }
 
 function unflattenIntoGrads(flat: Float64Array, weights: ModelWeights, grads: ModelWeights): void {
-  const zeroM = createZeroGrads(weights);
-  const zeroV = createZeroGrads(weights);
-  const refs = collectParamRefs(weights, grads, zeroM, zeroV);
+  const pairs = collectWeightGradPairs(weights, grads);
   let off = 0;
-  for (const r of refs) {
+  for (const r of pairs) {
     r.grad.set(flat.subarray(off, off + r.grad.length));
     off += r.grad.length;
   }
@@ -182,7 +182,7 @@ export async function runDistributedPretrain(params: {
 
   const cpuCores = Math.max(1, os.cpus().length);
   const numSteps = Math.max(1, Math.min(60, params.steps ?? 16));
-  const peakLr = Math.max(1e-4, Math.min(0.25, params.lr ?? 0.02));
+  const peakLr = Math.max(1e-4, Math.min(0.25, params.lr ?? 0.004));
   const opt: OptimizerKind = params.optimizer ?? 'adamw';
   const wd = Math.max(0, Math.min(0.2, params.weightDecay ?? 0.01));
   const workersUsed = Math.max(1, Math.min(8, params.numWorkers ?? Math.min(4, Math.max(2, cpuCores))));
@@ -417,15 +417,30 @@ export function runScalingBenchmark(params?: {
   const baseTrain = splits.train;
   const valSet = splits.val.length > 0 ? splits.val : baseTrain.slice(0, 4);
 
-  const configs: Array<{ label: string; corpusScale: number; targetMerges: number; maxSeqLen: number }> = [
-    { label: '1× Küçük (16 merge, ctx 32)', corpusScale: 1, targetMerges: 16, maxSeqLen: 32 },
-    { label: '2× Orta (48 merge, ctx 64)', corpusScale: 2, targetMerges: 48, maxSeqLen: 64 },
-    { label: '4× Geniş (96 merge, ctx 96)', corpusScale: 4, targetMerges: 96, maxSeqLen: 96 },
+  const configs: Array<{
+    label: string;
+    corpusScale: number;
+    targetMerges: number;
+    maxSeqLen: number;
+    dModel: number;
+    nHeads: number;
+    nKvHeads: number;
+    nLayers: number;
+    dFF: number;
+  }> = [
+    { label: 'Eski Temel (24d · 2L · ctx36)', corpusScale: 1, targetMerges: 16, maxSeqLen: 36, dModel: 24, nHeads: 2, nKvHeads: 2, nLayers: 2, dFF: 64 },
+    { label: 'Kompakt GQA (128d · 4L · ctx128)', corpusScale: 2, targetMerges: 48, maxSeqLen: 128, dModel: 128, nHeads: 4, nKvHeads: 2, nLayers: 4, dFF: 320 },
+    { label: 'Orta GQA (192d · 6L · ctx192)', corpusScale: 4, targetMerges: 96, maxSeqLen: 192, dModel: 192, nHeads: 6, nKvHeads: 2, nLayers: 6, dFF: 448 },
     {
-      label: params?.includeLargeScale ? '8× Yüksek (160 merge, ctx 128)' : '6× Yüksek (144 merge, ctx 128)',
+      label: params?.includeLargeScale ? '8× Derin GQA (256d · 12L · ctx256)' : '10×+ Frontier GQA (256d · 8L · ctx256)',
       corpusScale: params?.includeLargeScale ? 8 : 6,
       targetMerges: params?.includeLargeScale ? 160 : 144,
-      maxSeqLen: 128,
+      maxSeqLen: 256,
+      dModel: 256,
+      nHeads: 8,
+      nKvHeads: 2,
+      nLayers: params?.includeLargeScale ? 12 : 8,
+      dFF: params?.includeLargeScale ? 640 : 512,
     },
   ];
 
@@ -462,10 +477,15 @@ export function runScalingBenchmark(params?: {
       (trainSeqs.reduce((s, seq) => s + seq.length, 0) / Math.max(1, trainSeqs.length)).toFixed(1)
     );
 
-    const benchCfg: TransformerConfig = {
-      ...DEFAULT_CONFIG,
+    const benchCfg: TransformerConfig = normalizeConfig({
+      presetId: 'custom',
+      dModel: spec.dModel,
+      nHeads: spec.nHeads,
+      nKvHeads: spec.nKvHeads,
+      nLayers: spec.nLayers,
+      dFF: spec.dFF,
       maxSeqLen: spec.maxSeqLen,
-    };
+    });
     const weights = initWeights(benchCfg, bpe.vocab.length, 1337);
     const grads = createZeroGrads(weights);
     const m = createZeroGrads(weights);
@@ -473,7 +493,7 @@ export function runScalingBenchmark(params?: {
     const totalParameters = countParameters(weights);
 
     // Gerçek forward + backward + AdamW adım süresi ölçümü
-    const sampleBatch = trainSeqs.slice(0, Math.min(4, trainSeqs.length));
+    const sampleBatch = trainSeqs.slice(0, Math.min(3, trainSeqs.length));
     const s0 = performance.now();
     let tokensMeasured = 0;
     for (const ids of sampleBatch) {
@@ -482,7 +502,7 @@ export function runScalingBenchmark(params?: {
       transformerBackwardFromLogitGrad(benchCfg, weights, grads, cache, dLogits, bpe.vocab.length);
       tokensMeasured += activePositions;
     }
-    applyOptimizerStep(collectParamRefs(weights, grads, m, v), 'adamw', 1, 0.01, 0.01);
+    applyOptimizerStep(collectParamRefs(weights, grads, m, v), 'adamw', 1, 0.004, 0.01);
     const stepTimeMs = Number(Math.max(0.1, performance.now() - s0).toFixed(2));
     const tokensPerSec = Math.round((tokensMeasured / Math.max(0.0001, stepTimeMs / 1000)));
     const peakHeapMb = Number((process.memoryUsage().heapUsed / 1048576).toFixed(1));

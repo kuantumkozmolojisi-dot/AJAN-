@@ -46,6 +46,7 @@ import {
   initWeights,
   inspectTransformerStep,
   loadEngine,
+  normalizeConfig,
   resetTransformerDbForTests,
   restoreBestCheckpoint,
   runDpoPreferenceStep,
@@ -57,6 +58,7 @@ import {
   transformerForwardAndBackwardCheckpointed,
   transformerStepWithKvCache,
   updateDatasetSplits,
+  updateModelArchitecture,
   verifyAnalyticalGradientNumerical,
 } from '../server/transformerEngine.ts';
 import { runDistributedPretrain, runScalingBenchmark } from '../server/transformerDistributed.ts';
@@ -1902,7 +1904,7 @@ test('48. Sıfırdan GPT Transformer (transformerEngine) BPE, analitik backpropa
     );
 
     // 3. İnceleme raporu: Causal mask (gelecek ağırlıkları = 0) ve dL/dz_i = p_i - y_i
-    const insp = inspectTransformerStep(sentence, 0.02);
+    const insp = inspectTransformerStep(sentence, 0.004);
     assert.equal(insp.bpeTokens[0], '<BOS>');
     assert.ok(insp.lossAfterSingleStep <= insp.lossBeforeSingleStep + 0.05, 'Tek adım güncelleme kaybı artırmamalı');
     const attn = insp.layer0.attentionWeightsHead0;
@@ -1921,10 +1923,17 @@ test('48. Sıfırdan GPT Transformer (transformerEngine) BPE, analitik backpropa
       }
     }
 
-    // 4. Gerçek AdamW ön-eğitim: kayıp düşmeli
+    // 4. Gerçek AdamW ön-eğitim (256d · 8L · 4.52M+ parametre): kayıp düşmeli
     const beforeTrain = getTransformerStatus();
     assert.equal(beforeTrain.apiDependency, 'none');
-    const trained = runPretrainSteps({ steps: 25, lr: 0.025, optimizer: 'adamw', weightDecay: 0.01 });
+    assert.equal(beforeTrain.config.dModel, 256);
+    assert.equal(beforeTrain.config.nLayers, 8);
+    assert.equal(beforeTrain.config.nHeads, 8);
+    assert.equal(beforeTrain.config.nKvHeads, 2);
+    assert.ok(beforeTrain.totalParameters > 4_000_000, `Beklenen 4M+ parametre, gelen: ${beforeTrain.totalParameters}`);
+    assert.ok(beforeTrain.capacityVsBaseline.paramMultiplier >= 250);
+
+    const trained = runPretrainSteps({ steps: 8, batchSize: 2, lr: 0.004, optimizer: 'adamw', weightDecay: 0.01 });
     assert.ok(
       trained.lossAfter < trained.lossBefore,
       `AdamW kaybı düşürmeli: ${trained.lossBefore} -> ${trained.lossAfter}`
@@ -1936,7 +1945,7 @@ test('48. Sıfırdan GPT Transformer (transformerEngine) BPE, analitik backpropa
       chosen: " Roma'dır.",
       rejected: " Berlin'dir.",
       beta: 0.4,
-      lr: 0.05,
+      lr: 0.02,
     });
     assert.ok(
       dpoRes.marginAfter > dpoRes.marginBefore,
@@ -1946,8 +1955,8 @@ test('48. Sıfırdan GPT Transformer (transformerEngine) BPE, analitik backpropa
     const sftRes = runSftSteps({
       prompt: "Türkiye'nin başkenti",
       response: " Ankara'dır.",
-      steps: 6,
-      lr: 0.015,
+      steps: 4,
+      lr: 0.003,
     });
     assert.ok(Number.isFinite(sftRes.lossAfter));
 
@@ -1974,32 +1983,49 @@ test('48. Sıfırdan GPT Transformer (transformerEngine) BPE, analitik backpropa
   }
 });
 
-test('49. İleri seviye GPT yükseltmeleri: 128 ctx + sliding window, KV-Cache, Gradient Checkpointing, Bucket Batching, Cosine Warmup, sıfır BPE sızıntısı, gerçek post-update lossAfter, worker_threads All-Reduce ve Scaling Benchmark', async () => {
+test('49. İleri seviye GPT yükseltmeleri: 256d/8L (4.5M+) ve 256d/20L (11.2M+) ölçekleri, GQA KV-Cache, SwiGLU + RMSNorm Checkpointing, Bucket Batching, Cosine Warmup, sıfır BPE sızıntısı, worker_threads All-Reduce ve Scaling Benchmark', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-adv-'));
   const dbPath = path.join(tmpDir, 'transformer_adv.db');
   const prevPath = process.env.TRANSFORMER_DB_PATH;
   resetTransformerDbForTests(dbPath);
 
   try {
-    // 1. maxSeqLen = 128 ve kayan pencere (sliding window) tüm tokenları korur
-    assert.equal(DEFAULT_CONFIG.maxSeqLen, 128);
-    const longIds = Array.from({ length: 200 }, (_, i) => (i % 20) + 4);
+    // 1. DEFAULT_CONFIG: 256 boyut, 8 katman, GQA 8Q/2KV, 256 ctx ve kayan pencere
+    assert.equal(DEFAULT_CONFIG.dModel, 256);
+    assert.equal(DEFAULT_CONFIG.nLayers, 8);
+    assert.equal(DEFAULT_CONFIG.nHeads, 8);
+    assert.equal(DEFAULT_CONFIG.nKvHeads, 2);
+    assert.equal(DEFAULT_CONFIG.maxSeqLen, 256);
+    const longIds = Array.from({ length: 320 }, (_, i) => (i % 20) + 4);
     const chunks = chunkSequenceSlidingWindow(longIds, DEFAULT_CONFIG.maxSeqLen, 64);
     assert.ok(chunks.length >= 2, 'Uzun dizi kayan pencerelerle bölünmeli');
-    assert.equal(chunks[0].length, 128);
+    assert.equal(chunks[0].length, 256);
     assert.equal(chunks[chunks.length - 1][chunks[chunks.length - 1].length - 1], longIds[longIds.length - 1]);
 
-    // 2. Gradient Checkpointing == Standart Backpropagation (birebir eşitlik)
-    const smallCfg = {
-      dModel: 12,
-      nHeads: 2,
-      headDim: 6,
+    // 1b. Seçilebilir Mega 10×10 ölçek profili (256d, 20 katman, 512 ctx -> 11M+ parametre)
+    const megaStatus = updateModelArchitecture({ presetId: 'mega-256x20' });
+    assert.equal(megaStatus.config.dModel, 256);
+    assert.equal(megaStatus.config.nLayers, 20);
+    assert.equal(megaStatus.config.maxSeqLen, 512);
+    assert.ok(megaStatus.totalParameters > 10_000_000, `Mega profil 10M+ parametre olmalı: ${megaStatus.totalParameters}`);
+    assert.ok(megaStatus.capacityVsBaseline.paramMultiplier >= 700);
+
+    // Varsayılan frontier-256 (4.52M+) profiline geri dönüp eğitim/dağıtık adımları çalıştır
+    const frontierStatus = updateModelArchitecture({ presetId: 'frontier-256' });
+    assert.equal(frontierStatus.config.presetId, 'frontier-256');
+    assert.equal(frontierStatus.config.dModel, 256);
+    assert.equal(frontierStatus.config.nLayers, 8);
+
+    // 2. Gradient Checkpointing == Standart Backpropagation (GQA 4Q/2KV + SwiGLU + RMSNorm birebir eşitlik)
+    const smallCfg = normalizeConfig({
+      presetId: 'custom',
+      dModel: 16,
+      nHeads: 4,
+      nKvHeads: 2,
       nLayers: 2,
-      dFF: 24,
+      dFF: 32,
       maxSeqLen: 16,
-      normEps: 1e-5,
-      ropeBase: 10000,
-    };
+    });
     const V = 20;
     const seq = [1, 4, 9, 7, 11, 5, 2];
     const w = initWeights(smallCfg, V, 99);
@@ -2025,7 +2051,7 @@ test('49. İleri seviye GPT yükseltmeleri: 128 ctx + sliding window, KV-Cache, 
     }
     assert.ok(maxCkptErr < 1e-10, `Checkpointing gradyan sapması çok yüksek: ${maxCkptErr}`);
 
-    // 3. KV-Cache logits == Tam Dizi Forward logits (birebir eşitlik)
+    // 3. GQA KV-Cache logits == Tam Dizi Forward logits (birebir eşitlik)
     const kv = createKvCache(smallCfg, 32);
     let maxKvErr = 0;
     for (let pos = 0; pos < seq.length; pos++) {
@@ -2047,9 +2073,9 @@ test('49. İleri seviye GPT yükseltmeleri: 128 ctx + sliding window, KV-Cache, 
     ];
     const bucketed = bucketAndBatchSequences(varied, 2, 7);
     assert.ok(bucketed.paddingWastePct < 15, `Bucket padding atığı düşük olmalı: ${bucketed.paddingWastePct}`);
-    const lr0 = computeScheduledLr(0, 20, 0.02, 4, 0.1);
-    const lrWarm = computeScheduledLr(3, 20, 0.02, 4, 0.1);
-    const lrEnd = computeScheduledLr(19, 20, 0.02, 4, 0.1);
+    const lr0 = computeScheduledLr(0, 20, 0.004, 4, 0.1);
+    const lrWarm = computeScheduledLr(3, 20, 0.004, 4, 0.1);
+    const lrEnd = computeScheduledLr(19, 20, 0.004, 4, 0.1);
     assert.ok(lr0 < lrWarm && lrWarm >= lrEnd && lrEnd < lrWarm, 'Warmup -> Cosine decay sırası bozuk');
 
     // 5. Sıfır BPE Veri Sızıntısı: yalnızca val/test'te geçen çift BPE'ye birleşmemeli
@@ -2069,19 +2095,19 @@ test('49. İleri seviye GPT yükseltmeleri: 128 ctx + sliding window, KV-Cache, 
     );
     assert.equal(leaked, false, 'Val/Test verisi BPE sözlüğüne sızmamalı!');
 
-    // 6. Gerçek Post-Update lossAfter ölçümü (son batch pre-update kaybı ile karıştırılmamalı)
+    // 6. Gerçek Post-Update lossAfter ölçümü (4.5M+ modelde gradient checkpointing + accumSteps)
     const runRes = runPretrainSteps({
-      steps: 12,
-      lr: 0.025,
+      steps: 4,
+      lr: 0.004,
       optimizer: 'adamw',
       batchSize: 2,
       accumSteps: 2,
       bucketBatching: true,
       gradientCheckpointing: true,
-      warmupSteps: 2,
+      warmupSteps: 1,
       cosineSchedule: true,
     });
-    assert.ok(runRes.lossAfter < runRes.lossBefore, 'Eğitim sonrası kayıp düşmeli');
+    assert.ok(runRes.lossAfter < runRes.lossBefore, `Eğitim sonrası kayıp düşmeli: ${runRes.lossBefore} -> ${runRes.lossAfter}`);
     assert.equal(runRes.effectiveBatchSize, 4);
     assert.equal(runRes.usedGradientCheckpointing, true);
     const db = ensureDb();
@@ -2104,10 +2130,10 @@ test('49. İleri seviye GPT yükseltmeleri: 128 ctx + sliding window, KV-Cache, 
     assert.equal(genCached.kvCacheEnabled, true);
     assert.ok(genCached.computeSavedPct > 0, `KV-Cache hesaplama tasarrufu > 0 olmalı: ${genCached.computeSavedPct}`);
 
-    // 8. Gerçek Node.js worker_threads Data-Parallel All-Reduce
+    // 8. Gerçek Node.js worker_threads Data-Parallel All-Reduce (256d/8L 4.5M+ ağırlıkları ile)
     const distRes = await runDistributedPretrain({
-      steps: 8,
-      lr: 0.02,
+      steps: 4,
+      lr: 0.004,
       optimizer: 'adamw',
       numWorkers: 2,
       microBatchSize: 2,
@@ -2131,6 +2157,7 @@ test('49. İleri seviye GPT yükseltmeleri: 128 ctx + sliding window, KV-Cache, 
     // 10. Ampirik Ölçekleme Benchmarkı + SQLite kalıcılığı
     const bench = runScalingBenchmark({ includeLargeScale: false });
     assert.equal(bench.record.points.length, 4);
+    assert.ok(bench.record.points[3].totalParameters > bench.record.points[0].totalParameters);
     assert.ok(Number.isFinite(bench.record.corpusScalingExponent));
     assert.ok(bench.status.benchmarks.length >= 1);
   } finally {
@@ -2138,5 +2165,6 @@ test('49. İleri seviye GPT yükseltmeleri: 128 ctx + sliding window, KV-Cache, 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
 
 

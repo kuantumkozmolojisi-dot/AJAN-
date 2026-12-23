@@ -9,7 +9,7 @@
 
 import { parentPort } from 'node:worker_threads';
 import {
-  collectParamRefs,
+  collectWeightGradPairs,
   computeSequenceLossAndGrad,
   createZeroGrads,
   initWeights,
@@ -42,35 +42,31 @@ export interface WorkerResultMessage {
 let cachedKey = '';
 let workerWeights: ModelWeights | null = null;
 let workerGrads: ModelWeights | null = null;
-let workerZeroM: ModelWeights | null = null;
-let workerZeroV: ModelWeights | null = null;
 
 function ensureBuffers(cfg: TransformerConfig, vocabSize: number): void {
-  const key = `${cfg.dModel}:${cfg.nHeads}:${cfg.headDim}:${cfg.nLayers}:${cfg.dFF}:${cfg.maxSeqLen}:${vocabSize}`;
-  if (cachedKey === key && workerWeights && workerGrads && workerZeroM && workerZeroV) {
+  const key = `${cfg.dModel}:${cfg.nHeads}:${cfg.nKvHeads}:${cfg.headDim}:${cfg.nLayers}:${cfg.dFF}:${cfg.maxSeqLen}:${vocabSize}`;
+  if (cachedKey === key && workerWeights && workerGrads) {
     return;
   }
   workerWeights = initWeights(cfg, vocabSize, 1);
   workerGrads = createZeroGrads(workerWeights);
-  workerZeroM = createZeroGrads(workerWeights);
-  workerZeroV = createZeroGrads(workerWeights);
   cachedKey = key;
 }
 
 function loadFlatIntoWeights(flat: Float64Array, target: ModelWeights): void {
-  const refs = collectParamRefs(target, workerGrads!, workerZeroM!, workerZeroV!);
+  const pairs = collectWeightGradPairs(target, workerGrads!);
   let off = 0;
-  for (const r of refs) {
+  for (const r of pairs) {
     r.data.set(flat.subarray(off, off + r.data.length));
     off += r.data.length;
   }
 }
 
 function zeroAndFlattenGrads(grads: ModelWeights, outLen: number): Float64Array<ArrayBuffer> {
-  const refs = collectParamRefs(workerWeights!, grads, workerZeroM!, workerZeroV!);
+  const pairs = collectWeightGradPairs(workerWeights!, grads);
   const flat = new Float64Array(outLen);
   let off = 0;
-  for (const r of refs) {
+  for (const r of pairs) {
     flat.set(r.grad, off);
     r.grad.fill(0);
     off += r.grad.length;
@@ -87,8 +83,8 @@ if (parentPort) {
       const grads = workerGrads!;
 
       // Eski gradyanları temizle ve güncel model ağırlıklarını yükle
-      const refs = collectParamRefs(weights, grads, workerZeroM!, workerZeroV!);
-      for (const r of refs) r.grad.fill(0);
+      const pairs = collectWeightGradPairs(weights, grads);
+      for (const r of pairs) r.grad.fill(0);
       loadFlatIntoWeights(msg.flatWeights, weights);
 
       const seqCount = msg.shardIds.length;

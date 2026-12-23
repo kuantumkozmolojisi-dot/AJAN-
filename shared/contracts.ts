@@ -588,9 +588,31 @@ export const TransformerSplitsSchema = z.object({
   targetMerges: z.number().int().min(8).max(256).optional().default(64),
 });
 
+export const TransformerPresetIdSchema = z.enum([
+  'compact-128',
+  'frontier-256',
+  'deep-256x12',
+  'mega-256x20',
+  'custom',
+]);
+
+export const TransformerArchitectureSchema = z.object({
+  presetId: TransformerPresetIdSchema.optional(),
+  dModel: z.number().int().min(24).max(512).optional(),
+  nHeads: z.number().int().min(2).max(16).optional(),
+  nKvHeads: z.number().int().min(1).max(16).optional(),
+  nLayers: z.number().int().min(2).max(24).optional(),
+  dFF: z.number().int().min(48).max(2048).optional(),
+  maxSeqLen: z.number().int().min(32).max(512).optional(),
+});
+
+export const TransformerResetSchema = z.object({
+  presetId: TransformerPresetIdSchema.optional(),
+});
+
 export const TransformerTrainSchema = z.object({
-  steps: z.number().int().min(1).max(80).optional().default(20),
-  lr: z.number().min(1e-4).max(0.25).optional().default(0.02),
+  steps: z.number().int().min(1).max(80).optional().default(12),
+  lr: z.number().min(1e-4).max(0.25).optional().default(0.004),
   optimizer: z.enum(['sgd', 'adam', 'adamw']).optional().default('adamw'),
   weightDecay: z.number().min(0).max(0.2).optional().default(0.01),
   batchSize: z.number().int().min(1).max(32).optional(),
@@ -602,12 +624,12 @@ export const TransformerTrainSchema = z.object({
 });
 
 export const TransformerDistributedTrainSchema = z.object({
-  steps: z.number().int().min(1).max(60).optional().default(16),
-  lr: z.number().min(1e-4).max(0.25).optional().default(0.02),
+  steps: z.number().int().min(1).max(60).optional().default(10),
+  lr: z.number().min(1e-4).max(0.25).optional().default(0.004),
   optimizer: z.enum(['sgd', 'adam', 'adamw']).optional().default('adamw'),
   weightDecay: z.number().min(0).max(0.2).optional().default(0.01),
   numWorkers: z.number().int().min(1).max(8).optional(),
-  microBatchSize: z.number().int().min(1).max(16).optional().default(3),
+  microBatchSize: z.number().int().min(1).max(16).optional().default(2),
   accumSteps: z.number().int().min(1).max(6).optional().default(1),
   bucketBatching: z.boolean().optional().default(true),
   gradientCheckpointing: z.boolean().optional().default(false),
@@ -621,7 +643,7 @@ export const TransformerBenchmarkSchema = z.object({
 
 export const TransformerInspectSchema = z.object({
   text: z.string().min(1, 'İncelenecek metin boş olamaz.').max(600).default("Türkiye'nin başkenti Ankara'dır."),
-  probeLr: z.number().min(1e-4).max(0.2).optional().default(0.02),
+  probeLr: z.number().min(1e-4).max(0.2).optional().default(0.004),
 });
 
 export const TransformerGenerateSchema = z.object({
@@ -635,8 +657,8 @@ export const TransformerGenerateSchema = z.object({
 export const TransformerSftSchema = z.object({
   prompt: z.string().min(1).max(240).optional(),
   response: z.string().min(1).max(240).optional(),
-  steps: z.number().int().min(1).max(40).optional().default(10),
-  lr: z.number().min(1e-4).max(0.15).optional().default(0.015),
+  steps: z.number().int().min(1).max(40).optional().default(8),
+  lr: z.number().min(1e-4).max(0.15).optional().default(0.003),
 });
 
 export const TransformerDpoSchema = z.object({
@@ -644,7 +666,7 @@ export const TransformerDpoSchema = z.object({
   chosen: z.string().min(1, 'Tercih edilen yanıt boş olamaz.').max(240),
   rejected: z.string().min(1, 'Reddedilen yanıt boş olamaz.').max(240),
   beta: z.number().min(0.05).max(2.0).optional().default(0.4),
-  lr: z.number().min(1e-4).max(0.1).optional().default(0.015),
+  lr: z.number().min(1e-4).max(0.1).optional().default(0.01),
 });
 
 export const TransformerVerifyGradSchema = z.object({

@@ -13,12 +13,14 @@ import {
   BrainTeachRequestSchema,
   BuildRequestSchema,
   ExecuteRequestSchema,
+  TransformerArchitectureSchema,
   TransformerBenchmarkSchema,
   TransformerCorpusSchema,
   TransformerDistributedTrainSchema,
   TransformerDpoSchema,
   TransformerGenerateSchema,
   TransformerInspectSchema,
+  TransformerResetSchema,
   TransformerSftSchema,
   TransformerSplitsSchema,
   TransformerTrainSchema,
@@ -44,6 +46,7 @@ import {
   runSftSteps,
   updateCorpusAndRebuildVocab,
   updateDatasetSplits,
+  updateModelArchitecture,
   verifyAnalyticalGradientNumerical,
 } from './server/transformerEngine.ts';
 import { runDistributedPretrain, runScalingBenchmark } from './server/transformerDistributed.ts';
@@ -514,10 +517,32 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
   );
 
   app.post(
+    '/api/transformer/architecture',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = TransformerArchitectureSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz mimari konfigürasyonu.' });
+        return;
+      }
+      try {
+        res.json(updateModelArchitecture(parsed.data));
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Model mimarisi güncellenemedi.' });
+      }
+    }
+  );
+
+  app.post(
     '/api/transformer/reset',
     (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
-    (_req: Request, res: Response) => {
-      res.json(resetTransformerToScratch());
+    (req: Request, res: Response) => {
+      const parsed = TransformerResetSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Geçersiz sıfırlama parametresi.' });
+        return;
+      }
+      res.json(resetTransformerToScratch(parsed.data.presetId));
     }
   );
 

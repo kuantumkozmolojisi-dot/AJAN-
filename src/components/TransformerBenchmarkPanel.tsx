@@ -222,6 +222,7 @@ export function TransformerBenchmarkPanel({
                 <thead className="bg-[#F8FAFC] text-[#64748B]">
                   <tr>
                     <th className="px-2.5 py-1.5">Ölçek Konfigürasyonu</th>
+                    <th className="px-2.5 py-1.5 text-right">Parametre</th>
                     <th className="px-2.5 py-1.5 text-right">Satır</th>
                     <th className="px-2.5 py-1.5 text-right">Sözlük</th>
                     <th className="px-2.5 py-1.5 text-right">BPE (ms)</th>
@@ -236,6 +237,7 @@ export function TransformerBenchmarkPanel({
                   {latest.points.map((p, idx) => (
                     <tr key={`${p.label}-${idx}`}>
                       <td className="px-2.5 py-1.5 font-sans font-medium text-[#111827]">{p.label}</td>
+                      <td className="px-2.5 py-1.5 text-right text-[#111827]">{p.totalParameters.toLocaleString('tr-TR')}</td>
                       <td className="px-2.5 py-1.5 text-right text-[#475569]">{p.corpusLines}</td>
                       <td className="px-2.5 py-1.5 text-right">{p.vocabSize}</td>
                       <td className="px-2.5 py-1.5 text-right text-[#1D4ED8]">{p.bpeTrainMs.toFixed(1)}</td>
