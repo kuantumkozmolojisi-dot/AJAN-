@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   Code2,
+  Columns2,
   Copy,
   Download,
   Eye,
@@ -11,14 +13,16 @@ import {
   Mic,
   MicOff,
   Minimize2,
+  Monitor,
   Play,
   RefreshCw,
   RotateCcw,
   Send,
   ShieldCheck,
+  Smartphone,
   Sparkles,
+  Tablet,
   Terminal,
-  AlertTriangle,
 } from 'lucide-react';
 import {
   AGENT_METADATA,
@@ -50,6 +54,16 @@ interface SandboxRunPreview {
   error: string | null;
 }
 
+interface PreviewConsoleEntry {
+  id: string;
+  level: 'log' | 'warn' | 'error';
+  text: string;
+  at: string;
+}
+
+type ViewportWidthMode = 'desktop' | 'tablet' | 'mobile';
+type OutputTabMode = 'split' | 'preview' | 'code' | 'plan';
+
 function parseSqlPreview(sql: string): Array<{ tableName: string; columns: string[] }> {
   const tables: Array<{ tableName: string; columns: string[] }> = [];
   const regex = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z0-9_."`]+)\s*\(([\s\S]*?)\)\s*;/gi;
@@ -63,6 +77,38 @@ function parseSqlPreview(sql: string): Array<{ tableName: string; columns: strin
     tables.push({ tableName, columns: cols });
   }
   return tables;
+}
+
+/**
+ * HTML önizleme içinde çalışan console.log / hata çıktılarını yalnızca ana sayfadaki
+ * önizleme konsoluna güvenli postMessage ile iletir; kullanıcı kodunu değiştirmez.
+ */
+function buildInstrumentedPreviewHtml(html: string): string {
+  const bridgeScript = `<script>(function(){
+  function send(level, args){
+    try{
+      var text = Array.prototype.map.call(args, function(a){
+        if(typeof a === 'string') return a;
+        try{ return JSON.stringify(a); }catch(e){ return String(a); }
+      }).join(' ');
+      window.parent.postMessage({ source: 'kod-preview-console', level: level, text: text }, '*');
+    }catch(e){}
+  }
+  var origLog = console.log, origWarn = console.warn, origErr = console.error;
+  console.log = function(){ send('log', arguments); return origLog.apply(console, arguments); };
+  console.warn = function(){ send('warn', arguments); return origWarn.apply(console, arguments); };
+  console.error = function(){ send('error', arguments); return origErr.apply(console, arguments); };
+  window.addEventListener('error', function(ev){
+    send('error', [ev.message + (ev.lineno ? ' (satır ' + ev.lineno + ')' : '')]);
+  });
+})();</script>`;
+  if (/<head[^>]*>/i.test(html)) {
+    return html.replace(/<head([^>]*)>/i, `<head$1>${bridgeScript}`);
+  }
+  if (/<body[^>]*>/i.test(html)) {
+    return html.replace(/<body([^>]*)>/i, `<body$1>${bridgeScript}`);
+  }
+  return `${bridgeScript}${html}`;
 }
 
 interface SpeechRecognitionAlternativeLike {
@@ -103,52 +149,40 @@ interface BuildHistoryItem {
 
 const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
   {
-    label: 'Kanban Panosu (Web)',
+    label: 'Kahve Dükkanı Vitrini (Sepetli)',
+    prompt: 'Kahve dükkanı e-ticaret vitrini yap; kategori filtresi, sepete ekle ve %20 KDV hesaplama olsun.',
+  },
+  {
+    label: 'Çizim Tahtası (Canvas)',
+    prompt: 'Fırça rengi, kalınlık ayarı, şekil çizimi ve PNG indirme özellikli çizim tahtası yap.',
+  },
+  {
+    label: 'Piyano & Ses Sentezleyici',
+    prompt: 'Web Audio ile klavyeden çalınabilen piyano ve BPM metronom uygulaması yap.',
+  },
+  {
+    label: 'Hafıza Kart Oyunu',
+    prompt: 'Hamle ve süre sayaçlı 4x4 hafıza kart eşleştirme oyunu yap.',
+  },
+  {
+    label: 'Ajans Tanıtım Sitesi',
+    prompt: 'Yazılım stüdyosu tanıtım ve teklif hesaplama web sitesi yap, tema değiştirme ve iletişim formu olsun.',
+  },
+  {
+    label: 'Kanban Panosu',
     prompt: 'Koyu temalı 3 sütunlu Kanban görev panosu yap, arama ve JSON indirme olsun.',
-  },
-  {
-    label: 'Bilgi Testi / Quiz (Web)',
-    prompt: 'İlerleme çubuklu ve açıklamalı quiz bilgi testi uygulaması yap.',
-  },
-  {
-    label: 'Birim Dönüştürücü (Web)',
-    prompt: 'Uzunluk, ağırlık, sıcaklık ve örnek kur birim dönüştürücü uygulaması yap.',
-  },
-  {
-    label: 'Doğrulamalı Form (Web)',
-    prompt: 'E-posta, telefon ve şifre gücü göstergeli doğrulamalı kayıt formu yap.',
   },
   {
     label: 'Kitaplık Paneli (CRUD)',
     prompt: 'Kitaplık takip paneli yap; alanları: Kitap Adı, Yazar, Sayfa, Durum. Koyu tema ve CSV olsun.',
   },
   {
+    label: 'Bilgi Testi (Quiz)',
+    prompt: 'İlerleme çubuklu ve açıklamalı quiz bilgi testi uygulaması yap.',
+  },
+  {
     label: 'Güvenli Parola / Auth (JS)',
     prompt: 'Node.js ile scrypt ve rastgele tuz kullanarak parola hash ve token üretme modülü yaz.',
-  },
-  {
-    label: 'CSV ↔ JSON Dönüştürücü',
-    prompt: 'TypeScript ile CSV ve JSON dönüştürücü fonksiyonları yaz.',
-  },
-  {
-    label: 'Veri Gruplama Pipeline',
-    prompt: 'JavaScript ile anahtara göre gruplama, tekilleştirme ve sayfalama pipeline modülü yaz.',
-  },
-  {
-    label: 'İlişkili SQL Şeması',
-    prompt: 'SQL ile müşteri ve sipariş tablolarını Foreign Key ve JOIN ile oluştur.',
-  },
-  {
-    label: 'Sepet + KDV + İndirim (JS)',
-    prompt: 'JavaScript ile sepet hesaplama fonksiyonu yaz: %20 KDV, %15 indirim ve 750 TL üzeri ücretsiz kargo olsun.',
-  },
-  {
-    label: 'Stok & Envanter (Web)',
-    prompt: 'Depo stok ve envanter takip paneli yap; alanları otomatik çıkar, arama ve CSV dışa aktarma olsun.',
-  },
-  {
-    label: 'LRU Cache (TypeScript)',
-    prompt: 'TypeScript ile O(1) çalışan kapasite sınırlı LRU Cache veri yapısı modülü yaz.',
   },
   {
     label: 'Algoritma Paketi (Python)',
@@ -157,6 +191,10 @@ const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
   {
     label: 'Kredi Ödeme Planı (JS)',
     prompt: 'JavaScript ile aylık taksit, toplam faiz ve amortisman tablosu çıkaran kredi hesaplayıcı yaz.',
+  },
+  {
+    label: 'İlişkili SQL Şeması',
+    prompt: 'SQL ile müşteri ve sipariş tablolarını Foreign Key ve JOIN ile oluştur.',
   },
 ];
 
@@ -167,7 +205,6 @@ const FOLLOWUP_SUGGESTIONS = [
   'CSV indirme ekle',
   'JSON indirme ekle',
   'KDV oranını %10 yap',
-  'Şifre min 12 karakter yap',
   "TypeScript'e çevir",
   "Python'a çevir",
 ];
@@ -197,14 +234,19 @@ export function VoiceBuilderPanel({
   const [speechSupported, setSpeechSupported] = useState<boolean>(true);
 
   const [isBuilding, setIsBuilding] = useState(false);
+  const [isReverifying, setIsReverifying] = useState(false);
   const [buildError, setBuildError] = useState<string | null>(null);
   const [result, setResult] = useState<BuildResult | null>(null);
+  const [editedCode, setEditedCode] = useState<string>('');
   const [iterateOnExisting, setIterateOnExisting] = useState(true);
-  const [outputTab, setOutputTab] = useState<'code' | 'preview' | 'plan'>('code');
+  const [outputTab, setOutputTab] = useState<OutputTabMode>('split');
+  const [viewportMode, setViewportMode] = useState<ViewportWidthMode>('desktop');
   const [copied, setCopied] = useState(false);
   const [history, setHistory] = useState<BuildHistoryItem[]>([]);
   const [previewKey, setPreviewKey] = useState<number>(0);
+  const [liveHtmlDoc, setLiveHtmlDoc] = useState<string>('');
   const [fullscreenPreview, setFullscreenPreview] = useState<boolean>(false);
+  const [consoleLogs, setConsoleLogs] = useState<PreviewConsoleEntry[]>([]);
   const [sandboxRun, setSandboxRun] = useState<SandboxRunPreview>({
     running: false,
     ok: null,
@@ -217,6 +259,7 @@ export function VoiceBuilderPanel({
   });
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
   useEffect(() => {
     setSpeechSupported(Boolean(getSpeechCtor()));
@@ -224,10 +267,32 @@ export function VoiceBuilderPanel({
       try {
         recognitionRef.current?.stop();
       } catch {
-        // yoksay
+        // konuşma oturumu temizlenirken sessizce kapat
       }
     };
   }, []);
+
+  useEffect(() => {
+    const onMessage = (ev: MessageEvent) => {
+      if (!iframeRef.current || ev.source !== iframeRef.current.contentWindow) return;
+      const payload = ev.data as { source?: string; level?: 'log' | 'warn' | 'error'; text?: string } | null;
+      if (!payload || payload.source !== 'kod-preview-console' || typeof payload.text !== 'string') return;
+      const entry: PreviewConsoleEntry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        level: payload.level === 'error' || payload.level === 'warn' ? payload.level : 'log',
+        text: payload.text.slice(0, 600),
+        at: new Date().toLocaleTimeString('tr-TR', { hour12: false }),
+      };
+      setConsoleLogs((prev) => [...prev.slice(-39), entry]);
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
+
+  const instrumentedPreviewSrc = useMemo(
+    () => (liveHtmlDoc ? buildInstrumentedPreviewHtml(liveHtmlDoc) : ''),
+    [liveHtmlDoc]
+  );
 
   const toggleListening = () => {
     setMicError(null);
@@ -235,7 +300,7 @@ export function VoiceBuilderPanel({
       try {
         recognitionRef.current?.stop();
       } catch {
-        // yoksay
+        // dinlemeyi durdur
       }
       setIsListening(false);
       setInterimText('');
@@ -361,7 +426,7 @@ export function VoiceBuilderPanel({
       try {
         recognitionRef.current?.stop();
       } catch {
-        // yoksay
+        // dinlemeyi sonlandır
       }
       setIsListening(false);
       setInterimText('');
@@ -374,8 +439,10 @@ export function VoiceBuilderPanel({
 
     setIsBuilding(true);
     setBuildError(null);
+    setConsoleLogs([]);
 
     try {
+      const currentCode = editedCode || result?.code;
       const shouldModify = Boolean(result && iterateOnExisting);
       const resp = await fetch('/api/build', {
         method: 'POST',
@@ -384,7 +451,7 @@ export function VoiceBuilderPanel({
           prompt: textToBuild,
           targetLanguage,
           engineMode,
-          existingCode: shouldModify ? result?.code : undefined,
+          existingCode: shouldModify ? currentCode : undefined,
           existingLanguage: shouldModify ? result?.language : undefined,
           verifyWithPipeline: true,
         }),
@@ -394,8 +461,16 @@ export function VoiceBuilderPanel({
       if (!resp.ok) throw new Error(data.error || 'Kod inşa edilemedi.');
 
       setResult(data);
+      setEditedCode(data.code);
+      if (data.language === 'HTML') {
+        setLiveHtmlDoc(data.code);
+      } else {
+        setLiveHtmlDoc('');
+      }
       setPreviewKey((k) => k + 1);
-      setOutputTab('preview');
+      if (outputTab === 'plan') {
+        setOutputTab('split');
+      }
       if (data.verificationReport) {
         onSyncReport?.(data.verificationReport, data.code, data.language);
       }
@@ -436,10 +511,57 @@ export function VoiceBuilderPanel({
     }
   };
 
-  const handleCopy = async () => {
-    if (!result?.code) return;
+  const handleRunEditedCode = () => {
+    if (!result) return;
+    if (result.language === 'HTML') {
+      setConsoleLogs([]);
+      setLiveHtmlDoc(editedCode);
+      setPreviewKey((k) => k + 1);
+      if (outputTab === 'code') setOutputTab('split');
+      return;
+    }
+    if (
+      result.language === 'JavaScript' ||
+      result.language === 'TypeScript' ||
+      result.language === 'Python'
+    ) {
+      void executeBuiltCodePreview(editedCode, result.language);
+      if (outputTab === 'code') setOutputTab('split');
+    }
+  };
+
+  const handleReverifyEdited = async () => {
+    if (!result || isReverifying || !editedCode.trim()) return;
+    setIsReverifying(true);
+    setBuildError(null);
     try {
-      await navigator.clipboard.writeText(result.code);
+      const resp = await fetch('/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: editedCode,
+          language: result.language,
+          focus: 'all',
+          engineMode,
+        }),
+      });
+      const report = (await resp.json()) as FullAnalysisReport & { error?: string };
+      if (!resp.ok) throw new Error(report.error || 'Kod yeniden doğrulanamadı.');
+      setResult((prev) => (prev ? { ...prev, code: editedCode, verificationReport: report } : prev));
+      onSyncReport?.(report, editedCode, result.language);
+      handleRunEditedCode();
+    } catch (err) {
+      setBuildError(err instanceof Error ? err.message : 'Yeniden doğrulama başarısız oldu.');
+    } finally {
+      setIsReverifying(false);
+    }
+  };
+
+  const handleCopy = async () => {
+    const activeCode = editedCode || result?.code;
+    if (!activeCode) return;
+    try {
+      await navigator.clipboard.writeText(activeCode);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -448,8 +570,9 @@ export function VoiceBuilderPanel({
   };
 
   const handleDownload = () => {
-    if (!result?.code) return;
-    const blob = new Blob([result.code], { type: 'text/plain;charset=utf-8' });
+    const activeCode = editedCode || result?.code;
+    if (!activeCode || !result) return;
+    const blob = new Blob([activeCode], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -460,14 +583,286 @@ export function VoiceBuilderPanel({
 
   const handleResetSession = () => {
     setResult(null);
+    setEditedCode('');
+    setLiveHtmlDoc('');
+    setConsoleLogs([]);
     setBuildError(null);
     setPrompt('');
-    setOutputTab('code');
+    setOutputTab('split');
   };
 
   const vr = result?.verificationReport ?? null;
   const auditApproved = vr?.auditorReview?.approved ?? null;
-  const lineCount = result ? result.code.split('\n').length : 0;
+  const activeCode = editedCode || result?.code || '';
+  const lineCount = activeCode ? activeCode.split('\n').length : 0;
+  const hasUnsyncedEdits = Boolean(result && editedCode !== result.code);
+
+  const previewFrameWidthClass =
+    viewportMode === 'mobile'
+      ? 'w-[390px] max-w-full mx-auto border-x border-[#CBD5E1]'
+      : viewportMode === 'tablet'
+      ? 'w-[768px] max-w-full mx-auto border-x border-[#CBD5E1]'
+      : 'w-full';
+
+  const renderPreviewPane = () => {
+    if (!result) return null;
+    if (result.language === 'HTML') {
+      return (
+        <div
+          className={
+            fullscreenPreview
+              ? 'fixed inset-0 z-50 flex flex-col bg-white'
+              : 'flex flex-col bg-[#F1F5F9] min-w-0'
+          }
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E5EA] bg-[#F8FAFC] px-3 py-2 text-xs text-[#475569]">
+            <div className="flex items-center gap-2 min-w-0">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#15803D]" />
+              <span className="truncate font-medium">Canlı Önizleme ({result.filename})</span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <div className="hidden sm:inline-flex items-center rounded-md border border-[#CBD5E1] bg-white p-0.5">
+                <button
+                  type="button"
+                  title="Masaüstü görünümü"
+                  onClick={() => setViewportMode('desktop')}
+                  className={`rounded p-1 ${
+                    viewportMode === 'desktop' ? 'bg-[#EFF6FF] text-[#1D4ED8]' : 'text-[#64748B]'
+                  }`}
+                >
+                  <Monitor className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  title="Tablet görünümü"
+                  onClick={() => setViewportMode('tablet')}
+                  className={`rounded p-1 ${
+                    viewportMode === 'tablet' ? 'bg-[#EFF6FF] text-[#1D4ED8]' : 'text-[#64748B]'
+                  }`}
+                >
+                  <Tablet className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  title="Mobil görünümü"
+                  onClick={() => setViewportMode('mobile')}
+                  className={`rounded p-1 ${
+                    viewportMode === 'mobile' ? 'bg-[#EFF6FF] text-[#1D4ED8]' : 'text-[#64748B]'
+                  }`}
+                >
+                  <Smartphone className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setConsoleLogs([]);
+                  setLiveHtmlDoc(editedCode || result.code);
+                  setPreviewKey((k) => k + 1);
+                }}
+                className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#374151] hover:bg-[#F1F5F9]"
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span>Yenile</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setFullscreenPreview((v) => !v)}
+                className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#374151] hover:bg-[#F1F5F9]"
+              >
+                {fullscreenPreview ? (
+                  <Minimize2 className="h-3 w-3" />
+                ) : (
+                  <Maximize2 className="h-3 w-3" />
+                )}
+                <span>{fullscreenPreview ? 'Küçült' : 'Tam Ekran'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className={fullscreenPreview ? 'flex-1 overflow-auto bg-[#E2E8F0]' : 'overflow-auto bg-[#E2E8F0]'}>
+            <iframe
+              ref={iframeRef}
+              key={previewKey}
+              title={result.plan.title}
+              sandbox="allow-scripts"
+              srcDoc={instrumentedPreviewSrc}
+              className={`${previewFrameWidthClass} block bg-white border-0 ${
+                fullscreenPreview ? 'h-full min-h-[calc(100vh-44px)]' : 'h-[560px]'
+              }`}
+            />
+          </div>
+
+          {consoleLogs.length > 0 && !fullscreenPreview && (
+            <div className="border-t border-[#CBD5E1] bg-[#0F172A] px-3 py-2 text-[11px] font-mono text-[#E2E8F0]">
+              <div className="flex items-center justify-between text-[#94A3B8] mb-1">
+                <span>Önizleme Konsolu ({consoleLogs.length})</span>
+                <button
+                  type="button"
+                  onClick={() => setConsoleLogs([])}
+                  className="text-[#94A3B8] hover:text-white"
+                >
+                  Temizle
+                </button>
+              </div>
+              <div className="max-h-24 overflow-y-auto space-y-0.5">
+                {consoleLogs.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className={
+                      entry.level === 'error'
+                        ? 'text-[#FCA5A5]'
+                        : entry.level === 'warn'
+                        ? 'text-[#FDE68A]'
+                        : 'text-[#86EFAC]'
+                    }
+                  >
+                    [{entry.at}] {entry.text}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (result.language === 'SQL') {
+      const parsedTables = parseSqlPreview(activeCode);
+      return (
+        <div className="p-5 space-y-4 bg-[#F8FAFC] min-h-[460px]">
+          <div className="flex items-center justify-between border-b border-[#E2E5EA] pb-2 text-xs">
+            <span className="font-semibold text-[#111827]">SQL Şema &amp; Tablo Önizlemesi</span>
+            <span className="font-mono text-[#64748B]">{result.filename}</span>
+          </div>
+          {parsedTables.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {parsedTables.map((tbl) => (
+                <div key={tbl.tableName} className="rounded-lg border border-[#E2E5EA] bg-white p-3.5 text-xs">
+                  <div className="font-mono font-semibold text-[#1D4ED8] mb-2">
+                    Tablo: {tbl.tableName}
+                  </div>
+                  <ul className="space-y-1 font-mono text-[11px] text-[#334155]">
+                    {tbl.columns.map((c, idx) => (
+                      <li key={idx} className="border-b border-[#F1F5F9] pb-1 last:border-b-0">
+                        {c}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-xs text-[#475569]">Tablo tanımı algılanmadı; tam SQL sorgusu Kod alanında görüntülenebilir.</p>
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <div className="bg-[#0F172A] text-[#E2E8F0] min-h-[480px] flex flex-col">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] px-4 py-2.5 text-xs">
+          <div className="flex items-center gap-2 font-mono">
+            <Terminal className="h-3.5 w-3.5 text-[#38BDF8]" />
+            <span>İzole Sandbox Canlı Çalıştırma ({result.language})</span>
+          </div>
+          <button
+            type="button"
+            disabled={sandboxRun.running}
+            onClick={() =>
+              void executeBuiltCodePreview(
+                activeCode,
+                result.language as 'JavaScript' | 'TypeScript' | 'Python'
+              )
+            }
+            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded bg-[#1D4ED8] px-3 py-1 text-xs font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50"
+          >
+            {sandboxRun.running ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Play className="h-3.5 w-3.5" />
+            )}
+            <span>{sandboxRun.running ? 'Çalıştırılıyor...' : 'Kodu Çalıştır'}</span>
+          </button>
+        </div>
+
+        <div className="p-4 space-y-3 text-xs font-mono flex-1">
+          <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#94A3B8] tabular-nums">
+            <span>Ortam: {sandboxRun.runtimeName || result.language}</span>
+            {sandboxRun.exitCode !== null && <span>Çıkış kodu: {sandboxRun.exitCode}</span>}
+            {sandboxRun.durationMs !== null && <span>Süre: {sandboxRun.durationMs} ms</span>}
+          </div>
+          {sandboxRun.error && (
+            <div className="rounded border border-[#991B1B] bg-[#450A0A] p-3 text-[#FECACA]">
+              {sandboxRun.error}
+            </div>
+          )}
+          <div>
+            <div className="text-[11px] text-[#94A3B8] mb-1">Standart Çıktı (stdout)</div>
+            <pre className="rounded-lg border border-[#1E293B] bg-[#0B1220] p-3 max-h-[320px] overflow-auto whitespace-pre-wrap text-[#86EFAC]">
+              {sandboxRun.running
+                ? 'Çalıştırılıyor...'
+                : sandboxRun.stdout || '(Çıktı üretilmedi)'}
+            </pre>
+          </div>
+          {sandboxRun.stderr && (
+            <div>
+              <div className="text-[11px] text-[#FCA5A5] mb-1">Hata Çıktısı (stderr)</div>
+              <pre className="rounded-lg border border-[#7F1D1D] bg-[#450A0A] p-3 max-h-[180px] overflow-auto whitespace-pre-wrap text-[#FECACA]">
+                {sandboxRun.stderr}
+              </pre>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const renderCodeEditorPane = () => {
+    if (!result) return null;
+    return (
+      <div className="bg-[#0F172A] flex flex-col min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] px-4 py-2 text-xs text-[#94A3B8] font-mono">
+          <span className="truncate">
+            {result.filename} · {result.language} · {lineCount} satır
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            {hasUnsyncedEdits && (
+              <span className="text-[#FCD34D] text-[11px]">Düzenlendi</span>
+            )}
+            <button
+              type="button"
+              onClick={handleRunEditedCode}
+              className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded bg-[#1D4ED8] px-2.5 py-1 font-sans text-[11px] font-semibold text-white hover:bg-[#1E40AF]"
+            >
+              <Play className="h-3 w-3" />
+              <span>Önizlemede Çalıştır</span>
+            </button>
+            <button
+              type="button"
+              disabled={isReverifying}
+              onClick={() => void handleReverifyEdited()}
+              className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded border border-[#334155] bg-[#1E293B] px-2.5 py-1 font-sans text-[11px] font-medium text-[#E2E8F0] hover:bg-[#334155] disabled:opacity-50"
+            >
+              {isReverifying ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <ShieldCheck className="h-3 w-3 text-[#4ADE80]" />
+              )}
+              <span>A1–A7 Doğrula</span>
+            </button>
+          </div>
+        </div>
+        <textarea
+          aria-label="Üretilen kod düzenleyicisi"
+          value={editedCode}
+          onChange={(e) => setEditedCode(e.target.value)}
+          spellCheck={false}
+          className="h-[560px] w-full resize-y border-0 bg-[#0B1220] p-4 font-mono text-xs leading-6 text-[#E2E8F0] focus:outline-none lab-scroll-dark"
+        />
+      </div>
+    );
+  };
 
   return (
     <div className="flex flex-col gap-5">
@@ -476,11 +871,11 @@ export function VoiceBuilderPanel({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="font-display text-xl font-semibold tracking-tight text-[#111827]">
-              Sözle Kod İnşa Et
+              Sözle Kod Tasarla ve Canlı Önizle
             </h2>
             <p className="mt-1 text-sm text-[#4B5563]">
-              Türkçe konuşun veya yazın; yerel inşa motoru çalışan koda dönüştürüp Seviye 2 ajan
-              hattıyla otomatik doğrulasın.
+              İstediğiniz herhangi bir uygulamayı, arayüzü, oyunu, aracı veya modülü tarif edin; sistem kodu
+              tasarlayıp çalıştırsın ve canlı önizlemede hemen göstersin.
             </p>
           </div>
           {result && (
@@ -496,576 +891,474 @@ export function VoiceBuilderPanel({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,0.92fr)_minmax(0,1.08fr)] items-start">
-        {/* SOL: Konuşma ve Komut Paneli */}
-        <div className="flex flex-col gap-4 min-w-0">
-          <section className="rounded-xl border border-[#E2E5EA] bg-white p-5">
-            <div className="flex flex-wrap items-center gap-2 mb-3">
-              <select
-                aria-label="İnşa motoru"
-                value={engineMode}
-                onChange={(e) => setEngineMode(e.target.value as AnalysisEngineMode)}
-                className="rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111827] focus:border-[#1D4ED8] focus:outline-none"
-              >
-                <option value="local">Yerel İnşa Motoru (API Gerekmez)</option>
-                <option value="hybrid">
-                  {deepAvailable
-                    ? 'Hibrit (Gemini + A1–A7 Doğrulama)'
-                    : 'Hibrit (Gemini — anahtar yoksa yerel yedek)'}
-                </option>
-              </select>
+      {/* Üst Komut ve Hızlı Örnekler Şeridi */}
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1fr)_minmax(0,0.85fr)] items-start">
+        <section className="rounded-xl border border-[#E2E5EA] bg-white p-5">
+          <div className="flex flex-wrap items-center gap-2 mb-3">
+            <select
+              aria-label="İnşa motoru"
+              value={engineMode}
+              onChange={(e) => setEngineMode(e.target.value as AnalysisEngineMode)}
+              className="rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111827] focus:border-[#1D4ED8] focus:outline-none"
+            >
+              <option value="local">Yerel İnşa Motoru (API Gerekmez)</option>
+              <option value="hybrid">
+                {deepAvailable
+                  ? 'Hibrit (Gemini + A1–A7 Doğrulama)'
+                  : 'Hibrit (Gemini — anahtar yoksa yerel yedek)'}
+              </option>
+            </select>
 
-              <select
-                aria-label="Hedef dil"
-                value={targetLanguage}
-                onChange={(e) => setTargetLanguage(e.target.value as BuilderTargetLanguage)}
-                className="rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111827] focus:border-[#1D4ED8] focus:outline-none"
-              >
-                <option value="auto">Otomatik Dil Seç</option>
-                <option value="HTML">Web Uygulaması (HTML/CSS/JS)</option>
-                <option value="JavaScript">JavaScript</option>
-                <option value="TypeScript">TypeScript</option>
-                <option value="Python">Python</option>
-                <option value="SQL">SQL</option>
-              </select>
+            <select
+              aria-label="Hedef dil"
+              value={targetLanguage}
+              onChange={(e) => setTargetLanguage(e.target.value as BuilderTargetLanguage)}
+              className="rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111827] focus:border-[#1D4ED8] focus:outline-none"
+            >
+              <option value="auto">Otomatik (Canlı Önizleme Öncelikli)</option>
+              <option value="HTML">Web Uygulaması (HTML/CSS/JS)</option>
+              <option value="JavaScript">JavaScript</option>
+              <option value="TypeScript">TypeScript</option>
+              <option value="Python">Python</option>
+              <option value="SQL">SQL</option>
+            </select>
 
-              <select
-                aria-label="Konuşma dili"
-                value={speechLang}
-                onChange={(e) => setSpeechLang(e.target.value as 'tr-TR' | 'en-US')}
-                className="rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#475569] focus:border-[#1D4ED8] focus:outline-none"
-              >
-                <option value="tr-TR">Mikrofon: Türkçe</option>
-                <option value="en-US">Mikrofon: English</option>
-              </select>
-            </div>
+            <select
+              aria-label="Konuşma dili"
+              value={speechLang}
+              onChange={(e) => setSpeechLang(e.target.value as 'tr-TR' | 'en-US')}
+              className="rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#475569] focus:border-[#1D4ED8] focus:outline-none"
+            >
+              <option value="tr-TR">Mikrofon: Türkçe</option>
+              <option value="en-US">Mikrofon: English</option>
+            </select>
+          </div>
 
-            <textarea
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              onKeyDown={(e) => {
-                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                  e.preventDefault();
-                  void handleBuild();
-                }
-              }}
-              rows={5}
-              placeholder={
-                result
-                  ? 'Mevcut kodu geliştirmek için konuşun veya yazın (ör. "Koyu tema yap", "Arama kutusu ekle", "KDV oranını %10 yap")...'
-                  : 'İnşa etmek istediğiniz yazılımı doğal dille anlatın (ör. "Kitaplık takip paneli yap; alanları: Kitap Adı, Yazar, Sayfa. Arama kutusu ve koyu tema olsun.")...'
+          <textarea
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault();
+                void handleBuild();
               }
-              className="w-full resize-y rounded-lg border border-[#CBD5E1] bg-[#FAFBFD] p-3 text-sm leading-relaxed text-[#111827] placeholder:text-[#94A3B8] focus:border-[#1D4ED8] focus:bg-white focus:outline-none"
-            />
+            }}
+            rows={4}
+            placeholder={
+              result
+                ? 'Mevcut tasarımı geliştirmek için yazın veya konuşun (ör. "Koyu tema yap", "Arama kutusu ekle", "CSV indir")...'
+                : 'Ne inşa etmek istediğinizi yazın veya mikrofonla anlatın (ör. "Kahve dükkanı vitrini ve sepeti yap", "Çizim tahtası yap", "Akvaryum pH simülatörü yap")...'
+            }
+            className="w-full resize-y rounded-lg border border-[#CBD5E1] bg-[#FAFBFD] p-3 text-sm leading-relaxed text-[#111827] placeholder:text-[#94A3B8] focus:border-[#1D4ED8] focus:bg-white focus:outline-none"
+          />
 
-            {interimText && (
-              <p className="mt-2 text-xs italic text-[#1D4ED8]">
-                Dinleniyor: {interimText}
-              </p>
-            )}
+          {interimText && (
+            <p className="mt-2 text-xs italic text-[#1D4ED8]">
+              Dinleniyor: {interimText}
+            </p>
+          )}
 
-            {micError && (
-              <p className="mt-2 text-xs text-[#B91C1C]">{micError}</p>
-            )}
+          {micError && (
+            <p className="mt-2 text-xs text-[#B91C1C]">{micError}</p>
+          )}
 
-            {buildError && (
-              <div className="mt-3 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs text-[#991B1B]">
-                {buildError}
-              </div>
-            )}
+          {buildError && (
+            <div className="mt-3 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs text-[#991B1B]">
+              {buildError}
+            </div>
+          )}
 
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={toggleListening}
-                  disabled={!speechSupported && !isListening}
-                  className={`inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg border px-3.5 py-2 text-xs font-semibold transition-colors ${
-                    isListening
-                      ? 'border-[#DC2626] bg-[#FEF2F2] text-[#B91C1C]'
-                      : 'border-[#CBD5E1] bg-white text-[#111827] hover:bg-[#F8FAFC]'
-                  } disabled:opacity-50`}
-                >
-                  {isListening ? (
-                    <>
-                      <MicOff className="h-3.5 w-3.5" />
-                      <span>Dinlemeyi Durdur</span>
-                    </>
-                  ) : (
-                    <>
-                      <Mic className="h-3.5 w-3.5" />
-                      <span>Konuşarak Yaz</span>
-                    </>
-                  )}
-                </button>
-
-                {result && (
-                  <label className="inline-flex items-center gap-1.5 text-xs text-[#475569] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={iterateOnExisting}
-                      onChange={(e) => setIterateOnExisting(e.target.checked)}
-                      className="h-3.5 w-3.5 accent-[#1D4ED8]"
-                    />
-                    <span>Mevcut kodun üzerine inşa et</span>
-                  </label>
-                )}
-              </div>
-
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={isBuilding || !prompt.trim()}
-                onClick={() => void handleBuild()}
-                className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg bg-[#1D4ED8] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50"
+                onClick={toggleListening}
+                disabled={!speechSupported && !isListening}
+                className={`inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg border px-3.5 py-2 text-xs font-semibold transition-colors ${
+                  isListening
+                    ? 'border-[#DC2626] bg-[#FEF2F2] text-[#B91C1C]'
+                    : 'border-[#CBD5E1] bg-white text-[#111827] hover:bg-[#F8FAFC]'
+                } disabled:opacity-50`}
               >
-                {isBuilding ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                {isListening ? (
+                  <>
+                    <MicOff className="h-3.5 w-3.5" />
+                    <span>Dinlemeyi Durdur</span>
+                  </>
                 ) : (
-                  <Send className="h-3.5 w-3.5" />
+                  <>
+                    <Mic className="h-3.5 w-3.5" />
+                    <span>Konuşarak Yaz</span>
+                  </>
                 )}
-                <span>{isBuilding ? 'İnşa Ediliyor...' : 'Kodu İnşa Et'}</span>
+              </button>
+
+              {result && (
+                <label className="inline-flex items-center gap-1.5 text-xs text-[#475569] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={iterateOnExisting}
+                    onChange={(e) => setIterateOnExisting(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-[#1D4ED8]"
+                  />
+                  <span>Mevcut kodun üzerine inşa et</span>
+                </label>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={isBuilding || !prompt.trim()}
+              onClick={() => void handleBuild()}
+              className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg bg-[#1D4ED8] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50"
+            >
+              {isBuilding ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              <span>{isBuilding ? 'Tasarlanıyor...' : 'Tasarla ve Çalıştır'}</span>
+            </button>
+          </div>
+
+          {result?.fallbackNotice && (
+            <p className="mt-3 rounded-lg border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-xs text-[#92400E]">
+              {result.fallbackNotice}
+            </p>
+          )}
+        </section>
+
+        <section className="rounded-xl border border-[#E2E5EA] bg-white p-5">
+          <h3 className="text-xs font-semibold text-[#374151] mb-2.5">
+            {result ? 'Hızlı Geliştirme Komutları' : 'Tek Tıkla Tasarım Örnekleri'}
+          </h3>
+          <div className="flex flex-wrap gap-2">
+            {result
+              ? FOLLOWUP_SUGGESTIONS.map((cmd) => (
+                  <button
+                    key={cmd}
+                    type="button"
+                    disabled={isBuilding}
+                    onClick={() => void handleBuild(cmd)}
+                    className="whitespace-nowrap shrink-0 rounded-lg border border-[#E2E5EA] bg-[#FAFBFD] px-3 py-1.5 text-xs font-medium text-[#374151] hover:border-[#CBD5E1] hover:bg-[#F1F5F9] disabled:opacity-50"
+                  >
+                    {cmd}
+                  </button>
+                ))
+              : QUICK_PROMPTS.map((sample) => (
+                  <button
+                    key={sample.label}
+                    type="button"
+                    disabled={isBuilding}
+                    onClick={() => {
+                      setPrompt(sample.prompt);
+                      void handleBuild(sample.prompt);
+                    }}
+                    className="whitespace-nowrap shrink-0 rounded-lg border border-[#E2E5EA] bg-[#FAFBFD] px-3 py-1.5 text-xs font-medium text-[#374151] hover:border-[#CBD5E1] hover:bg-[#F1F5F9] disabled:opacity-50"
+                  >
+                    {sample.label}
+                  </button>
+                ))}
+          </div>
+        </section>
+      </div>
+
+      {/* ANA ÇALIŞMA ALANI: Kod + Canlı Önizleme / Çalıştır */}
+      <section className="rounded-xl border border-[#E2E5EA] bg-white overflow-hidden min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E5EA] px-4 py-3">
+          <div className="inline-flex items-center gap-1 rounded-lg bg-[#F1F5F9] p-1">
+            <button
+              type="button"
+              disabled={!result}
+              onClick={() => setOutputTab('split')}
+              className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                outputTab === 'split'
+                  ? 'bg-white text-[#111827] shadow-xs'
+                  : 'text-[#475569] hover:text-[#111827]'
+              } disabled:opacity-40`}
+            >
+              <Columns2 className="h-3.5 w-3.5" />
+              <span>Yan Yana</span>
+            </button>
+            <button
+              type="button"
+              disabled={!result}
+              onClick={() => setOutputTab('preview')}
+              className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                outputTab === 'preview'
+                  ? 'bg-white text-[#111827] shadow-xs'
+                  : 'text-[#475569] hover:text-[#111827]'
+              } disabled:opacity-40`}
+            >
+              <Eye className="h-3.5 w-3.5" />
+              <span>Canlı Önizleme</span>
+            </button>
+            <button
+              type="button"
+              disabled={!result}
+              onClick={() => setOutputTab('code')}
+              className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                outputTab === 'code'
+                  ? 'bg-white text-[#111827] shadow-xs'
+                  : 'text-[#475569] hover:text-[#111827]'
+              } disabled:opacity-40`}
+            >
+              <Code2 className="h-3.5 w-3.5" />
+              <span>Kod</span>
+            </button>
+            <button
+              type="button"
+              disabled={!result}
+              onClick={() => setOutputTab('plan')}
+              className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                outputTab === 'plan'
+                  ? 'bg-white text-[#111827] shadow-xs'
+                  : 'text-[#475569] hover:text-[#111827]'
+              } disabled:opacity-40`}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span>Plan &amp; Ajanlar</span>
+            </button>
+          </div>
+
+          {result && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="hidden lg:inline text-xs text-[#64748B] font-mono tabular-nums mr-1">
+                {result.language} · {lineCount} satır ·{' '}
+                {result.engineUsed === 'local' ? 'Yerel' : 'Hibrit'} · {result.durationMs} ms
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleCopy()}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#374151] hover:bg-[#F8FAFC]"
+              >
+                {copied ? (
+                  <Check className="h-3.5 w-3.5 text-[#15803D]" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                <span>{copied ? 'Kopyalandı' : 'Kopyala'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDownload}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#374151] hover:bg-[#F8FAFC]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>{result.filename}</span>
+              </button>
+              {onSendToTerminal && (
+                <button
+                  type="button"
+                  onClick={() => onSendToTerminal(activeCode, result.language, result.filename)}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-semibold text-[#111827] hover:bg-[#F8FAFC]"
+                >
+                  <Terminal className="h-3.5 w-3.5 text-[#1D4ED8]" />
+                  <span>Stüdyoya Aktar</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onSendToAuditor(activeCode, result.language)}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-[#0F172A] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1E293B]"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>Analizde Aç</span>
               </button>
             </div>
-
-            {result?.fallbackNotice && (
-              <p className="mt-3 rounded-lg border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-xs text-[#92400E]">
-                {result.fallbackNotice}
-              </p>
-            )}
-          </section>
-
-          {/* Örnek Komutlar veya Hızlı Geliştirme */}
-          <section className="rounded-xl border border-[#E2E5EA] bg-white p-5">
-            <h3 className="text-xs font-semibold text-[#374151] mb-2.5">
-              {result ? 'Hızlı Geliştirme Komutları' : 'Hazır Sözlü Komut Örnekleri'}
-            </h3>
-            <div className="flex flex-wrap gap-2">
-              {result
-                ? FOLLOWUP_SUGGESTIONS.map((cmd) => (
-                    <button
-                      key={cmd}
-                      type="button"
-                      disabled={isBuilding}
-                      onClick={() => void handleBuild(cmd)}
-                      className="rounded-lg border border-[#E2E5EA] bg-[#FAFBFD] px-3 py-1.5 text-xs font-medium text-[#374151] hover:border-[#CBD5E1] hover:bg-[#F1F5F9] disabled:opacity-50"
-                    >
-                      {cmd}
-                    </button>
-                  ))
-                : QUICK_PROMPTS.map((sample) => (
-                    <button
-                      key={sample.label}
-                      type="button"
-                      disabled={isBuilding}
-                      onClick={() => {
-                        setPrompt(sample.prompt);
-                      }}
-                      className="rounded-lg border border-[#E2E5EA] bg-[#FAFBFD] px-3 py-1.5 text-xs font-medium text-[#374151] hover:border-[#CBD5E1] hover:bg-[#F1F5F9] disabled:opacity-50"
-                    >
-                      {sample.label}
-                    </button>
-                  ))}
-            </div>
-          </section>
-
-          {/* Oturum Akışı */}
-          {history.length > 0 && (
-            <section className="rounded-xl border border-[#E2E5EA] bg-white overflow-hidden">
-              <div className="border-b border-[#E2E5EA] px-5 py-3 text-xs font-semibold text-[#374151]">
-                İnşa Geçmişi ({history.length})
-              </div>
-              <ul className="divide-y divide-[#F1F5F9] max-h-[260px] overflow-y-auto lab-scroll">
-                {history.map((item) => (
-                  <li key={item.id} className="px-5 py-3 text-xs">
-                    <div className="flex items-center justify-between gap-2 text-[#64748B]">
-                      <span className="font-mono">
-                        {item.language} · {item.isModification ? 'Güncelleme' : 'Yeni İnşa'}
-                      </span>
-                      <span className="font-mono tabular-nums">{item.timestamp}</span>
-                    </div>
-                    <p className="mt-1 font-medium text-[#111827]">&ldquo;{item.prompt}&rdquo;</p>
-                    <p className="mt-0.5 text-[#4B5563]">{item.summary}</p>
-                  </li>
-                ))}
-              </ul>
-            </section>
           )}
         </div>
 
-        {/* SAĞ: Üretilen Kod, Canlı Önizleme ve Doğrulama */}
-        <section className="rounded-xl border border-[#E2E5EA] bg-white overflow-hidden min-w-0">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E5EA] px-4 py-3">
-            <div className="inline-flex items-center gap-1 rounded-lg bg-[#F1F5F9] p-1">
-              <button
-                type="button"
-                onClick={() => setOutputTab('code')}
-                className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                  outputTab === 'code'
-                    ? 'bg-white text-[#111827] shadow-xs'
-                    : 'text-[#475569] hover:text-[#111827]'
-                }`}
-              >
-                <Code2 className="h-3.5 w-3.5" />
-                <span>Kod</span>
-              </button>
-              <button
-                type="button"
-                disabled={!result}
-                onClick={() => setOutputTab('preview')}
-                className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                  outputTab === 'preview'
-                    ? 'bg-white text-[#111827] shadow-xs'
-                    : 'text-[#475569] hover:text-[#111827]'
-                } disabled:opacity-40`}
-              >
-                <Eye className="h-3.5 w-3.5" />
-                <span>
-                  {result && result.language !== 'HTML' && result.language !== 'SQL'
-                    ? 'Canlı Çalıştır & Önizle'
-                    : 'Canlı Önizleme'}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setOutputTab('plan')}
-                className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                  outputTab === 'plan'
-                    ? 'bg-white text-[#111827] shadow-xs'
-                    : 'text-[#475569] hover:text-[#111827]'
-                }`}
-              >
-                <ShieldCheck className="h-3.5 w-3.5" />
-                <span>Plan &amp; Ajan Doğrulaması</span>
-              </button>
-            </div>
-
-            {result && (
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleCopy()}
-                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#374151] hover:bg-[#F8FAFC]"
-                >
-                  {copied ? (
-                    <Check className="h-3.5 w-3.5 text-[#15803D]" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  <span>{copied ? 'Kopyalandı' : 'Kopyala'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleDownload}
-                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#374151] hover:bg-[#F8FAFC]"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>{result.filename}</span>
-                </button>
-                {onSendToTerminal && (
+        {vr && (
+          <div className="border-b border-[#E2E5EA] bg-[#F8FAFC] px-4 py-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-3 text-[#334155]">
+                <span className="font-semibold text-[#111827]">A1–A7 Ajan Hattı:</span>
+                {(['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7'] as AgentId[]).map((id) => {
+                  const entry = vr.trace.filter((t) => t.agentId === id).slice(-1)[0];
+                  const status = entry?.status ?? 'pending';
+                  const colorCls =
+                    status === 'completed'
+                      ? 'text-[#15803D]'
+                      : status === 'warning'
+                      ? 'text-[#B45309]'
+                      : status === 'failed'
+                      ? 'text-[#B91C1C]'
+                      : 'text-[#64748B]';
+                  return (
+                    <span
+                      key={id}
+                      title={`${AGENT_METADATA[id].name}: ${entry?.outputSummary || ''}`}
+                      className={`font-mono font-semibold ${colorCls}`}
+                    >
+                      {id} {status === 'completed' ? 'Tamam' : status === 'warning' ? 'Uyarı' : status === 'failed' ? 'Hata' : 'Bekliyor'}
+                    </span>
+                  );
+                })}
+              </div>
+              {onOpenPipelineTab && (
+                <div className="flex items-center gap-3 shrink-0">
                   <button
                     type="button"
-                    onClick={() => onSendToTerminal(result.code, result.language, result.filename)}
-                    className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-semibold text-[#111827] hover:bg-[#F8FAFC]"
+                    onClick={() => onOpenPipelineTab('tests')}
+                    className="font-medium text-[#1D4ED8] hover:underline whitespace-nowrap shrink-0"
                   >
-                    <Terminal className="h-3.5 w-3.5 text-[#1D4ED8]" />
-                    <span>Terminale Aktar</span>
+                    Testler ({vr.execution.fixedPassed}/{vr.execution.totalTests})
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenPipelineTab('trace')}
+                    className="font-medium text-[#1D4ED8] hover:underline whitespace-nowrap shrink-0"
+                  >
+                    Ajan İzi ({vr.trace.length})
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {isBuilding ? (
+          <div className="px-6 py-20 text-center space-y-3">
+            <Loader2 className="h-7 w-7 animate-spin text-[#1D4ED8] mx-auto" />
+            <p className="text-sm font-semibold text-[#111827]">
+              İstediğiniz uygulama tasarlanıyor ve A1–A7 ajanlarıyla doğrulanıyor...
+            </p>
+            <p className="text-xs text-[#64748B] max-w-md mx-auto">
+              İstek çözümleniyor, AST + tip kontrolü yapılıyor, gerekirse otomatik yama uygulanıyor ve
+              canlı önizleme ortamı hazırlanıyor.
+            </p>
+          </div>
+        ) : !result ? (
+          <div className="px-6 py-16 text-center">
+            <p className="text-sm font-medium text-[#111827]">
+              Başlamak için yukarıya ne tasarlamak istediğinizi yazın veya örneklerden birini seçin.
+            </p>
+            <p className="mt-1.5 text-xs text-[#64748B] max-w-lg mx-auto">
+              Web uygulamaları, oyunlar, çizim ve ses araçları anında etkileşimli Canlı Önizleme ile
+              açılır; JavaScript, TypeScript ve Python kodları ise izole sandbox ortamında doğrudan çalıştırılır.
+            </p>
+          </div>
+        ) : outputTab === 'split' ? (
+          <div className="grid grid-cols-1 xl:grid-cols-2 divide-y xl:divide-y-0 xl:divide-x divide-[#E2E5EA]">
+            {renderCodeEditorPane()}
+            {renderPreviewPane()}
+          </div>
+        ) : outputTab === 'preview' ? (
+          renderPreviewPane()
+        ) : outputTab === 'code' ? (
+          renderCodeEditorPane()
+        ) : (
+          <div className="p-5 space-y-4 text-xs text-[#374151]">
+            <div>
+              <h3 className="text-sm font-semibold text-[#111827]">{result.plan.title}</h3>
+              <p className="mt-1 text-[#4B5563] leading-relaxed">{result.plan.summary}</p>
+              {result.usageHint && (
+                <p className="mt-1.5 text-[#1D4ED8]">{result.usageHint}</p>
+              )}
+            </div>
+
+            {vr && (
+              <div
+                className={`rounded-lg border px-4 py-3 ${
+                  auditApproved
+                    ? 'border-[#BBF7D0] bg-[#F0FDF4] text-[#166534]'
+                    : 'border-[#FDE68A] bg-[#FFFBEB] text-[#92400E]'
+                }`}
+              >
+                <div className="flex items-center gap-2 font-semibold">
+                  {auditApproved ? (
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                  )}
+                  <span>
+                    Otomatik Seviye 2 Doğrulaması:{' '}
+                    {auditApproved ? 'Onaylandı' : 'İnceleme Önerilir'} ({vr.findings.length}{' '}
+                    bulgu · {vr.finalConfidence} güven)
+                  </span>
+                </div>
+                <p className="mt-1">{vr.confidenceReason}</p>
+                {vr.auditorReview && (
+                  <p className="mt-1 opacity-90">{vr.auditorReview.verdictSummary}</p>
                 )}
-                <button
-                  type="button"
-                  onClick={() => onSendToAuditor(result.code, result.language)}
-                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-[#0F172A] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1E293B]"
-                >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  <span>Analiz Sekmesinde Aç</span>
-                </button>
+              </div>
+            )}
+
+            <div>
+              <h4 className="font-semibold text-[#111827] mb-1.5">İnşa Adımları</h4>
+              <ol className="list-decimal pl-4 space-y-1">
+                {result.plan.steps.map((step, i) => (
+                  <li key={i}>{step}</li>
+                ))}
+              </ol>
+            </div>
+
+            {(result.plan.extractedEntities.length > 0 ||
+              result.plan.extractedNumbers.length > 0 ||
+              result.plan.extractedFeatures.length > 0) && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 border-t border-[#E2E5EA] pt-3">
+                <div>
+                  <div className="font-semibold text-[#111827]">Çıkarılan Alanlar</div>
+                  <p className="mt-1 text-[#4B5563]">
+                    {result.plan.extractedEntities.join(', ') || 'Varsayılan'}
+                  </p>
+                </div>
+                <div>
+                  <div className="font-semibold text-[#111827]">Sayısal Kurallar</div>
+                  <p className="mt-1 text-[#4B5563]">
+                    {result.plan.extractedNumbers.join(', ') || 'Yok'}
+                  </p>
+                </div>
+                <div>
+                  <div className="font-semibold text-[#111827]">Özellikler</div>
+                  <p className="mt-1 text-[#4B5563]">
+                    {result.plan.extractedFeatures.join(', ') || 'Temel'}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {result.limitations.length > 0 && (
+              <div className="border-t border-[#E2E5EA] pt-3 text-[#64748B]">
+                <div className="font-semibold text-[#374151]">Kapsam Notu</div>
+                <ul className="mt-1 list-disc pl-4 space-y-0.5">
+                  {result.limitations.map((lim, i) => (
+                    <li key={i}>{lim}</li>
+                  ))}
+                </ul>
               </div>
             )}
           </div>
+        )}
+      </section>
 
-          {vr && (
-            <div className="border-b border-[#E2E5EA] bg-[#F8FAFC] px-4 py-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-semibold text-[#111827] mr-1">Aktif Ajanlar (A1–A7):</span>
-                  {(['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7'] as AgentId[]).map((id) => {
-                    const entry = vr.trace.filter((t) => t.agentId === id).slice(-1)[0];
-                    const status = entry?.status ?? 'pending';
-                    const badgeClass =
-                      status === 'completed'
-                        ? 'border-[#BBF7D0] bg-[#F0FDF4] text-[#15803D]'
-                        : status === 'warning'
-                        ? 'border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
-                        : status === 'failed'
-                        ? 'border-[#FECACA] bg-[#FEF2F2] text-[#B91C1C]'
-                        : 'border-[#E2E5EA] bg-white text-[#64748B]';
-                    return (
-                      <span
-                        key={id}
-                        title={`${AGENT_METADATA[id].name}: ${entry?.outputSummary || ''}`}
-                        className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono font-semibold ${badgeClass}`}
-                      >
-                        {id}
-                      </span>
-                    );
-                  })}
+      {history.length > 0 && (
+        <section className="rounded-xl border border-[#E2E5EA] bg-white overflow-hidden">
+          <div className="border-b border-[#E2E5EA] px-5 py-3 text-xs font-semibold text-[#374151]">
+            Oturum İnşa Geçmişi ({history.length})
+          </div>
+          <ul className="divide-y divide-[#F1F5F9] max-h-[220px] overflow-y-auto lab-scroll">
+            {history.map((item) => (
+              <li key={item.id} className="px-5 py-3 text-xs flex items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <div className="text-[#64748B] font-mono">
+                    {item.language} · {item.isModification ? 'Güncelleme' : 'Yeni İnşa'} · {item.timestamp}
+                  </div>
+                  <p className="mt-0.5 font-medium text-[#111827] truncate">&ldquo;{item.prompt}&rdquo;</p>
                 </div>
-                {onOpenPipelineTab && (
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onOpenPipelineTab('tests')}
-                      className="font-medium text-[#1D4ED8] hover:underline"
-                    >
-                      Testler ({vr.execution.fixedPassed}/{vr.execution.totalTests})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onOpenPipelineTab('trace')}
-                      className="font-medium text-[#1D4ED8] hover:underline"
-                    >
-                      Ajan İzi ({vr.trace.length})
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {isBuilding ? (
-            <div className="px-6 py-16 text-center space-y-3">
-              <Loader2 className="h-6 w-6 animate-spin text-[#1D4ED8] mx-auto" />
-              <p className="text-sm font-medium text-[#111827]">
-                Kod inşa ediliyor ve A1–A7 ajanları tarafından doğrulanıyor...
-              </p>
-              <p className="text-xs text-[#64748B] max-w-md mx-auto">
-                Sözlü/yazılı isteğiniz çözümleniyor, AST + tip kontrolü, otomatik yama (A3), izole
-                sandbox çalıştırması (A5) ve bağımsız denetim (A6) uygulanıyor.
-              </p>
-            </div>
-          ) : !result ? (
-            <div className="px-6 py-16 text-center">
-              <p className="text-sm font-medium text-[#111827]">Henüz bir kod inşa edilmedi.</p>
-              <p className="mt-1.5 text-xs text-[#64748B] max-w-md mx-auto">
-                Soldan mikrofonla konuşarak veya yazarak istediğiniz uygulamayı, fonksiyonu ya da
-                SQL şemasını tarif edin. Üretilen her kod canlı önizleme veya izole çalıştırmayla anında gösterilir.
-              </p>
-            </div>
-          ) : outputTab === 'code' ? (
-            <div className="bg-[#0F172A]">
-              <div className="flex items-center justify-between border-b border-[#1E293B] px-4 py-2 text-xs text-[#94A3B8] font-mono">
-                <span>
-                  {result.filename} · {result.language} · {lineCount} satır
-                </span>
-                <span>
-                  {result.engineUsed === 'local' ? 'Yerel (API yok)' : 'Hibrit (Gemini)'} ·{' '}
-                  {result.durationMs} ms
-                </span>
-              </div>
-              <pre className="max-h-[540px] overflow-auto p-4 font-mono text-xs leading-6 text-[#E2E8F0] lab-scroll-dark">
-                {result.code}
-              </pre>
-            </div>
-          ) : outputTab === 'preview' ? (
-            result.language === 'HTML' ? (
-              <div className={fullscreenPreview ? 'fixed inset-0 z-50 flex flex-col bg-white' : 'bg-[#F8FAFC]'}>
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E5EA] bg-[#F8FAFC] px-4 py-2 text-xs text-[#64748B]">
-                  <span className="flex items-center gap-1.5">
-                    <ShieldCheck className="h-3.5 w-3.5 text-[#15803D]" />
-                    <span>İzole canlı önizleme ({result.filename})</span>
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setPreviewKey((k) => k + 1)}
-                      className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#374151] hover:bg-[#F1F5F9]"
-                    >
-                      <RefreshCw className="h-3 w-3" />
-                      <span>Yenile</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setFullscreenPreview((v) => !v)}
-                      className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#374151] hover:bg-[#F1F5F9]"
-                    >
-                      {fullscreenPreview ? <Minimize2 className="h-3 w-3" /> : <Maximize2 className="h-3 w-3" />}
-                      <span>{fullscreenPreview ? 'Küçült' : 'Tam Ekran'}</span>
-                    </button>
-                  </div>
-                </div>
-                <iframe
-                  key={previewKey}
-                  title={result.plan.title}
-                  sandbox="allow-scripts"
-                  srcDoc={result.code}
-                  className={fullscreenPreview ? 'w-full flex-1 border-0 bg-white' : 'h-[540px] w-full border-0 bg-white'}
-                />
-              </div>
-            ) : result.language === 'SQL' ? (
-              <div className="p-5 space-y-4 bg-[#F8FAFC] min-h-[420px]">
-                <div className="flex items-center justify-between border-b border-[#E2E5EA] pb-2 text-xs">
-                  <span className="font-semibold text-[#111827]">SQL Şema &amp; Sorgu Önizlemesi</span>
-                  <span className="font-mono text-[#64748B]">{result.filename}</span>
-                </div>
-                {parseSqlPreview(result.code).length > 0 ? (
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {parseSqlPreview(result.code).map((tbl) => (
-                      <div key={tbl.tableName} className="rounded-lg border border-[#E2E5EA] bg-white p-3.5 text-xs">
-                        <div className="font-mono font-semibold text-[#1D4ED8] mb-2">
-                          Tablo: {tbl.tableName}
-                        </div>
-                        <ul className="space-y-1 font-mono text-[11px] text-[#334155]">
-                          {tbl.columns.map((c, idx) => (
-                            <li key={idx} className="border-b border-[#F1F5F9] pb-1 last:border-b-0">
-                              {c}
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-xs text-[#475569]">Tablo tanımı algılanmadı; tam SQL sorgusu Kod sekmesindedir.</p>
-                )}
-              </div>
-            ) : (
-              <div className="bg-[#0F172A] text-[#E2E8F0] min-h-[420px]">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] px-4 py-2.5 text-xs">
-                  <div className="flex items-center gap-2 font-mono">
-                    <Terminal className="h-3.5 w-3.5 text-[#38BDF8]" />
-                    <span>İzole Sandbox Canlı Çalıştırma ({result.language})</span>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={sandboxRun.running}
-                    onClick={() =>
-                      void executeBuiltCodePreview(
-                        result.code,
-                        result.language as 'JavaScript' | 'TypeScript' | 'Python'
-                      )
-                    }
-                    className="inline-flex items-center gap-1.5 rounded bg-[#1D4ED8] px-3 py-1 text-xs font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50"
-                  >
-                    {sandboxRun.running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-                    <span>{sandboxRun.running ? 'Çalıştırılıyor...' : 'Tekrar Çalıştır'}</span>
-                  </button>
-                </div>
-
-                <div className="p-4 space-y-3 text-xs font-mono">
-                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#94A3B8]">
-                    <span>Ortam: {sandboxRun.runtimeName || result.language}</span>
-                    {sandboxRun.exitCode !== null && <span>Çıkış kodu: {sandboxRun.exitCode}</span>}
-                    {sandboxRun.durationMs !== null && <span>Süre: {sandboxRun.durationMs} ms</span>}
-                  </div>
-                  {sandboxRun.error && (
-                    <div className="rounded border border-[#991B1B] bg-[#450A0A] p-3 text-[#FECACA]">
-                      {sandboxRun.error}
-                    </div>
-                  )}
-                  <div>
-                    <div className="text-[11px] text-[#94A3B8] mb-1">Standart Çıktı (stdout)</div>
-                    <pre className="rounded-lg border border-[#1E293B] bg-[#0B1220] p-3 max-h-[280px] overflow-auto whitespace-pre-wrap text-[#86EFAC]">
-                      {sandboxRun.running
-                        ? 'Çalıştırılıyor...'
-                        : sandboxRun.stdout || '(Çıktı üretilmedi)'}
-                    </pre>
-                  </div>
-                  {sandboxRun.stderr && (
-                    <div>
-                      <div className="text-[11px] text-[#FCA5A5] mb-1">Hata Çıktısı (stderr)</div>
-                      <pre className="rounded-lg border border-[#7F1D1D] bg-[#450A0A] p-3 max-h-[180px] overflow-auto whitespace-pre-wrap text-[#FECACA]">
-                        {sandboxRun.stderr}
-                      </pre>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )
-          ) : (
-            <div className="p-5 space-y-4 text-xs text-[#374151]">
-              <div>
-                <h3 className="text-sm font-semibold text-[#111827]">{result.plan.title}</h3>
-                <p className="mt-1 text-[#4B5563] leading-relaxed">{result.plan.summary}</p>
-                {result.usageHint && (
-                  <p className="mt-1.5 text-[#1D4ED8]">{result.usageHint}</p>
-                )}
-              </div>
-
-              {vr && (
-                <div
-                  className={`rounded-lg border px-4 py-3 ${
-                    auditApproved
-                      ? 'border-[#BBF7D0] bg-[#F0FDF4] text-[#166534]'
-                      : 'border-[#FDE68A] bg-[#FFFBEB] text-[#92400E]'
-                  }`}
+                <button
+                  type="button"
+                  onClick={() => setPrompt(item.prompt)}
+                  className="text-xs font-medium text-[#1D4ED8] hover:underline whitespace-nowrap shrink-0"
                 >
-                  <div className="flex items-center gap-2 font-semibold">
-                    {auditApproved ? (
-                      <CheckCircle2 className="h-4 w-4 shrink-0" />
-                    ) : (
-                      <AlertTriangle className="h-4 w-4 shrink-0" />
-                    )}
-                    <span>
-                      Otomatik Seviye 2 Doğrulaması:{' '}
-                      {auditApproved ? 'Onaylandı' : 'İnceleme Önerilir'} ({vr.findings.length}{' '}
-                      bulgu · {vr.finalConfidence} güven)
-                    </span>
-                  </div>
-                  <p className="mt-1">{vr.confidenceReason}</p>
-                  {vr.auditorReview && (
-                    <p className="mt-1 opacity-90">{vr.auditorReview.verdictSummary}</p>
-                  )}
-                </div>
-              )}
-
-              <div>
-                <h4 className="font-semibold text-[#111827] mb-1.5">İnşa Adımları</h4>
-                <ol className="list-decimal pl-4 space-y-1">
-                  {result.plan.steps.map((step, i) => (
-                    <li key={i}>{step}</li>
-                  ))}
-                </ol>
-              </div>
-
-              {(result.plan.extractedEntities.length > 0 ||
-                result.plan.extractedNumbers.length > 0 ||
-                result.plan.extractedFeatures.length > 0) && (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 border-t border-[#E2E5EA] pt-3">
-                  <div>
-                    <div className="font-semibold text-[#111827]">Çıkarılan Alanlar</div>
-                    <p className="mt-1 text-[#4B5563]">
-                      {result.plan.extractedEntities.join(', ') || 'Varsayılan'}
-                    </p>
-                  </div>
-                  <div>
-                    <div className="font-semibold text-[#111827]">Sayısal Kurallar</div>
-                    <p className="mt-1 text-[#4B5563]">
-                      {result.plan.extractedNumbers.join(', ') || 'Yok'}
-                    </p>
-                  </div>
-                  <div>
-                    <div className="font-semibold text-[#111827]">Özellikler</div>
-                    <p className="mt-1 text-[#4B5563]">
-                      {result.plan.extractedFeatures.join(', ') || 'Temel'}
-                    </p>
-                  </div>
-                </div>
-              )}
-
-              {result.limitations.length > 0 && (
-                <div className="border-t border-[#E2E5EA] pt-3 text-[#64748B]">
-                  <div className="font-semibold text-[#374151]">Kapsam Notu</div>
-                  <ul className="mt-1 list-disc pl-4 space-y-0.5">
-                    {result.limitations.map((lim, i) => (
-                      <li key={i}>{lim}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-          )}
+                  Tekrar Yükle
+                </button>
+              </li>
+            ))}
+          </ul>
         </section>
-      </div>
+      )}
     </div>
   );
 }

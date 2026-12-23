@@ -12,8 +12,10 @@
 
 import type { BuildPlan, BuilderTargetLanguage } from '../shared/contracts.ts';
 import {
+  buildAudioSynthAppHtml,
   buildBudgetAppHtml,
   buildCalculatorAppHtml,
+  buildCanvasDrawAppHtml,
   buildChartStudioHtml,
   buildColorStudioHtml,
   buildConverterAppHtml,
@@ -23,10 +25,13 @@ import {
   buildGameAppHtml,
   buildGeneratorStudioHtml,
   buildKanbanAppHtml,
+  buildLandingAppHtml,
   buildMarkdownStudioHtml,
+  buildMemoryGameHtml,
   buildNotesAppHtml,
   buildQuizAppHtml,
   buildRegexLabHtml,
+  buildStorefrontAppHtml,
   buildTimerAppHtml,
   buildTodoAppHtml,
   buildUniversalInteractiveHtml,
@@ -113,8 +118,9 @@ function detectIsModification(prompt: string, existingCode?: string): boolean {
   if (!existingCode || existingCode.trim().length < 20) return false;
   const q = prompt.toLocaleLowerCase('tr-TR');
   const modPattern = /(?:^|[\s.,;:!?'’])(buna|bunu|mevcut|üzerine|uzerine|ekle|ekleyelim|değiştir|degistir|güncelle|guncelle|yapalım|yapalim|çevir|cevir|dönüştür|donustur|kaldır|kaldir|daha|olsun)(?=$|[\s.,;:!?'’])/;
+  const paramTunePattern = /(?:oran[ıi]n[ıi]|kdv|indirimi|şifre|parola|karakter|tema|limit|eşik|hız|timeout|süre).*?\byap\b/i;
   const resetPattern = /^(yeni|sıfırdan|sifirdan|baştan|bastan)(?=$|\s)/;
-  return modPattern.test(q) && !resetPattern.test(q.trim());
+  return (modPattern.test(q) || paramTunePattern.test(q)) && !resetPattern.test(q.trim());
 }
 
 function inferDomainTemplate(prompt: string): DomainTemplate | null {
@@ -207,6 +213,11 @@ function extractTitle(prompt: string, archetype: string): string {
     'color-studio': 'Renk Paleti ve WCAG Kontrast Stüdyosu',
     'chart-studio': 'İnteraktif Veri ve Grafik Stüdyosu',
     'game-app': 'İnteraktif XOX Strateji Oyunu',
+    'memory-game-app': 'Hafıza Kart Eşleştirme Oyunu',
+    'canvas-draw-app': 'Etkileşimli Çizim Tahtası',
+    'audio-synth-app': 'Web Audio Piyano ve Metronom',
+    'storefront-app': 'Etkileşimli Mağaza ve Sepet Vitrini',
+    'landing-app': 'Modern Web Tanıtım Sayfası',
     'universal-web-tool': 'Özel Etkileşimli Web Aracı',
     'custom-crud-app': 'Kayıt ve Takip Paneli',
     'cart-pricing': 'Sepet ve Fiyat Hesaplayıcı',
@@ -347,12 +358,12 @@ export function parsePromptIntent(
   } else if (/\b(javascript|node\.js|nodejs|js)\b/i.test(q) && !/\b(html|web sayfası|web sayfasi)\b/i.test(q)) {
     language = 'JavaScript';
   } else if (
-    /\bhtml\b|\bweb\b|site|sayfa|arayüz|arayuz|ekran|uygulama|panel|dashboard|buton|form|hesap makinesi|hesaplayıcı|hesaplayici|takip|arac[ıi]|planlayıcı|planlayici|simülatör|simulator|izleyici|önizleyici|onizleyici|stüdyo|studyosu|pomodoro|zamanlayıcı|zamanlayici|kronometre|bütçe|butce|gelir|gider|not defteri|yapılacak|yapilacak|todo|görev|gorev|kanban|quiz|sınav|sinav|test uygulama|dönüştürücü|donusturucu|birim çevirici|kur çevirici|oyun|xox|tic.?tac.?toe|markdown|renk palet|kontrast|wcag|grafik|svg chart|base64|şifre üret|sifre uret|uuid üret/i.test(q) &&
-    !/\b(api|express|endpoint|sunucu|backend|sınıf|sinif|algoritma|fonksiyon|modül|modul|csv.*json|json.*csv|hash|scrypt|pbkdf2|lru|heap|state\s*machine|durum makinesi|binary\s*search|matris|vektör|graf|bfs|dfs)\b/i.test(q)
+    /\b(api|express|endpoint|sunucu|backend|sınıf|sinif|algoritma|fonksiyon|modül|modul|csv.*json|json.*csv|hash|scrypt|pbkdf2|lru|heap|state\s*machine|durum makinesi|binary\s*search|matris|vektör|graf|bfs|dfs|cli)\b/i.test(q) &&
+    !/\b(html|web|site|sayfa|arayüz|arayuz|uygulama|panel)\b/i.test(q)
   ) {
-    language = 'HTML';
-  } else {
     language = 'JavaScript';
+  } else {
+    language = 'HTML';
   }
 
   const domainTemplate = inferDomainTemplate(prompt);
@@ -372,7 +383,12 @@ export function parsePromptIntent(
     else if (/markdown|md\s*önizle|md\s*editör/i.test(q)) archetype = 'markdown-studio';
     else if (/renk\s*palet|kontrast|wcag|hex.*rgb/i.test(q)) archetype = 'color-studio';
     else if (/grafik|chart|çubuk grafik|veri görselleştir|svg\s*grafik/i.test(q)) archetype = 'chart-studio';
+    else if (/çizim|cizim|tuval|canvas|boyama|eskiz|whiteboard|tahta|kroki/i.test(q)) archetype = 'canvas-draw-app';
+    else if (/piyano|müzik|muzik|synth|nota\s*çal|metronom|ritim/i.test(q)) archetype = 'audio-synth-app';
+    else if (/hafıza|hafiza|kart\s*eşleştir|memory\s*game/i.test(q)) archetype = 'memory-game-app';
     else if (/oyun|xox|tic.?tac.?toe|bulmaca/i.test(q)) archetype = 'game-app';
+    else if (/e-ticaret|eticaret|mağaza|magaza|dükkan|dukkan|vitrin|katalog|online\s*(satış|satis|sipariş|siparis)|sepetli/i.test(q)) archetype = 'storefront-app';
+    else if (/landing|tanıtım|tanitim|portföy|portfoy|ajans|kurumsal\s*site|web\s*sitesi|rezervasyon\s*sitesi/i.test(q)) archetype = 'landing-app';
     else if (/kanban|pano|sütun|sutun/i.test(q)) archetype = 'kanban-app';
     else if (/quiz|sınav|sinav|bilgi test|çoktan seçmeli|soru cevap/i.test(q)) archetype = 'quiz-app';
     else if (/dönüştürücü|donusturucu|çevirici|cevirici|birim|sıcaklık|sicaklik|kur hesapla/i.test(q)) archetype = 'converter-app';
@@ -2572,6 +2588,26 @@ export function buildCodeLocally(params: {
       case 'game-app':
         code = buildGameAppHtml(htmlOpts);
         usageHint = 'Bilgisayara karşı veya iki oyunculu XOX oyununu hemen oynayabilirsiniz.';
+        break;
+      case 'memory-game-app':
+        code = buildMemoryGameHtml(htmlOpts);
+        usageHint = 'Canlı Önizlemede kartları çevirip tüm eşleşmeleri en az hamlede bulun.';
+        break;
+      case 'canvas-draw-app':
+        code = buildCanvasDrawAppHtml(htmlOpts);
+        usageHint = 'Tuval üzerinde fırça, şekil ve renklerle çizip PNG olarak indirebilirsiniz.';
+        break;
+      case 'audio-synth-app':
+        code = buildAudioSynthAppHtml(htmlOpts);
+        usageHint = 'Ekrandaki tuşlarla veya klavyedeki A–K tuşlarıyla canlı ses sentezi yapabilirsiniz.';
+        break;
+      case 'storefront-app':
+        code = buildStorefrontAppHtml({ ...htmlOpts, rawPrompt: params.prompt });
+        usageHint = 'Ürünleri filtreleyip sepete ekleyin ve KDV/indirim hesaplamasını canlı test edin.';
+        break;
+      case 'landing-app':
+        code = buildLandingAppHtml({ ...htmlOpts, rawPrompt: params.prompt });
+        usageHint = 'Tema değiştirme, teklif hesaplama ve doğrulamalı iletişim formunu önizlemede deneyebilirsiniz.';
         break;
       case 'universal-web-tool':
         code = buildUniversalInteractiveHtml({ ...htmlOpts, rawPrompt: params.prompt });

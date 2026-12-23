@@ -40,8 +40,8 @@ const STORAGE_HISTORY_KEY = 'kod_denetim_l2_history_v1';
 
 const NAV_ITEMS: Array<{ id: ActiveTab; label: string }> = [
   { id: 'analyze', label: 'Analiz' },
+  { id: 'builder', label: 'Kod Geliştirme' },
   { id: 'terminal', label: 'Stüdyo' },
-  { id: 'builder', label: 'İnşa Et' },
   { id: 'tests', label: 'Testler' },
   { id: 'diff', label: 'Farklar' },
   { id: 'trace', label: 'İz' },

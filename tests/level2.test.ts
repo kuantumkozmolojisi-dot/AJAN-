@@ -1495,3 +1495,54 @@ test('42. Evrensel istemden kod üretimi (HTML/JS/TS/Python) + API /api/build A1
   }
 });
 
+test('43. Yeni interaktif önizleme arketipleri (mağaza, tanıtım, çizim canvas, hafıza oyunu, piyano ve keyfi istekler) sıfır A1 hatasıyla üretilir', async () => {
+  const cases = [
+    {
+      prompt: 'Kahve dükkanı e-ticaret vitrini ve sepeti',
+      archetype: 'storefront-app',
+      expectToken: 'Sepet ve Ödeme Özeti',
+    },
+    {
+      prompt: 'Yazılım stüdyosu tanıtım ve teklif hesaplama sayfası',
+      archetype: 'landing-app',
+      expectToken: 'Anlık Kapsam',
+    },
+    {
+      prompt: 'Fırça rengi ve PNG indirmeli çizim tahtası',
+      archetype: 'canvas-draw-app',
+      expectToken: '<canvas id="drawCanvas"',
+    },
+    {
+      prompt: '4x4 hafıza kart eşleştirme oyunu',
+      archetype: 'memory-game-app',
+      expectToken: 'memBoard',
+    },
+    {
+      prompt: 'Klavyeden çalınan piyano ve BPM metronom',
+      archetype: 'audio-synth-app',
+      expectToken: 'AudioContext',
+    },
+    {
+      prompt: 'Güneş sistemi yörünge enerji dengesi',
+      archetype: 'universal-web-tool',
+      expectToken: '<svg id="chartSvg"',
+    },
+  ];
+
+  for (const item of cases) {
+    const built = buildCodeLocally({ prompt: item.prompt, targetLanguage: 'auto' });
+    assert.equal(built.language, 'HTML', `HTML önizleme bekleniyordu: ${item.prompt}`);
+    assert.equal(built.plan.archetype, item.archetype, `Beklenen arketip (${item.prompt})`);
+    assert.ok(built.code.includes(item.expectToken), `Eksik içerik (${item.prompt}): ${item.expectToken}`);
+
+    const a1 = await runA1StaticDiscovery(built.code, 'HTML');
+    assert.equal(a1.metrics.hasSyntaxError, false, `Syntax hatası: ${item.prompt}`);
+    assert.equal(
+      a1.findings.length,
+      0,
+      `Beklenmeyen A1 bulgusu (${item.prompt}): ${a1.findings.map((f) => `${f.ruleId}@${f.line}`).join(', ')}`
+    );
+  }
+});
+
+

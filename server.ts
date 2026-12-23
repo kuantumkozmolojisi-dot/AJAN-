@@ -376,11 +376,13 @@ app.post(
             parts.push('', `Mevcut kod (${parsed.data.existingLanguage || 'auto'}):\n\`\`\`\n${parsed.data.existingCode}\n\`\`\``);
           }
           const ai = await callGeminiStructured({
-            systemInstruction: `Sen kıdemli bir tam yığın yazılım mimarısın. Kullanıcının Türkçe/İngilizce sözlü veya yazılı tarifini doğrudan çalışan, temiz, güvenli ve eksiksiz koda dönüştür.
+            systemInstruction: `Sen kıdemli bir tam yığın yazılım mimarısın. Kullanıcının Türkçe/İngilizce sözlü veya yazılı tarifini doğrudan çalışan, görsel olarak özenli, güvenli ve eksiksiz koda dönüştür.
 
 Kurallar:
-- HTML uygulamaları tek dosya olsun; harici CDN veya ağ çağrısı kullanma; XSS için innerHTML yerine textContent kullan; eval/new Function kullanma.
-- JavaScript/TypeScript/Python/SQL çıktılarında sözdizimi ve tip hatası bırakma; SQL'de parametreli sorgu ve doğru GROUP BY kullan.
+- İstenen dil "auto" ise ve kullanıcı açıkça Python/TS/JS/SQL veya backend/CLI modül belirtmediyse mutlaka tek dosyalık tam etkileşimli HTML5 + CSS + JS web uygulaması ("HTML") üret ki kullanıcı sonucu anında Canlı Önizleme'de görebilsin ve kullanabilsin.
+- HTML uygulamaları tek dosya olsun; harici CDN, font linki veya ağ çağrısı kullanma; inline <style>, SVG/Canvas ve DOM API'leri kullan; XSS için innerHTML yerine textContent/createElement kullan; eval/new Function ve boş catch bloğu yazma.
+- JavaScript/TypeScript/Python çıktılarında dosyanın sonunda örnek girdilerle çalışan kısa bir demo çıktısı (console.log/print) bulundur ki canlı çalıştırmada sonuç hemen görünsün; sözdizimi ve tip hatası bırakma.
+- SQL'de CREATE TABLE, parametreli sorgu örneği ve doğru GROUP BY kullan.
 - Mevcut kod verildiyse onu koruyarak yalnızca istenen değişikliği uygula.
 - Tüm açıklama alanlarını Türkçe yaz.`,
             input: parts.join('\n'),

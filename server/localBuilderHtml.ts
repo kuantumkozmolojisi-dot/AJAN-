@@ -2583,3 +2583,768 @@ if (runLogs.length === 0) {
 
   return wrapHtml(opts.title, opts.darkTheme, body, script);
 }
+
+export function buildStorefrontAppHtml(opts: HtmlBuildOptions & { rawPrompt?: string }): string {
+  const vat = opts.vatRate ?? 20;
+  const disc = opts.discountRate ?? 10;
+  const promptLower = (opts.rawPrompt || opts.title).toLocaleLowerCase('tr-TR');
+  const isCoffee = /kahve|kafe|coffee|espresso|latte|pastane|fırın/i.test(promptLower);
+  const isBook = /kitap|yayın|dergi|kırtasiye/i.test(promptLower);
+  const isTech = /teknoloji|elektronik|kulaklık|klavye|laptop|yazılım/i.test(promptLower);
+
+  const seedProducts = isCoffee
+    ? [
+        { id: 1, name: 'Etiyopya Yirgacheffe (250g)', category: 'Çekirdek', price: 340, badge: 'Taze Kavrum', hue: '#b45309' },
+        { id: 2, name: 'V60 Seramik Demleme Seti', category: 'Ekipman', price: 680, badge: 'Popüler', hue: '#1d4ed8' },
+        { id: 3, name: 'Soğuk Demleme Karafı', category: 'Ekipman', price: 520, badge: 'Yeni', hue: '#0f766e' },
+        { id: 4, name: 'Brezilya Santos Espresso', category: 'Çekirdek', price: 295, badge: 'Dengeli', hue: '#7c2d12' },
+        { id: 5, name: 'Kağıt Filtre (100 Adet)', category: 'Aksesuar', price: 120, badge: 'Stokta', hue: '#475569' },
+        { id: 6, name: 'Hassas Barista Tartısı', category: 'Ekipman', price: 890, badge: 'Pro', hue: '#1e293b' },
+      ]
+    : isBook
+    ? [
+        { id: 1, name: 'Temiz Yazılım Mimarisi', category: 'Mühendislik', price: 280, badge: 'Baskı 4', hue: '#1d4ed8' },
+        { id: 2, name: 'Algoritma Tasarım Rehberi', category: 'Mühendislik', price: 350, badge: 'Önerilen', hue: '#0f766e' },
+        { id: 3, name: 'Tipografi ve Görsel Düzen', category: 'Tasarım', price: 240, badge: 'Yeni', hue: '#7c2d12' },
+        { id: 4, name: 'Dağıtık Sistemler Pratiği', category: 'Mühendislik', price: 390, badge: 'Pro', hue: '#334155' },
+        { id: 5, name: 'Etkileşim Tasarımı Notları', category: 'Tasarım', price: 210, badge: 'Popüler', hue: '#b45309' },
+        { id: 6, name: 'Kareli Eskiz Defteri (A5)', category: 'Kırtasiye', price: 135, badge: 'Stokta', hue: '#475569' },
+      ]
+    : isTech
+    ? [
+        { id: 1, name: 'Mekanik Kablosuz Klavye', category: 'Donanım', price: 2450, badge: 'Popüler', hue: '#1e293b' },
+        { id: 2, name: 'USB-C Çoklu Dönüştürücü', category: 'Aksesuar', price: 790, badge: 'Stokta', hue: '#1d4ed8' },
+        { id: 3, name: 'Aktif Gürültü Engelleyici Kulaklık', category: 'Ses', price: 3600, badge: 'Yeni', hue: '#0f766e' },
+        { id: 4, name: 'Ergonomik Dikey Fare', category: 'Donanım', price: 1290, badge: 'Önerilen', hue: '#334155' },
+        { id: 5, name: 'Alüminyum Laptop Standı', category: 'Aksesuar', price: 640, badge: 'Sağlam', hue: '#475569' },
+        { id: 6, name: 'Masaüstü LED Işık Barı', category: 'Aydınlatma', price: 980, badge: 'Yeni', hue: '#b45309' },
+      ]
+    : [
+        { id: 1, name: 'Standart Başlangıç Paketi', category: 'Klasik', price: 420, badge: 'Popüler', hue: '#1d4ed8' },
+        { id: 2, name: 'Gelişmiş Atölye Seti', category: 'Özel', price: 850, badge: 'Önerilen', hue: '#0f766e' },
+        { id: 3, name: 'Kompakt Günlük Seri', category: 'Klasik', price: 290, badge: 'Stokta', hue: '#475569' },
+        { id: 4, name: 'Profesyonel Koleksiyon', category: 'Özel', price: 1240, badge: 'Yeni', hue: '#1e293b' },
+        { id: 5, name: 'Bakım ve Tamamlayıcı Kiti', category: 'Aksesuar', price: 185, badge: 'Ekonomik', hue: '#b45309' },
+        { id: 6, name: 'Sınırlı Üretim Tasarım', category: 'Özel', price: 960, badge: 'Sınırlı', hue: '#7c2d12' },
+      ];
+
+  const categories = Array.from(new Set(seedProducts.map((p) => p.category)));
+  const body = `    <div class="card">
+      <div class="row" style="justify-content:space-between; align-items:flex-start">
+        <div>
+          <h1>${escapeHtml(opts.title)}</h1>
+          <p class="sub">Kategorilere göre filtreleyin, ürünleri inceleyin ve canlı sepetinizde KDV (%${vat}) + indirim hesaplayın.</p>
+        </div>
+        <div class="row">
+          <input id="shopSearch" type="text" placeholder="Ürün ara..." style="width:190px" />
+          <select id="catSelect" style="width:140px">
+            <option value="all">Tüm Kategoriler</option>
+            ${categories.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div id="productGrid" class="grid" style="grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); margin-top:12px"></div>
+    </div>
+    <div class="card">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px">
+        <strong>Sepet ve Ödeme Özeti</strong>
+        <button id="clearCartBtn" type="button" class="ghost">Sepeti Boşalt</button>
+      </div>
+      <ul id="cartList" class="list"></ul>
+      <div class="row" style="margin-top:12px; justify-content:space-between; align-items:center">
+        <input id="couponInput" type="text" placeholder="İndirim kodu: INDIRIM${disc}" style="max-width:240px" />
+        <button id="checkoutBtn" type="button">Siparişi Tamamla</button>
+      </div>
+      <div class="stats" style="margin-top:14px">
+        <div class="stat"><div class="stat-label">Ara Toplam</div><div id="subVal" class="stat-val">0 TL</div></div>
+        <div class="stat"><div class="stat-label">İndirim</div><div id="discVal" class="stat-val">0 TL</div></div>
+        <div class="stat"><div class="stat-label">KDV (%${vat})</div><div id="vatVal" class="stat-val">0 TL</div></div>
+        <div class="stat"><div class="stat-label">Genel Toplam</div><div id="totalVal" class="stat-val">0 TL</div></div>
+      </div>
+      <div id="shopMsg" class="msg"></div>
+    </div>`;
+
+  const script = `const PRODUCTS = ${JSON.stringify(seedProducts)};
+const PRODUCT_BY_ID = new Map(PRODUCTS.map((p) => [p.id, p]));
+const VAT_RATE = ${vat};
+const DISC_RATE = ${disc};
+const cart = new Map();
+
+function formatMoney(n) {
+  return n.toFixed(2) + " TL";
+}
+
+function addToCart(id) {
+  const prev = cart.get(id) || 0;
+  cart.set(id, prev + 1);
+  renderCart();
+}
+
+function changeQty(id, delta) {
+  const next = (cart.get(id) || 0) + delta;
+  if (next <= 0) cart.delete(id);
+  else cart.set(id, next);
+  renderCart();
+}
+
+function renderCatalog() {
+  const q = (document.getElementById("shopSearch").value || "").trim().toLowerCase();
+  const cat = document.getElementById("catSelect").value;
+  const grid = document.getElementById("productGrid");
+  grid.replaceChildren();
+
+  const filtered = PRODUCTS.filter((p) => {
+    const okCat = cat === "all" || p.category === cat;
+    const okQ = !q || p.name.toLowerCase().includes(q) || p.category.toLowerCase().includes(q);
+    return okCat && okQ;
+  });
+
+  if (filtered.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "Filtreye uygun ürün bulunamadı.";
+    grid.appendChild(empty);
+    return;
+  }
+
+  for (const p of filtered) {
+    const card = document.createElement("div");
+    card.style.border = "1px solid var(--border)";
+    card.style.borderRadius = "12px";
+    card.style.padding = "12px";
+    card.style.display = "flex";
+    card.style.flexDirection = "column";
+    card.style.justifyContent = "space-between";
+    card.style.gap = "8px";
+
+    const banner = document.createElement("div");
+    banner.style.height = "72px";
+    banner.style.borderRadius = "8px";
+    banner.style.background = p.hue;
+    banner.style.color = "#ffffff";
+    banner.style.padding = "10px";
+    banner.style.display = "flex";
+    banner.style.flexDirection = "column";
+    banner.style.justifyContent = "space-between";
+
+    const metaTop = document.createElement("div");
+    metaTop.style.fontSize = "11px";
+    metaTop.style.opacity = "0.9";
+    metaTop.textContent = p.category + " · " + p.badge;
+
+    const priceTop = document.createElement("div");
+    priceTop.style.fontWeight = "700";
+    priceTop.style.fontSize = "16px";
+    priceTop.textContent = p.price + " TL";
+
+    banner.appendChild(metaTop);
+    banner.appendChild(priceTop);
+
+    const title = document.createElement("div");
+    title.style.fontWeight = "600";
+    title.style.fontSize = "14px";
+    title.textContent = p.name;
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "Sepete Ekle";
+    btn.addEventListener("click", () => addToCart(p.id));
+
+    card.appendChild(banner);
+    card.appendChild(title);
+    card.appendChild(btn);
+    grid.appendChild(card);
+  }
+}
+
+function renderCart() {
+  const ul = document.getElementById("cartList");
+  ul.replaceChildren();
+  let sub = 0;
+
+  if (cart.size === 0) {
+    const empty = document.createElement("li");
+    empty.className = "empty";
+    empty.textContent = "Sepetiniz boş. Yukarıdan ürün ekleyebilirsiniz.";
+    ul.appendChild(empty);
+  } else {
+    for (const [id, qty] of cart.entries()) {
+      const prod = PRODUCT_BY_ID.get(id);
+      if (!prod) continue;
+      const lineTotal = prod.price * qty;
+      sub += lineTotal;
+
+      const li = document.createElement("li");
+      li.className = "item";
+
+      const info = document.createElement("div");
+      const nameEl = document.createElement("div");
+      nameEl.textContent = prod.name;
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      meta.textContent = qty + " adet × " + prod.price + " TL = " + lineTotal + " TL";
+      info.appendChild(nameEl);
+      info.appendChild(meta);
+
+      const controls = document.createElement("div");
+      controls.className = "row";
+      const minus = document.createElement("button");
+      minus.type = "button";
+      minus.className = "ghost";
+      minus.textContent = "-";
+      minus.addEventListener("click", () => changeQty(id, -1));
+
+      const plus = document.createElement("button");
+      plus.type = "button";
+      plus.className = "ghost";
+      plus.textContent = "+";
+      plus.addEventListener("click", () => changeQty(id, 1));
+
+      controls.appendChild(minus);
+      controls.appendChild(plus);
+      li.appendChild(info);
+      li.appendChild(controls);
+      ul.appendChild(li);
+    }
+  }
+
+  const coupon = (document.getElementById("couponInput").value || "").trim().toUpperCase();
+  const discAmt = coupon.startsWith("INDIRIM") ? sub * (DISC_RATE / 100) : 0;
+  const taxable = Math.max(0, sub - discAmt);
+  const vatAmt = taxable * (VAT_RATE / 100);
+  const grand = taxable + vatAmt;
+
+  document.getElementById("subVal").textContent = formatMoney(sub);
+  document.getElementById("discVal").textContent = formatMoney(discAmt);
+  document.getElementById("vatVal").textContent = formatMoney(vatAmt);
+  document.getElementById("totalVal").textContent = formatMoney(grand);
+}
+
+document.getElementById("shopSearch").addEventListener("input", renderCatalog);
+document.getElementById("catSelect").addEventListener("change", renderCatalog);
+document.getElementById("couponInput").addEventListener("input", renderCart);
+document.getElementById("clearCartBtn").addEventListener("click", () => {
+  cart.clear();
+  document.getElementById("shopMsg").textContent = "";
+  renderCart();
+});
+document.getElementById("checkoutBtn").addEventListener("click", () => {
+  const msg = document.getElementById("shopMsg");
+  if (cart.size === 0) {
+    msg.className = "msg err";
+    msg.textContent = "Sipariş oluşturmak için sepete en az bir ürün ekleyin.";
+    return;
+  }
+  const totalTxt = document.getElementById("totalVal").textContent;
+  msg.className = "msg ok";
+  msg.textContent = "Sipariş simülasyonu onaylandı. Toplam tutar: " + totalTxt;
+  cart.clear();
+  renderCart();
+});
+
+renderCatalog();
+renderCart();`;
+
+  return wrapHtml(opts.title, opts.darkTheme, body, script);
+}
+
+export function buildLandingAppHtml(opts: HtmlBuildOptions & { rawPrompt?: string }): string {
+  const promptNote = (opts.rawPrompt || opts.title).trim().slice(0, 140);
+  const body = `    <div class="card">
+      <div class="row" style="justify-content:space-between; margin-bottom:14px; border-bottom:1px solid var(--border); padding-bottom:10px">
+        <strong>${escapeHtml(opts.title)}</strong>
+        <div class="row">
+          <button id="themeBtn" type="button" class="ghost">Tema Değiştir</button>
+          <a href="#contactSection" style="color:var(--accent); font-size:13px; font-weight:600; text-decoration:none">İletişim &amp; Talep</a>
+        </div>
+      </div>
+      <div style="padding:12px 0">
+        <div class="meta" style="margin-bottom:6px">Özel Web Tanıtım Arayüzü · Tek Dosya Çalışır</div>
+        <h1 style="font-size:28px; line-height:1.2; margin-bottom:10px">${escapeHtml(opts.title)}</h1>
+        <p class="sub" style="font-size:14px; max-width:58ch">${escapeHtml(promptNote)}</p>
+        <div class="row">
+          <button id="heroCtaBtn" type="button">Hemen İncele</button>
+          <button id="estimateToggleBtn" type="button" class="ghost">Teklif Hesapla</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <strong>Öne Çıkan Özellikler</strong>
+      <div class="grid" style="margin-top:12px">
+        <div class="stat">
+          <div style="font-weight:700; margin-bottom:4px">01. Hızlı Mimari</div>
+          <div class="meta">Harici bağımlılık gerektirmeyen temiz HTML5 + CSS + JS yapısı.</div>
+        </div>
+        <div class="stat">
+          <div style="font-weight:700; margin-bottom:4px">02. Duyarlı Düzen</div>
+          <div class="meta">Masaüstü, tablet ve mobil ekranlara otomatik uyum sağlar.</div>
+        </div>
+        <div class="stat">
+          <div style="font-weight:700; margin-bottom:4px">03. Etkileşimli Akış</div>
+          <div class="meta">Anlık teklif hesaplama ve doğrulamalı talep formu içerir.</div>
+        </div>
+      </div>
+    </div>
+    <div id="quoteCard" class="card">
+      <strong>Anlık Kapsam &amp; Bütçe Hesaplayıcı</strong>
+      <div class="grid" style="margin-top:10px">
+        <div>
+          <label class="meta" for="tierSelect">Paket Seçimi</label>
+          <select id="tierSelect">
+            <option value="1200">Başlangıç Paketi (1.200 TL)</option>
+            <option value="2800">Profesyonel Paket (2.800 TL)</option>
+            <option value="5400">Kurumsal Paket (5.400 TL)</option>
+          </select>
+        </div>
+        <div>
+          <label class="meta" for="seatRange">Kullanıcı / Adet (<span id="seatVal">3</span>)</label>
+          <input id="seatRange" type="range" min="1" max="20" value="3" />
+        </div>
+      </div>
+      <div class="stat" style="margin-top:12px">
+        <div class="stat-label">Tahmini Toplam Tutar</div>
+        <div id="quoteTotal" class="stat-val">1.800 TL</div>
+      </div>
+    </div>
+    <div id="contactSection" class="card">
+      <strong>İletişim &amp; Başvuru Formu</strong>
+      <form id="leadForm" class="grid" style="margin-top:10px">
+        <input id="leadName" type="text" placeholder="Adınız Soyadınız" required />
+        <input id="leadEmail" type="email" placeholder="ornek@eposta.com" required />
+        <input id="leadNote" type="text" placeholder="Kısa mesajınız" />
+        <button type="submit">Talep Gönder</button>
+      </form>
+      <div id="leadMsg" class="msg"></div>
+      <ul id="leadList" class="list"></ul>
+    </div>`;
+
+  const script = `const leads = [];
+let darkMode = ${opts.darkTheme ? 'true' : 'false'};
+
+function updateQuote() {
+  const base = Number(document.getElementById("tierSelect").value) || 1200;
+  const seats = Number(document.getElementById("seatRange").value) || 1;
+  document.getElementById("seatVal").textContent = String(seats);
+  const total = base + (seats - 1) * 300;
+  document.getElementById("quoteTotal").textContent = total.toLocaleString("tr-TR") + " TL";
+}
+
+function renderLeads() {
+  const ul = document.getElementById("leadList");
+  ul.replaceChildren();
+  for (const item of leads) {
+    const li = document.createElement("li");
+    li.className = "item";
+    const info = document.createElement("div");
+    const t = document.createElement("div");
+    t.textContent = item.name + " (" + item.email + ")";
+    const m = document.createElement("div");
+    m.className = "meta";
+    m.textContent = item.note + " · " + item.at;
+    info.appendChild(t);
+    info.appendChild(m);
+    li.appendChild(info);
+    ul.appendChild(li);
+  }
+}
+
+document.getElementById("themeBtn").addEventListener("click", () => {
+  darkMode = !darkMode;
+  document.body.setAttribute("data-theme", darkMode ? "dark" : "light");
+  if (darkMode) {
+    document.documentElement.style.setProperty("--bg", "#0f172a");
+    document.documentElement.style.setProperty("--card", "#1e293b");
+    document.documentElement.style.setProperty("--border", "#334155");
+    document.documentElement.style.setProperty("--text", "#f8fafc");
+    document.documentElement.style.setProperty("--input", "#0b1220");
+  } else {
+    document.documentElement.style.setProperty("--bg", "#f5f6f8");
+    document.documentElement.style.setProperty("--card", "#ffffff");
+    document.documentElement.style.setProperty("--border", "#e2e5ea");
+    document.documentElement.style.setProperty("--text", "#111827");
+    document.documentElement.style.setProperty("--input", "#ffffff");
+  }
+});
+
+document.getElementById("heroCtaBtn").addEventListener("click", () => {
+  document.getElementById("contactSection").scrollIntoView({ behavior: "smooth" });
+});
+document.getElementById("estimateToggleBtn").addEventListener("click", () => {
+  document.getElementById("quoteCard").scrollIntoView({ behavior: "smooth" });
+});
+document.getElementById("tierSelect").addEventListener("change", updateQuote);
+document.getElementById("seatRange").addEventListener("input", updateQuote);
+
+document.getElementById("leadForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const name = document.getElementById("leadName").value.trim();
+  const email = document.getElementById("leadEmail").value.trim();
+  const note = document.getElementById("leadNote").value.trim() || "Bilgi talebi";
+  const msg = document.getElementById("leadMsg");
+  if (name.length < 2 || !email.includes("@")) {
+    msg.className = "msg err";
+    msg.textContent = "Lütfen geçerli ad ve e-posta girin.";
+    return;
+  }
+  leads.unshift({ name, email, note, at: new Date().toLocaleTimeString("tr-TR") });
+  e.target.reset();
+  msg.className = "msg ok";
+  msg.textContent = "Talebiniz alındı ve oturum listesine kaydedildi.";
+  renderLeads();
+});
+
+updateQuote();`;
+
+  return wrapHtml(opts.title, opts.darkTheme, body, script);
+}
+
+export function buildCanvasDrawAppHtml(opts: HtmlBuildOptions): string {
+  const body = `    <div class="card">
+      <h1>${escapeHtml(opts.title)}</h1>
+      <p class="sub">Fırça rengi, kalınlığı ve aracı seçip tuval üzerinde çizin; görseli PNG olarak indirin.</p>
+      <div class="row" style="margin-bottom:12px">
+        <select id="toolSelect" style="max-width:140px">
+          <option value="pen">Serbest Fırça</option>
+          <option value="eraser">Silgi</option>
+          <option value="rect">Dikdörtgen</option>
+          <option value="circle">Daire</option>
+        </select>
+        <input id="colorPicker" type="color" value="#1d4ed8" style="width:52px; padding:2px; height:38px" />
+        <label class="meta">Kalınlık: <span id="sizeLabel">4</span>px</label>
+        <input id="sizeRange" type="range" min="1" max="28" value="4" style="max-width:140px" />
+        <button id="undoBtn" type="button" class="ghost">Geri Al</button>
+        <button id="clearCanvasBtn" type="button" class="ghost">Temizle</button>
+        <button id="savePngBtn" type="button">PNG İndir</button>
+      </div>
+      <canvas id="drawCanvas" width="720" height="400" style="width:100%; height:auto; border:1px solid var(--border); border-radius:10px; background:#ffffff; cursor:crosshair; touch-action:none; display:block"></canvas>
+      <div id="canvasMsg" class="msg">Tuval hazır. Çizmeye başlamak için basılı tutup sürükleyin.</div>
+    </div>`;
+
+  const script = `const canvas = document.getElementById("drawCanvas");
+const ctx = canvas.getContext("2d");
+let drawing = false;
+let startX = 0;
+let startY = 0;
+let snapshot = null;
+const historyStack = [];
+
+function initCanvasBg() {
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  pushHistory();
+}
+
+function pushHistory() {
+  if (historyStack.length >= 20) historyStack.shift();
+  historyStack.push(ctx.getImageData(0, 0, canvas.width, canvas.height));
+}
+
+function getPos(ev) {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = canvas.width / rect.width;
+  const scaleY = canvas.height / rect.height;
+  return {
+    x: (ev.clientX - rect.left) * scaleX,
+    y: (ev.clientY - rect.top) * scaleY
+  };
+}
+
+canvas.addEventListener("pointerdown", (ev) => {
+  const pos = getPos(ev);
+  drawing = true;
+  startX = pos.x;
+  startY = pos.y;
+  snapshot = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  ctx.beginPath();
+  ctx.moveTo(pos.x, pos.y);
+});
+
+canvas.addEventListener("pointermove", (ev) => {
+  if (!drawing) return;
+  const pos = getPos(ev);
+  const tool = document.getElementById("toolSelect").value;
+  const size = Number(document.getElementById("sizeRange").value) || 4;
+  const color = document.getElementById("colorPicker").value;
+
+  ctx.lineWidth = size;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = tool === "eraser" ? "#ffffff" : color;
+
+  if (tool === "pen" || tool === "eraser") {
+    ctx.lineTo(pos.x, pos.y);
+    ctx.stroke();
+  } else {
+    ctx.putImageData(snapshot, 0, 0);
+    ctx.beginPath();
+    if (tool === "rect") {
+      ctx.strokeRect(startX, startY, pos.x - startX, pos.y - startY);
+    } else if (tool === "circle") {
+      const r = Math.hypot(pos.x - startX, pos.y - startY);
+      ctx.arc(startX, startY, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+});
+
+function stopDrawing() {
+  if (!drawing) return;
+  drawing = false;
+  pushHistory();
+}
+
+canvas.addEventListener("pointerup", stopDrawing);
+canvas.addEventListener("pointerleave", stopDrawing);
+
+document.getElementById("sizeRange").addEventListener("input", (e) => {
+  document.getElementById("sizeLabel").textContent = e.target.value;
+});
+
+document.getElementById("undoBtn").addEventListener("click", () => {
+  if (historyStack.length > 1) {
+    historyStack.pop();
+    ctx.putImageData(historyStack[historyStack.length - 1], 0, 0);
+  }
+});
+
+document.getElementById("clearCanvasBtn").addEventListener("click", () => {
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  pushHistory();
+});
+
+document.getElementById("savePngBtn").addEventListener("click", () => {
+  const link = document.createElement("a");
+  link.download = "cizim.png";
+  link.href = canvas.toDataURL("image/png");
+  link.click();
+  document.getElementById("canvasMsg").textContent = "Çizim PNG olarak indirildi.";
+});
+
+initCanvasBg();`;
+
+  return wrapHtml(opts.title, opts.darkTheme, body, script);
+}
+
+export function buildMemoryGameHtml(opts: HtmlBuildOptions): string {
+  const body = `    <div class="card">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px">
+        <div>
+          <h1>${escapeHtml(opts.title)}</h1>
+          <p class="sub">Eşleşen kart çiftlerini en az hamle ve en kısa sürede bulun.</p>
+        </div>
+        <button id="restartBtn" type="button">Yeniden Başlat</button>
+      </div>
+      <div class="stats">
+        <div class="stat"><div class="stat-label">Hamle</div><div id="movesVal" class="stat-val">0</div></div>
+        <div class="stat"><div class="stat-label">Eşleşme</div><div id="pairsVal" class="stat-val">0 / 8</div></div>
+        <div class="stat"><div class="stat-label">Süre</div><div id="timeVal" class="stat-val">0 sn</div></div>
+      </div>
+      <div id="memBoard" style="display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:10px; max-width:440px; margin:0 auto"></div>
+      <div id="memMsg" class="msg" style="text-align:center"></div>
+    </div>`;
+
+  const script = `const SYMBOLS = ["AST", "SQL", "DOM", "API", "CSS", "GIT", "SVG", "CPU"];
+let cards = [];
+let flipped = [];
+let matched = new Set();
+let moves = 0;
+let seconds = 0;
+let locked = false;
+let timerId = null;
+
+function shuffleList(arr) {
+  const copy = arr.slice();
+  for (let i = copy.length - 1; i > 0; i--) {
+    const randArr = new Uint32Array(1);
+    crypto.getRandomValues(randArr);
+    const j = randArr[0] % (i + 1);
+    const tmp = copy[i];
+    copy[i] = copy[j];
+    copy[j] = tmp;
+  }
+  return copy;
+}
+
+function startGame() {
+  if (timerId) clearInterval(timerId);
+  cards = shuffleList([...SYMBOLS, ...SYMBOLS]);
+  flipped = [];
+  matched = new Set();
+  moves = 0;
+  seconds = 0;
+  locked = false;
+  document.getElementById("movesVal").textContent = "0";
+  document.getElementById("pairsVal").textContent = "0 / 8";
+  document.getElementById("timeVal").textContent = "0 sn";
+  document.getElementById("memMsg").textContent = "";
+  timerId = setInterval(() => {
+    seconds += 1;
+    document.getElementById("timeVal").textContent = seconds + " sn";
+  }, 1000);
+  renderBoard();
+}
+
+function handleCardClick(idx) {
+  if (locked || matched.has(idx) || flipped.includes(idx)) return;
+  flipped.push(idx);
+  renderBoard();
+
+  if (flipped.length === 2) {
+    moves += 1;
+    document.getElementById("movesVal").textContent = String(moves);
+    const [a, b] = flipped;
+    if (cards[a] === cards[b]) {
+      matched.add(a);
+      matched.add(b);
+      flipped = [];
+      const pairCount = matched.size / 2;
+      document.getElementById("pairsVal").textContent = pairCount + " / 8";
+      renderBoard();
+      if (matched.size === cards.length) {
+        clearInterval(timerId);
+        const msg = document.getElementById("memMsg");
+        msg.className = "msg ok";
+        msg.textContent = "Tebrikler! " + moves + " hamlede ve " + seconds + " saniyede tamamlandı.";
+      }
+    } else {
+      locked = true;
+      setTimeout(() => {
+        flipped = [];
+        locked = false;
+        renderBoard();
+      }, 650);
+    }
+  }
+}
+
+function renderBoard() {
+  const board = document.getElementById("memBoard");
+  board.replaceChildren();
+  cards.forEach((sym, idx) => {
+    const open = flipped.includes(idx) || matched.has(idx);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.style.height = "82px";
+    btn.style.fontSize = open ? "15px" : "20px";
+    btn.style.fontFamily = "ui-monospace, monospace";
+    btn.style.background = matched.has(idx) ? "var(--ok)" : open ? "var(--accent)" : "var(--input)";
+    btn.style.color = open ? "#ffffff" : "var(--muted)";
+    btn.style.border = "1px solid var(--border)";
+    btn.textContent = open ? sym : "?";
+    btn.addEventListener("click", () => handleCardClick(idx));
+    board.appendChild(btn);
+  });
+}
+
+document.getElementById("restartBtn").addEventListener("click", startGame);
+startGame();`;
+
+  return wrapHtml(opts.title, opts.darkTheme, body, script);
+}
+
+export function buildAudioSynthAppHtml(opts: HtmlBuildOptions): string {
+  const body = `    <div class="card">
+      <h1>${escapeHtml(opts.title)}</h1>
+      <p class="sub">Web Audio API ile gerçek zamanlı ses sentezi: tuşlara tıklayın veya klavyeden A–K tuşlarını kullanın.</p>
+      <div class="row" style="margin-bottom:14px">
+        <select id="waveSelect" style="max-width:170px">
+          <option value="triangle">Triangle (Yumuşak)</option>
+          <option value="sine">Sine (Saf Ton)</option>
+          <option value="sawtooth">Sawtooth (Parlak)</option>
+          <option value="square">Square (Retro)</option>
+        </select>
+        <label class="meta">BPM: <span id="bpmLabel">110</span></label>
+        <input id="bpmRange" type="range" min="60" max="180" value="110" style="max-width:140px" />
+        <button id="metroBtn" type="button" class="ghost">Metronom Başlat</button>
+      </div>
+      <div id="pianoRow" style="display:grid; grid-template-columns:repeat(8, minmax(0, 1fr)); gap:8px"></div>
+      <div id="synthMsg" class="msg">Son çalınan nota bekleniyor.</div>
+    </div>`;
+
+  const script = `const NOTES = [
+  { label: "Do (C4)", key: "a", freq: 261.63 },
+  { label: "Re (D4)", key: "s", freq: 293.66 },
+  { label: "Mi (E4)", key: "d", freq: 329.63 },
+  { label: "Fa (F4)", key: "f", freq: 349.23 },
+  { label: "Sol (G4)", key: "g", freq: 392.00 },
+  { label: "La (A4)", key: "h", freq: 440.00 },
+  { label: "Si (B4)", key: "j", freq: 493.88 },
+  { label: "Do (C5)", key: "k", freq: 523.25 }
+];
+
+let audioCtx = null;
+let metroId = null;
+
+function ensureCtx() {
+  if (!audioCtx) {
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (Ctor) audioCtx = new Ctor();
+  }
+  return audioCtx;
+}
+
+function playTone(freq, label) {
+  const ctx = ensureCtx();
+  const msg = document.getElementById("synthMsg");
+  if (!ctx) {
+    msg.textContent = "Tarayıcı ses motoru bu pencerede kullanılamıyor.";
+    return;
+  }
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = document.getElementById("waveSelect").value;
+  osc.frequency.setValueAtTime(freq, ctx.currentTime);
+  gain.gain.setValueAtTime(0.22, ctx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.45);
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+  osc.start();
+  osc.stop(ctx.currentTime + 0.46);
+  msg.textContent = "Çalınan nota: " + label + " (" + freq + " Hz)";
+}
+
+const row = document.getElementById("pianoRow");
+NOTES.forEach((n) => {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.style.height = "128px";
+  btn.style.display = "flex";
+  btn.style.flexDirection = "column";
+  btn.style.justifyContent = "flex-end";
+  btn.style.alignItems = "center";
+  btn.style.background = "var(--input)";
+  btn.style.color = "var(--text)";
+  btn.style.border = "1px solid var(--border)";
+  btn.textContent = n.label + " [" + n.key.toUpperCase() + "]";
+  btn.addEventListener("click", () => playTone(n.freq, n.label));
+  row.appendChild(btn);
+});
+
+window.addEventListener("keydown", (ev) => {
+  const found = NOTES.find((x) => x.key === ev.key.toLowerCase());
+  if (found) playTone(found.freq, found.label);
+});
+
+document.getElementById("bpmRange").addEventListener("input", (e) => {
+  document.getElementById("bpmLabel").textContent = e.target.value;
+});
+
+document.getElementById("metroBtn").addEventListener("click", () => {
+  const btn = document.getElementById("metroBtn");
+  if (metroId) {
+    clearInterval(metroId);
+    metroId = null;
+    btn.textContent = "Metronom Başlat";
+    return;
+  }
+  const bpm = Number(document.getElementById("bpmRange").value) || 110;
+  const intervalMs = Math.max(250, Math.round(60000 / bpm));
+  btn.textContent = "Metronomu Durdur";
+  playTone(660, "Metronom");
+  metroId = setInterval(() => playTone(660, "Metronom"), intervalMs);
+});`;
+
+  return wrapHtml(opts.title, opts.darkTheme, body, script);
+}
+
