@@ -238,3 +238,80 @@ export async function callGeminiText(params: {
     model,
   };
 }
+
+/**
+ * Gerçek zamanlı SSE akışı için @google/genai Interactions API streaming çağrısı.
+ * Metin ve varsa özet düşünce parçalarını anında callback üzerinden iletir.
+ */
+export async function streamGeminiText(params: {
+  systemInstruction: string;
+  input: string;
+  thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
+  store?: boolean;
+  timeoutMs?: number;
+  shouldAbort?: () => boolean;
+  onTextDelta: (delta: string) => void;
+  onThoughtDelta?: (delta: string) => void;
+}): Promise<{ text: string; durationMs: number; model: string }> {
+  const ai = createGeminiClient();
+  if (!ai) {
+    throw new GeminiServiceError(
+      'GEMINI_API_KEY tanımlı değil; canlı yapay zeka akışı başlatılamadı.',
+      503,
+      'missing_key'
+    );
+  }
+
+  const model = getGeminiModelName();
+  const timeoutMs = params.timeoutMs ?? 90_000;
+  const start = Date.now();
+  let fullText = '';
+
+  const runStream = async () => {
+    const stream = await ai.interactions.create({
+      model,
+      input: params.input,
+      system_instruction: params.systemInstruction,
+      stream: true,
+      ...(params.thinkingLevel
+        ? { generation_config: { thinking_level: params.thinkingLevel } }
+        : {}),
+      store: params.store === true,
+    });
+
+    for await (const event of stream) {
+      if (params.shouldAbort?.()) {
+        break;
+      }
+      if (event.event_type === 'step.delta') {
+        const delta = event.delta as { type?: string; text?: string; content?: { type?: string; text?: string } } | undefined;
+        if (delta?.type === 'text' && typeof delta.text === 'string' && delta.text.length > 0) {
+          fullText += delta.text;
+          params.onTextDelta(delta.text);
+        } else if (
+          delta?.type === 'thought_summary' &&
+          delta.content?.type === 'text' &&
+          typeof delta.content.text === 'string' &&
+          delta.content.text.length > 0
+        ) {
+          params.onThoughtDelta?.(delta.content.text);
+        }
+      }
+    }
+  };
+
+  try {
+    await withTimeout(runStream(), timeoutMs);
+    if (!fullText.trim() && !params.shouldAbort?.()) {
+      throw new GeminiServiceError('Model canlı akışta boş yanıt döndürdü.', 502, 'invalid_response');
+    }
+    return {
+      text: fullText,
+      durationMs: Date.now() - start,
+      model,
+    };
+  } catch (err) {
+    throw classifyGeminiError(err);
+  }
+}
+

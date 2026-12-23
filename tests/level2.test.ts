@@ -14,6 +14,7 @@ import { executeInIsolatedSandbox, runTestSuiteInSandbox } from '../server/sandb
 import { classifyGeminiError } from '../server/geminiClient.ts';
 import { SlidingWindowRateLimiter } from '../server/rateLimit.ts';
 import { runLevel2Pipeline } from '../server/orchestrator.ts';
+import { runUniversalStreamingBuild, stripCodeFences } from '../server/universalBuilder.ts';
 import { computeLineDiff } from '../src/engine/diffEngine.ts';
 import { CODE_SAMPLES } from '../src/engine/codeSamples.ts';
 import { runLocalA4DesignTests } from '../server/localTestDesigner.ts';
@@ -28,8 +29,10 @@ import {
 import { resetWorkspaceDbForTests } from '../server/workspaceDb.ts';
 import {
   AnalyzeRequestSchema,
+  ArchitectPlanOutputSchema,
   BuildRequestSchema,
   ExecuteRequestSchema,
+  type BuildStreamEvent,
   planCloudFileSync,
 } from '../shared/contracts.ts';
 
@@ -1620,3 +1623,51 @@ test('44. 3B fizik simülasyonu arketipi sıfır A1 hatası üretir ve POST /api
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('45. Genel amaçlı çoklu ajan motoru (universalBuilder) kod çitlerini temizler, mimari şemayı doğrular ve anahtarsız Hibrit çağrıyı şeffafça bildirir', async () => {
+  assert.equal(stripCodeFences('```html\n<!doctype html><html></html>\n```'), '<!doctype html><html></html>');
+  assert.equal(stripCodeFences('```python\nprint(42)'), 'print(42)');
+  assert.equal(stripCodeFences('const x = 1;'), 'const x = 1;');
+
+  const archOk = ArchitectPlanOutputSchema.safeParse({
+    title: 'A* Yol Bulma Görselleştirici',
+    language: 'HTML',
+    filename: 'astar_visualizer.html',
+    summary: 'İnteraktif ızgara üzerinde A* ve Dijkstra karşılaştırması.',
+    architecture: 'Izgara durumu tek veri modelinde tutulur; Canvas 2D ve requestAnimationFrame ile adım adım çizilir.',
+    features: ['Engel çizme', 'Hız ayarı', 'Metrik paneli'],
+    edgeCases: ['Başlangıç ve bitiş çakışması engellenir', 'innerHTML kullanılmaz'],
+    steps: ['Izgara motorunu kur', 'A* ve Dijkstra çözücüsünü yaz', 'Canvas çizimini bağla'],
+    verificationChecklist: ['Engeller yol seçimini güncellemeli', 'Sıfır A1 bulgusu olmalı'],
+    usageHint: 'Izgarada sürükleyerek engel ekleyin.',
+  });
+  assert.equal(archOk.success, true);
+
+  const prevKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  try {
+    const emitted: BuildStreamEvent[] = [];
+    const built = await runUniversalStreamingBuild({
+      request: {
+        prompt: 'İnteraktif A* yol bulma görselleştiricisi yap',
+        targetLanguage: 'auto',
+        engineMode: 'hybrid',
+        verifyWithPipeline: true,
+        storeData: false,
+      },
+      emit: (ev) => emitted.push(ev),
+      shouldAbort: () => false,
+    });
+
+    assert.equal(built.engineUsed, 'local');
+    assert.ok(built.fallbackNotice && built.fallbackNotice.includes('GEMINI_API_KEY'));
+    assert.ok(emitted.some((e) => e.type === 'build_started' && Boolean(e.modelName)));
+    assert.ok(emitted.some((e) => e.type === 'plan_ready'));
+    assert.ok(emitted.some((e) => e.type === 'code_ready'));
+    assert.equal(built.verificationReport?.verdict, 'verified_clean');
+  } finally {
+    if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
+    else delete process.env.GEMINI_API_KEY;
+  }
+});
+

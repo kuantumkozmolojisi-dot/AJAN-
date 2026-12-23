@@ -39,6 +39,7 @@ interface VoiceBuilderPanelProps {
   backendAvailable: boolean;
   deepAvailable: boolean;
   defaultEngineMode: AnalysisEngineMode;
+  modelName?: string;
   onSyncReport?: (report: FullAnalysisReport, builtCode: string, builtLang: string) => void;
   onOpenPipelineTab?: (tab: 'tests' | 'diff' | 'trace') => void;
   onSendToAuditor: (code: string, language: string) => void;
@@ -160,11 +161,23 @@ interface BuildHistoryItem {
 
 const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
   {
+    label: 'Algoritma Görselleştirici (A*)',
+    prompt: 'İnteraktif A* ve Dijkstra yol bulma algoritma görselleştiricisi yap; ızgarada engel çizilebilsin, adım adım hız ayarı ve performans metrikleri olsun.',
+  },
+  {
+    label: 'Finans & Portföy Analiz Paneli',
+    prompt: 'Kişisel yatırım portföyü analiz paneli yap; varlık ekle/sil, dağılım grafiği, getiri simülasyonu, risk skoru ve CSV dışa aktarma olsun.',
+  },
+  {
     label: '3B Fizik Simülasyonu',
     prompt: '3D fizik simülasyonu yap; yerçekimi, esnek çarpışma, yörünge modu ve fareyle kamera döndürme olsun.',
   },
   {
-    label: 'Kahve Dükkanı Vitrini (Sepetli)',
+    label: 'Dalga & Sinyal Laboratuvarı',
+    prompt: 'Fourier / sinüs dalga girişim ve spektrum laboratuvarı yap; frekans, genlik, faz kaydırıcıları ve anlık SVG/Canvas osiloskop grafiği olsun.',
+  },
+  {
+    label: 'E-Ticaret Vitrini & Sepet',
     prompt: 'Kahve dükkanı e-ticaret vitrini yap; kategori filtresi, sepete ekle ve %20 KDV hesaplama olsun.',
   },
   {
@@ -176,24 +189,16 @@ const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
     prompt: 'Web Audio ile klavyeden çalınabilen piyano ve BPM metronom uygulaması yap.',
   },
   {
+    label: 'Kanban Proje Panosu',
+    prompt: 'Koyu temalı 3 sütunlu Kanban görev panosu yap, arama, öncelik filtresi ve JSON indirme olsun.',
+  },
+  {
     label: 'Hafıza Kart Oyunu',
     prompt: 'Hamle ve süre sayaçlı 4x4 hafıza kart eşleştirme oyunu yap.',
   },
   {
-    label: 'Ajans Tanıtım Sitesi',
-    prompt: 'Yazılım stüdyosu tanıtım ve teklif hesaplama web sitesi yap, tema değiştirme ve iletişim formu olsun.',
-  },
-  {
-    label: 'Kanban Panosu',
-    prompt: 'Koyu temalı 3 sütunlu Kanban görev panosu yap, arama ve JSON indirme olsun.',
-  },
-  {
-    label: 'Kitaplık Paneli (CRUD)',
-    prompt: 'Kitaplık takip paneli yap; alanları: Kitap Adı, Yazar, Sayfa, Durum. Koyu tema ve CSV olsun.',
-  },
-  {
-    label: 'Bilgi Testi (Quiz)',
-    prompt: 'İlerleme çubuklu ve açıklamalı quiz bilgi testi uygulaması yap.',
+    label: 'Veri & SQL Şema Tasarımı',
+    prompt: 'SQL ile müşteri, ürün ve sipariş tablolarını Foreign Key, indeks ve gelişmiş JOIN raporlarıyla oluştur.',
   },
   {
     label: 'Güvenli Parola / Auth (JS)',
@@ -202,14 +207,6 @@ const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
   {
     label: 'Algoritma Paketi (Python)',
     prompt: 'Python ile ikili arama, merge sort ve asal sayı üretici algoritmaları yaz.',
-  },
-  {
-    label: 'Kredi Ödeme Planı (JS)',
-    prompt: 'JavaScript ile aylık taksit, toplam faiz ve amortisman tablosu çıkaran kredi hesaplayıcı yaz.',
-  },
-  {
-    label: 'İlişkili SQL Şeması',
-    prompt: 'SQL ile müşteri ve sipariş tablolarını Foreign Key ve JOIN ile oluştur.',
   },
 ];
 
@@ -234,6 +231,7 @@ export function VoiceBuilderPanel({
   backendAvailable,
   deepAvailable,
   defaultEngineMode,
+  modelName,
   onSyncReport,
   onOpenPipelineTab,
   onSendToAuditor,
@@ -243,6 +241,7 @@ export function VoiceBuilderPanel({
   const [interimText, setInterimText] = useState('');
   const [targetLanguage, setTargetLanguage] = useState<BuilderTargetLanguage>('auto');
   const [engineMode, setEngineMode] = useState<AnalysisEngineMode>(defaultEngineMode);
+  const userPickedEngineRef = useRef(false);
   const [speechLang, setSpeechLang] = useState<'tr-TR' | 'en-US'>('tr-TR');
   const [isListening, setIsListening] = useState(false);
   const [micError, setMicError] = useState<string | null>(null);
@@ -270,6 +269,11 @@ export function VoiceBuilderPanel({
   const [liveAgents, setLiveAgents] = useState<
     Partial<Record<AgentId, { status: AgentStatus; summary: string; durationMs?: number }>>
   >({});
+  const [agentThoughts, setAgentThoughts] = useState<
+    Array<{ id: string; agentLabel: string; phase: 'architect' | 'coder' | 'repair'; text: string }>
+  >([]);
+  const [activeModelLabel, setActiveModelLabel] = useState<string>('');
+  const [repairNotice, setRepairNotice] = useState<string | null>(null);
   const [sandboxRun, setSandboxRun] = useState<SandboxRunPreview>({
     running: false,
     ok: null,
@@ -285,6 +289,12 @@ export function VoiceBuilderPanel({
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const codeEditorRef = useRef<HTMLTextAreaElement | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (!userPickedEngineRef.current) {
+      setEngineMode(defaultEngineMode);
+    }
+  }, [defaultEngineMode]);
 
   useEffect(() => {
     setSpeechSupported(Boolean(getSpeechCtor()));
@@ -489,6 +499,9 @@ export function VoiceBuilderPanel({
     setStreamProgress(2);
     setStreamChars(0);
     setLiveAgents({});
+    setAgentThoughts([]);
+    setRepairNotice(null);
+    setActiveModelLabel('');
     setLiveHtmlDoc('');
     setEditedCode('');
     setResult(null);
@@ -542,6 +555,30 @@ export function VoiceBuilderPanel({
         if (ev.type === 'build_started') {
           setBuildStage('intent');
           setStreamProgress(3);
+          if (ev.modelName) setActiveModelLabel(ev.modelName);
+          return;
+        }
+        if (ev.type === 'agent_thought') {
+          setAgentThoughts((prev) => {
+            const last = prev[prev.length - 1];
+            if (last && last.phase === ev.phase && last.agentLabel === ev.agentLabel && ev.phase === 'coder') {
+              const merged = [...prev];
+              merged[merged.length - 1] = {
+                ...last,
+                text: (last.text + ev.text).slice(-1400),
+              };
+              return merged;
+            }
+            return [
+              ...prev.slice(-7),
+              {
+                id: `${Date.now()}-${prev.length}`,
+                agentLabel: ev.agentLabel,
+                phase: ev.phase,
+                text: ev.text,
+              },
+            ];
+          });
           return;
         }
         if (ev.type === 'build_stage') {
@@ -592,6 +629,25 @@ export function VoiceBuilderPanel({
           setEditedCode(ev.code);
           setStreamChars(ev.code.length);
           setStreamProgress(90);
+          setResult((prev) => (prev ? { ...prev, code: ev.code } : prev));
+          if (ev.language === 'HTML') {
+            lastHtmlShown = ev.code;
+            setLiveHtmlDoc(ev.code);
+            setPreviewKey((k) => k + 1);
+          } else if (
+            ev.language === 'JavaScript' ||
+            ev.language === 'TypeScript' ||
+            ev.language === 'Python'
+          ) {
+            void executeBuiltCodePreview(ev.code, ev.language);
+          }
+          return;
+        }
+        if (ev.type === 'code_repaired') {
+          lastCode = ev.code;
+          setEditedCode(ev.code);
+          setStreamChars(ev.code.length);
+          setRepairNotice(ev.reason);
           setResult((prev) => (prev ? { ...prev, code: ev.code } : prev));
           if (ev.language === 'HTML') {
             lastHtmlShown = ev.code;
@@ -776,6 +832,9 @@ export function VoiceBuilderPanel({
     setStreamProgress(0);
     setStreamChars(0);
     setLiveAgents({});
+    setAgentThoughts([]);
+    setActiveModelLabel('');
+    setRepairNotice(null);
     setPrompt('');
     setOutputTab('split');
   };
@@ -1093,11 +1152,12 @@ export function VoiceBuilderPanel({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="font-display text-xl font-semibold tracking-tight text-[#111827]">
-              Sözle Kod Tasarla ve Canlı Önizle
+              Genel Amaçlı Çoklu Ajan Kod Stüdyosu
             </h2>
             <p className="mt-1 text-sm text-[#4B5563]">
-              İstediğiniz herhangi bir uygulamayı, arayüzü, oyunu, aracı veya modülü tarif edin; sistem kodu
-              tasarlayıp çalıştırsın ve canlı önizlemede hemen göstersin.
+              Aklınızdaki herhangi bir sistemi — uygulama, algoritma, görselleştirme, oyun, simülasyon,
+              veri paneli veya SQL şeması — tarif edin; Mimar ve Mühendis ajanları canlı kodlayıp
+              A1–A7 ile doğrulasın ve anında çalıştırsın.
             </p>
           </div>
           {result && (
@@ -1120,15 +1180,18 @@ export function VoiceBuilderPanel({
             <select
               aria-label="İnşa motoru"
               value={engineMode}
-              onChange={(e) => setEngineMode(e.target.value as AnalysisEngineMode)}
+              onChange={(e) => {
+                userPickedEngineRef.current = true;
+                setEngineMode(e.target.value as AnalysisEngineMode);
+              }}
               className="rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111827] focus:border-[#1D4ED8] focus:outline-none"
             >
-              <option value="local">Yerel İnşa Motoru (API Gerekmez)</option>
               <option value="hybrid">
                 {deepAvailable
-                  ? 'Hibrit (Gemini + A1–A7 Doğrulama)'
-                  : 'Hibrit (Gemini — anahtar yoksa yerel yedek)'}
+                  ? `Çoklu Ajan (Genel Zeka${modelName ? ` · ${modelName}` : ''} + A1–A7)`
+                  : 'Çoklu Ajan (Anahtar yoksa yerel yedek)'}
               </option>
+              <option value="local">Yerel Şablon Motoru (API Gerekmez)</option>
             </select>
 
             <select
@@ -1428,7 +1491,29 @@ export function VoiceBuilderPanel({
               />
             </div>
             {buildStageDetail && (
-              <p className="mt-1.5 text-[11px] text-[#475569]">{buildStageDetail}</p>
+              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#475569]">
+                <span>{buildStageDetail}</span>
+                {activeModelLabel && (
+                  <span className="font-mono text-[#64748B] whitespace-nowrap shrink-0">
+                    Motor: {activeModelLabel}
+                  </span>
+                )}
+              </div>
+            )}
+            {repairNotice && (
+              <p className="mt-1.5 text-[11px] font-medium text-[#15803D]">
+                {repairNotice}
+              </p>
+            )}
+            {agentThoughts.length > 0 && (
+              <div className="mt-2 rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 space-y-1 max-h-28 overflow-y-auto lab-scroll">
+                {agentThoughts.map((th) => (
+                  <div key={th.id} className="text-[11px] leading-snug text-[#334155]">
+                    <span className="font-semibold text-[#111827] mr-1.5">{th.agentLabel}:</span>
+                    <span className="whitespace-pre-wrap">{th.text}</span>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
         )}
@@ -1563,6 +1648,13 @@ export function VoiceBuilderPanel({
               </div>
             )}
 
+            {result.plan.architecture && (
+              <div className="rounded-lg border border-[#E2E5EA] bg-[#FAFBFD] px-4 py-3 space-y-1">
+                <h4 className="font-semibold text-[#111827]">Sistem Mimarisi</h4>
+                <p className="text-[#374151] leading-relaxed">{result.plan.architecture}</p>
+              </div>
+            )}
+
             <div>
               <h4 className="font-semibold text-[#111827] mb-1.5">İnşa Adımları</h4>
               <ol className="list-decimal pl-4 space-y-1">
@@ -1571,6 +1663,32 @@ export function VoiceBuilderPanel({
                 ))}
               </ol>
             </div>
+
+            {((result.plan.edgeCases && result.plan.edgeCases.length > 0) ||
+              (result.plan.verificationChecklist && result.plan.verificationChecklist.length > 0)) && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 border-t border-[#E2E5EA] pt-3">
+                {result.plan.edgeCases && result.plan.edgeCases.length > 0 && (
+                  <div>
+                    <div className="font-semibold text-[#111827] mb-1">Güvenlik &amp; Sınır Durumlar</div>
+                    <ul className="list-disc pl-4 space-y-0.5 text-[#4B5563]">
+                      {result.plan.edgeCases.map((item, idx) => (
+                        <li key={idx}>{item}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {result.plan.verificationChecklist && result.plan.verificationChecklist.length > 0 && (
+                  <div>
+                    <div className="font-semibold text-[#111827] mb-1">Doğrulama Ölçütleri</div>
+                    <ul className="list-disc pl-4 space-y-0.5 text-[#4B5563]">
+                      {result.plan.verificationChecklist.map((item, idx) => (
+                        <li key={idx}>{item}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
 
             {(result.plan.extractedEntities.length > 0 ||
               result.plan.extractedNumbers.length > 0 ||

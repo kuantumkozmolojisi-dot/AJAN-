@@ -1,5 +1,4 @@
 import 'dotenv/config';
-import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,27 +7,24 @@ import {
   AnalyzeRequestSchema,
   AskAgentRequestSchema,
   BuildRequestSchema,
-  BuilderModelOutputSchema,
   ExecuteRequestSchema,
   TerminalExecRequestSchema,
   TerminalSessionSyncSchema,
   TerminalUploadRequestSchema,
   TerminalWriteFileSchema,
-  type BuildResult,
   type BuildStreamEvent,
   type StreamEvent,
 } from './shared/contracts.ts';
 import { runA1StaticDiscovery } from './server/astAnalyzer.ts';
 import {
   GeminiServiceError,
-  callGeminiStructured,
   callGeminiText,
   getGeminiModelName,
   isGeminiConfigured,
 } from './server/geminiClient.ts';
-import { buildCodeLocally } from './server/localBuilder.ts';
 import { answerQuestionLocally, runLocalA2RootCause } from './server/localEngine.ts';
 import { runLevel2Pipeline } from './server/orchestrator.ts';
+import { runUniversalStreamingBuild } from './server/universalBuilder.ts';
 import { SlidingWindowRateLimiter } from './server/rateLimit.ts';
 import {
   executeInIsolatedSandbox,
@@ -310,20 +306,6 @@ app.post(
   }
 );
 
-const BUILDER_JSON_SCHEMA = {
-  type: 'object',
-  properties: {
-    code: { type: 'string' },
-    language: { type: 'string', enum: ['HTML', 'JavaScript', 'TypeScript', 'Python', 'SQL'] },
-    filename: { type: 'string' },
-    summary: { type: 'string' },
-    featuresImplemented: { type: 'array', items: { type: 'string' } },
-    steps: { type: 'array', items: { type: 'string' } },
-    usageHint: { type: 'string' },
-  },
-  required: ['code', 'language', 'filename', 'summary'],
-};
-
 app.post(
   '/api/build',
   (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
@@ -336,142 +318,14 @@ app.post(
       return;
     }
 
-    const start = Date.now();
-    const buildId = `bld-${crypto.randomUUID().slice(0, 8)}`;
-    const createdAt = new Date().toISOString();
-    const requestedMode = parsed.data.engineMode;
-    const useLocal = requestedMode === 'local' || !isGeminiConfigured();
-    let fallbackNotice: string | null =
-      requestedMode === 'hybrid' && !isGeminiConfigured()
-        ? 'GEMINI_API_KEY tanımlı olmadığı için Hibrit yerine gelişmiş Yerel İnşa Motoru (API gerekmez) çalıştırıldı.'
-        : null;
-
     try {
-      let code: string;
-      let language: BuildResult['language'];
-      let filename: string;
-      let plan: BuildResult['plan'];
-      let usageHint = '';
-      let limitations: string[] = [];
-      let engineUsed: 'local' | 'hybrid' = 'local';
-
-      if (useLocal) {
-        const built = buildCodeLocally({
-          prompt: parsed.data.prompt,
-          targetLanguage: parsed.data.targetLanguage,
-          existingCode: parsed.data.existingCode,
-          existingLanguage: parsed.data.existingLanguage,
-        });
-        code = built.code;
-        language = built.language;
-        filename = built.filename;
-        plan = built.plan;
-        usageHint = built.usageHint;
-        limitations = built.limitations;
-        engineUsed = 'local';
-      } else {
-        try {
-          const parts = [
-            `Kullanıcı isteği: ${parsed.data.prompt.trim()}`,
-            `İstenen dil: ${parsed.data.targetLanguage}`,
-          ];
-          if (parsed.data.existingCode) {
-            parts.push('', `Mevcut kod (${parsed.data.existingLanguage || 'auto'}):\n\`\`\`\n${parsed.data.existingCode}\n\`\`\``);
-          }
-          const ai = await callGeminiStructured({
-            systemInstruction: `Sen kıdemli bir tam yığın yazılım mimarısın. Kullanıcının Türkçe/İngilizce sözlü veya yazılı tarifini doğrudan çalışan, görsel olarak özenli, güvenli ve eksiksiz koda dönüştür.
-
-Kurallar:
-- İstenen dil "auto" ise ve kullanıcı açıkça Python/TS/JS/SQL veya backend/CLI modül belirtmediyse mutlaka tek dosyalık tam etkileşimli HTML5 + CSS + JS web uygulaması ("HTML") üret ki kullanıcı sonucu anında Canlı Önizleme'de görebilsin ve kullanabilsin.
-- HTML uygulamaları tek dosya olsun; harici CDN, font linki veya ağ çağrısı kullanma; inline <style>, SVG/Canvas ve DOM API'leri kullan; XSS için innerHTML yerine textContent/createElement kullan; eval/new Function ve boş catch bloğu yazma.
-- JavaScript/TypeScript/Python çıktılarında dosyanın sonunda örnek girdilerle çalışan kısa bir demo çıktısı (console.log/print) bulundur ki canlı çalıştırmada sonuç hemen görünsün; sözdizimi ve tip hatası bırakma.
-- SQL'de CREATE TABLE, parametreli sorgu örneği ve doğru GROUP BY kullan.
-- Mevcut kod verildiyse onu koruyarak yalnızca istenen değişikliği uygula.
-- Tüm açıklama alanlarını Türkçe yaz.`,
-            input: parts.join('\n'),
-            responseJsonSchema: BUILDER_JSON_SCHEMA,
-            zodSchema: BuilderModelOutputSchema,
-            store: parsed.data.storeData,
-            thinkingLevel: 'low',
-          });
-          code = ai.data.code;
-          language = ai.data.language;
-          filename = ai.data.filename;
-          usageHint = ai.data.usageHint;
-          engineUsed = 'hybrid';
-          plan = {
-            archetype: 'hybrid-custom',
-            title: filename,
-            detectedLanguage: language,
-            isModification: Boolean(parsed.data.existingCode),
-            extractedFeatures: ai.data.featuresImplemented,
-            extractedEntities: [],
-            extractedNumbers: [],
-            steps: ai.data.steps,
-            summary: ai.data.summary,
-          };
-        } catch (aiErr) {
-          const built = buildCodeLocally({
-            prompt: parsed.data.prompt,
-            targetLanguage: parsed.data.targetLanguage,
-            existingCode: parsed.data.existingCode,
-            existingLanguage: parsed.data.existingLanguage,
-          });
-          code = built.code;
-          language = built.language;
-          filename = built.filename;
-          plan = built.plan;
-          usageHint = built.usageHint;
-          limitations = built.limitations;
-          engineUsed = 'local';
-          fallbackNotice = `Gemini API yanıtı alınamadığı için (${aiErr instanceof Error ? aiErr.message : 'hata'}) gelişmiş Yerel İnşa Motoruna otomatik geçildi.`;
-        }
-      }
-
-      // Üretilen kodu gerçek Seviye 2 A1–A7 orkestratörüyle doğrula ve gerekirse A3/A6 ile otomatik iyileştir!
-      let verificationReport: BuildResult['verificationReport'] = null;
-      if (parsed.data.verifyWithPipeline) {
-        verificationReport = await runLevel2Pipeline({
-          code,
-          languageHint: language,
-          focus: 'all',
-          engineMode: engineUsed === 'hybrid' ? 'hybrid' : 'local',
-          storeData: engineUsed === 'hybrid' ? parsed.data.storeData : false,
-        });
-        if (
-          verificationReport.fixedCode &&
-          verificationReport.fixedCode !== code &&
-          verificationReport.auditorReview?.approved &&
-          !verificationReport.metrics.hasSyntaxError
-        ) {
-          code = verificationReport.fixedCode;
-          plan.steps = [
-            ...plan.steps,
-            `[Orkestratör A3/A6] ${verificationReport.patchChanges.length} iyileştirme otomatik uygulanıp doğrulandı.`,
-          ];
-        } else {
-          plan.steps = [
-            ...plan.steps,
-            `[Orkestratör A1–A7] ${verificationReport.verdict} (${verificationReport.findings.length} bulgu, güven: ${verificationReport.finalConfidence}).`,
-          ];
-        }
-      }
-
-      const result: BuildResult = {
-        buildId,
-        createdAt,
-        durationMs: Date.now() - start,
-        engineUsed,
-        fallbackNotice,
-        filename,
-        language,
-        code,
-        previewable: language === 'HTML',
-        plan,
-        usageHint,
-        limitations: fallbackNotice ? [...limitations, fallbackNotice] : limitations,
-        verificationReport,
-      };
+      const result = await runUniversalStreamingBuild({
+        request: parsed.data,
+        emit: () => {
+          // Senkron /api/build çağrısı yalnızca son BuildResult nesnesini döndürür
+        },
+        shouldAbort: () => false,
+      });
       res.json(result);
     } catch (err) {
       const status = err instanceof GeminiServiceError ? err.status : 500;
@@ -511,240 +365,25 @@ app.post(
       res.write(`data: ${JSON.stringify(event)}\n\n`);
     };
 
-    const start = Date.now();
-    const buildId = `bld-${crypto.randomUUID().slice(0, 8)}`;
-    const createdAt = new Date().toISOString();
-    const requestedMode = parsed.data.engineMode;
-    const useLocal = requestedMode === 'local' || !isGeminiConfigured();
-    let fallbackNotice: string | null =
-      requestedMode === 'hybrid' && !isGeminiConfigured()
-        ? 'GEMINI_API_KEY tanımlı olmadığı için Hibrit yerine gelişmiş Yerel İnşa Motoru (API gerekmez) çalıştırıldı.'
-        : null;
-
-    emit({
-      type: 'build_started',
-      buildId,
-      engineUsed: useLocal ? 'local' : 'hybrid',
-      createdAt,
-    });
-    emit({
-      type: 'build_stage',
-      stage: 'intent',
-      label: 'Niyet ve mimari analiz ediliyor',
-      detail: useLocal ? 'Yerel inşa motoru isteği çözümlüyor.' : 'Hibrit Gemini mimarı plan hazırlıyor.',
-    });
-
     try {
-      let code: string;
-      let language: BuildResult['language'];
-      let filename: string;
-      let plan: BuildResult['plan'];
-      let usageHint = '';
-      let limitations: string[] = [];
-      let engineUsed: 'local' | 'hybrid' = 'local';
-
-      if (useLocal) {
-        const built = buildCodeLocally({
-          prompt: parsed.data.prompt,
-          targetLanguage: parsed.data.targetLanguage,
-          existingCode: parsed.data.existingCode,
-          existingLanguage: parsed.data.existingLanguage,
-        });
-        code = built.code;
-        language = built.language;
-        filename = built.filename;
-        plan = built.plan;
-        usageHint = built.usageHint;
-        limitations = built.limitations;
-        engineUsed = 'local';
-      } else {
-        try {
-          const parts = [
-            `Kullanıcı isteği: ${parsed.data.prompt.trim()}`,
-            `İstenen dil: ${parsed.data.targetLanguage}`,
-          ];
-          if (parsed.data.existingCode) {
-            parts.push('', `Mevcut kod (${parsed.data.existingLanguage || 'auto'}):\n\`\`\`\n${parsed.data.existingCode}\n\`\`\``);
-          }
-          const ai = await callGeminiStructured({
-            systemInstruction: `Sen kıdemli bir tam yığın yazılım mimarısın. Kullanıcının Türkçe/İngilizce sözlü veya yazılı tarifini doğrudan çalışan, görsel olarak özenli, güvenli ve eksiksiz koda dönüştür.
-
-Kurallar:
-- İstenen dil "auto" ise ve kullanıcı açıkça Python/TS/JS/SQL veya backend/CLI modül belirtmediyse mutlaka tek dosyalık tam etkileşimli HTML5 + CSS + JS web uygulaması ("HTML") üret ki kullanıcı sonucu anında Canlı Önizleme'de görebilsin ve kullanabilsin.
-- HTML uygulamaları tek dosya olsun; harici CDN, font linki veya ağ çağrısı kullanma; inline <style>, SVG/Canvas ve DOM API'leri kullan; XSS için innerHTML yerine textContent/createElement kullan; eval/new Function ve boş catch bloğu yazma.
-- JavaScript/TypeScript/Python çıktılarında dosyanın sonunda örnek girdilerle çalışan kısa bir demo çıktısı (console.log/print) bulundur ki canlı çalıştırmada sonuç hemen görünsün; sözdizimi ve tip hatası bırakma.
-- SQL'de CREATE TABLE, parametreli sorgu örneği ve doğru GROUP BY kullan.
-- Mevcut kod verildiyse onu koruyarak yalnızca istenen değişikliği uygula.
-- Tüm açıklama alanlarını Türkçe yaz.`,
-            input: parts.join('\n'),
-            responseJsonSchema: BUILDER_JSON_SCHEMA,
-            zodSchema: BuilderModelOutputSchema,
-            store: parsed.data.storeData,
-            thinkingLevel: 'low',
-          });
-          code = ai.data.code;
-          language = ai.data.language;
-          filename = ai.data.filename;
-          usageHint = ai.data.usageHint;
-          engineUsed = 'hybrid';
-          plan = {
-            archetype: 'hybrid-custom',
-            title: filename,
-            detectedLanguage: language,
-            isModification: Boolean(parsed.data.existingCode),
-            extractedFeatures: ai.data.featuresImplemented,
-            extractedEntities: [],
-            extractedNumbers: [],
-            steps: ai.data.steps,
-            summary: ai.data.summary,
-          };
-          limitations = [
-            `Hibrit mod (${ai.model}): kod üretimi Gemini ile yapıldı, doğrulama gerçek A1–A7 hattında yürütülür.`,
-          ];
-        } catch (aiErr) {
-          const built = buildCodeLocally({
-            prompt: parsed.data.prompt,
-            targetLanguage: parsed.data.targetLanguage,
-            existingCode: parsed.data.existingCode,
-            existingLanguage: parsed.data.existingLanguage,
-          });
-          code = built.code;
-          language = built.language;
-          filename = built.filename;
-          plan = built.plan;
-          usageHint = built.usageHint;
-          limitations = built.limitations;
-          engineUsed = 'local';
-          fallbackNotice = `Gemini API yanıtı alınamadığı için (${aiErr instanceof Error ? aiErr.message : 'hata'}) gelişmiş Yerel İnşa Motoruna otomatik geçildi.`;
-        }
-      }
-
-      emit({
-        type: 'build_stage',
-        stage: 'design',
-        label: 'Mimari plan hazır',
-        detail: `${filename} (${language}) için yapı oluşturuldu.`,
-      });
-      emit({
-        type: 'plan_ready',
-        plan,
-        language,
-        filename,
-        previewable: language === 'HTML',
+      const result = await runUniversalStreamingBuild({
+        request: parsed.data,
+        emit,
+        shouldAbort: () => closed,
       });
 
-      emit({
-        type: 'build_stage',
-        stage: 'coding',
-        label: 'Kod canlı yazılıyor',
-        detail: `${code.split('\n').length} satır kod anlık olarak aktarılıyor.`,
-      });
-
-      const targetChunks = Math.min(24, Math.max(8, Math.ceil(code.length / 420)));
-      const approxSize = Math.max(120, Math.ceil(code.length / targetChunks));
-      let cursor = 0;
-      while (cursor < code.length && !closed) {
-        let nextEnd = Math.min(code.length, cursor + approxSize);
-        if (nextEnd < code.length) {
-          const nlIdx = code.indexOf('\n', nextEnd);
-          if (nlIdx !== -1 && nlIdx - nextEnd < 180) {
-            nextEnd = nlIdx + 1;
-          }
-        }
-        const chunk = code.slice(cursor, nextEnd);
-        cursor = nextEnd;
-        const progress = Math.min(100, Math.round((cursor / Math.max(1, code.length)) * 100));
-        emit({
-          type: 'code_chunk',
-          chunk,
-          totalChars: cursor,
-          progress,
-        });
-        await new Promise<void>((resolve) => setTimeout(resolve, 14));
-      }
-
-      emit({
-        type: 'code_ready',
-        code,
-        language,
-        filename,
-        previewable: language === 'HTML',
-      });
-
-      let verificationReport: BuildResult['verificationReport'] = null;
-      if (parsed.data.verifyWithPipeline && !closed) {
+      if (!closed) {
         emit({
           type: 'build_stage',
-          stage: 'verify',
-          label: 'A1–A7 ajanları kodu doğruluyor',
-          detail: 'Canlı önizleme hazır; statik analiz, sandbox ve bağımsız denetim çalışıyor.',
+          stage: 'complete',
+          label: 'İnşa ve doğrulama tamamlandı',
+          detail: `${result.filename} canlı önizlemede hazır.`,
         });
-
-        verificationReport = await runLevel2Pipeline({
-          code,
-          languageHint: language,
-          focus: 'all',
-          engineMode: engineUsed === 'hybrid' ? 'hybrid' : 'local',
-          storeData: engineUsed === 'hybrid' ? parsed.data.storeData : false,
-          onEvent: (ev) => {
-            if (ev.type === 'agent_status') {
-              emit({
-                type: 'agent_status',
-                agentId: ev.agentId,
-                attempt: ev.attempt,
-                status: ev.status,
-                summary: ev.summary,
-                durationMs: ev.durationMs,
-              });
-            }
-          },
+        emit({
+          type: 'build_complete',
+          result,
         });
-
-        if (
-          verificationReport.fixedCode &&
-          verificationReport.fixedCode !== code &&
-          verificationReport.auditorReview?.approved &&
-          !verificationReport.metrics.hasSyntaxError
-        ) {
-          code = verificationReport.fixedCode;
-          plan.steps = [
-            ...plan.steps,
-            `[Orkestratör A3/A6] ${verificationReport.patchChanges.length} iyileştirme otomatik uygulanıp doğrulandı.`,
-          ];
-        } else {
-          plan.steps = [
-            ...plan.steps,
-            `[Orkestratör A1–A7] ${verificationReport.verdict} (${verificationReport.findings.length} bulgu, güven: ${verificationReport.finalConfidence}).`,
-          ];
-        }
       }
-
-      const result: BuildResult = {
-        buildId,
-        createdAt,
-        durationMs: Date.now() - start,
-        engineUsed,
-        fallbackNotice,
-        filename,
-        language,
-        code,
-        previewable: language === 'HTML',
-        plan,
-        usageHint,
-        limitations: fallbackNotice ? [...limitations, fallbackNotice] : limitations,
-        verificationReport,
-      };
-
-      emit({
-        type: 'build_stage',
-        stage: 'complete',
-        label: 'İnşa ve doğrulama tamamlandı',
-        detail: `${filename} canlı önizlemede hazır.`,
-      });
-      emit({
-        type: 'build_complete',
-        result,
-      });
       res.end();
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Kod inşa edilirken beklenmeyen hata oluştu.';

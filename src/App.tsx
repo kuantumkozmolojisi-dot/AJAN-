@@ -134,8 +134,12 @@ export default function App() {
         ) => {
           if (data?.ok) {
             setBackendAvailable(true);
-            setDeepAvailable(Boolean(data.deepAnalysisAvailable));
+            const hasDeep = Boolean(data.deepAnalysisAvailable);
+            setDeepAvailable(hasDeep);
             setHealthModel(data.model || '');
+            if (hasDeep) {
+              setEngineMode('hybrid');
+            }
           } else {
             setBackendAvailable(false);
             setDeepAvailable(false);
@@ -626,6 +630,7 @@ export default function App() {
             backendAvailable={backendAvailable}
             deepAvailable={backendAvailable && deepAvailable}
             defaultEngineMode={engineMode}
+            modelName={healthModel}
             onSyncReport={(builtReport, builtCode, builtLang) => {
               applySyncedReport(builtReport, builtCode, builtLang);
             }}

@@ -348,8 +348,25 @@ export const BuildPlanSchema = z.object({
   extractedNumbers: z.array(z.string()).default([]),
   steps: z.array(z.string()).default([]),
   summary: z.string(),
+  architecture: z.string().optional(),
+  edgeCases: z.array(z.string()).optional(),
+  verificationChecklist: z.array(z.string()).optional(),
 });
 export type BuildPlan = z.infer<typeof BuildPlanSchema>;
+
+export const ArchitectPlanOutputSchema = z.object({
+  title: z.string().min(1),
+  language: z.enum(['HTML', 'JavaScript', 'TypeScript', 'Python', 'SQL']),
+  filename: z.string().min(1),
+  summary: z.string().min(1),
+  architecture: z.string().min(1),
+  features: z.array(z.string()).default([]),
+  edgeCases: z.array(z.string()).default([]),
+  steps: z.array(z.string()).default([]),
+  verificationChecklist: z.array(z.string()).default([]),
+  usageHint: z.string().default(''),
+});
+export type ArchitectPlanOutput = z.infer<typeof ArchitectPlanOutputSchema>;
 
 export const BuilderModelOutputSchema = z.object({
   code: z.string().min(1),
@@ -382,6 +399,7 @@ export type BuildStreamEvent =
       type: 'build_started';
       buildId: string;
       engineUsed: 'local' | 'hybrid';
+      modelName?: string;
       createdAt: string;
     }
   | {
@@ -389,6 +407,12 @@ export type BuildStreamEvent =
       stage: 'intent' | 'design' | 'coding' | 'verify' | 'complete';
       label: string;
       detail: string;
+    }
+  | {
+      type: 'agent_thought';
+      agentLabel: string;
+      phase: 'architect' | 'coder' | 'repair';
+      text: string;
     }
   | {
       type: 'plan_ready';
@@ -408,6 +432,14 @@ export type BuildStreamEvent =
       code: string;
       language: BuildResult['language'];
       filename: string;
+      previewable: boolean;
+    }
+  | {
+      type: 'code_repaired';
+      code: string;
+      language: BuildResult['language'];
+      filename: string;
+      reason: string;
       previewable: boolean;
     }
   | {
