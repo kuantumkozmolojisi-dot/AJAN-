@@ -74,14 +74,14 @@ export async function verifyFirebaseBearerToken(
   try {
     const decoded = await getAuth(adminApp).verifyIdToken(token);
     if (!decoded.uid) return null;
-    // E-posta kimliği varsa doğrulanmış olmasını zorunlu kıl (spoofing önlemi)
-    if (decoded.email && decoded.email_verified === false) {
+    // Firestore güvenlik kurallarıyla tam uyum: doğrulanmış e-posta (email_verified === true) zorunludur
+    if (decoded.email_verified !== true) {
       return null;
     }
     return {
       uid: decoded.uid,
       email: decoded.email ?? null,
-      emailVerified: Boolean(decoded.email_verified),
+      emailVerified: true,
       name: typeof decoded.name === 'string' ? decoded.name : null,
     };
   } catch {

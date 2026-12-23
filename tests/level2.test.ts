@@ -26,7 +26,12 @@ import {
   WorkspaceOwnershipError,
 } from '../server/shellWorkspace.ts';
 import { resetWorkspaceDbForTests } from '../server/workspaceDb.ts';
-import { AnalyzeRequestSchema, BuildRequestSchema, ExecuteRequestSchema } from '../shared/contracts.ts';
+import {
+  AnalyzeRequestSchema,
+  BuildRequestSchema,
+  ExecuteRequestSchema,
+  planCloudFileSync,
+} from '../shared/contracts.ts';
 
 resetWorkspaceDbForTests(':memory:');
 
@@ -1166,6 +1171,9 @@ test('39. Terminal API kimlik doğrulaması (401) ve oturum sahipliği (403) ba�
     if (authHeader === 'Bearer token-bob') {
       return { uid: 'uid-bob', email: 'bob@example.com', emailVerified: true, name: 'Bob' };
     }
+    if (authHeader === 'Bearer token-unverified') {
+      return { uid: 'uid-unverified', email: 'unverified@example.com', emailVerified: false, name: 'Unverified' };
+    }
     return null;
   };
 
@@ -1188,6 +1196,22 @@ test('39. Terminal API kimlik doğrulaması (401) ve oturum sahipliği (403) ba�
 
     const unauthList = await fetch(`${baseUrl}/api/terminal/sessions`);
     assert.equal(unauthList.status, 401);
+
+    // E-posta doğrulaması olmayan kullanıcı Firestore kurallarıyla paralel olarak 401 almalı
+    const unverifiedSession = await fetch(`${baseUrl}/api/terminal/session`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-unverified',
+      },
+      body: JSON.stringify({ sessionId: 'ws-unverified-1' }),
+    });
+    assert.equal(unverifiedSession.status, 401);
+
+    const unverifiedList = await fetch(`${baseUrl}/api/terminal/sessions`, {
+      headers: { Authorization: 'Bearer token-unverified' },
+    });
+    assert.equal(unverifiedList.status, 401);
 
     // Alice kendi oturumunu oluşturup özel dosya yazar
     const aliceCreate = await fetch(`${baseUrl}/api/terminal/session`, {
@@ -1322,3 +1346,152 @@ test('40. SQLite kalıcılığı sunucu yeniden başlatma simülasyonunda dosyal
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test('41. Bulut dosya silme senkronizasyon planlayıcısı (planCloudFileSync) ve restoreFromCloud diriltme koruması', () => {
+  // Kısmi silme ve güncelleme/ekleme planı
+  const partialPlan = planCloudFileSync(
+    [
+      { docId: 'doc_a', content: 'v1', language: 'JavaScript' },
+      { docId: 'doc_b', content: 'old', language: 'JavaScript' },
+      { docId: 'doc_deleted', content: 'legacy', language: 'JavaScript' },
+    ],
+    [
+      { docId: 'doc_a', path: 'projeler/a.js', content: 'v1', language: 'JavaScript' },
+      { docId: 'doc_b', path: 'projeler/b.js', content: 'new', language: 'JavaScript' },
+      { docId: 'doc_c', path: 'projeler/c.js', content: 'fresh', language: 'JavaScript' },
+    ]
+  );
+
+  assert.equal(partialPlan.creates.length, 1);
+  assert.equal(partialPlan.creates[0].path, 'projeler/c.js');
+  assert.equal(partialPlan.updates.length, 1);
+  assert.equal(partialPlan.updates[0].docId, 'doc_b');
+  assert.deepEqual(partialPlan.deleteDocIds, ['doc_deleted']);
+
+  // Tüm dosyalar silindiğinde ([] desired) buluttaki tüm dokümanlar silinmek üzere planlanmalı
+  const emptyPlan = planCloudFileSync(
+    [
+      { docId: 'doc_a', content: 'v1', language: 'JavaScript' },
+      { docId: 'doc_b', content: 'v2', language: 'JavaScript' },
+    ],
+    []
+  );
+  assert.equal(emptyPlan.creates.length, 0);
+  assert.equal(emptyPlan.updates.length, 0);
+  assert.deepEqual(emptyPlan.deleteDocIds, ['doc_a', 'doc_b']);
+
+  // Yeni sunucu konteynerinde restoreFromCloud: true ile silinmiş starter dosyalar geri gelmemeli
+  clearInMemorySessionsForTest();
+  resetWorkspaceDbForTests(':memory:');
+
+  const restoredEmpty = getOrCreateWorkspaceSession({
+    sessionId: 'ws-cloud-empty-1',
+    ownerId: 'uid-cloud-owner',
+    restoreFromCloud: true,
+    restoreFiles: [],
+  });
+  assert.equal(restoredEmpty.files.size, 0);
+  assert.equal(restoredEmpty.files.has('ornekler/sepet_hatali.js'), false);
+
+  const restoredSubset = getOrCreateWorkspaceSession({
+    sessionId: 'ws-cloud-subset-1',
+    ownerId: 'uid-cloud-owner',
+    restoreFromCloud: true,
+    restoreFiles: [
+      {
+        path: 'projeler/ozel.js',
+        content: 'console.log(42);\n',
+        language: 'JavaScript',
+        updatedAt: new Date().toISOString(),
+      },
+    ],
+  });
+  assert.equal(restoredSubset.files.size, 1);
+  assert.ok(restoredSubset.files.has('projeler/ozel.js'));
+  assert.equal(restoredSubset.files.has('ornekler/sepet_hatali.js'), false);
+});
+
+test('42. Evrensel istemden kod üretimi (HTML/JS/TS/Python) + API /api/build A1-A7 ajan izi ve Hibrit yedekleme', async () => {
+  // Herhangi bir özgün alan takip isteği HTML CRUD + script ile üretilmeli ve A1'den temiz geçmeli
+  const htmlTracker = buildCodeLocally({ prompt: 'Akvaryum su kalitesi ve pH dengeleme takip aracı yap' });
+  assert.equal(htmlTracker.language, 'HTML');
+  assert.ok(htmlTracker.code.toLowerCase().includes('<!doctype html>') && htmlTracker.code.includes('<script>'));
+  const htmlTrackerA1 = await runA1StaticDiscovery(htmlTracker.code, 'HTML');
+  assert.equal(htmlTrackerA1.metrics.hasSyntaxError, false);
+  assert.equal(htmlTrackerA1.findings.length, 0);
+
+  // Özgün simülatör/hesaplayıcı isteği evrensel stüdyo + <svg> grafik + localStorage ile üretilmeli
+  const htmlSim = buildCodeLocally({ prompt: 'Akvaryum pH ve tuzluluk denge simülatörü aracı yap' });
+  assert.equal(htmlSim.language, 'HTML');
+  assert.ok(htmlSim.code.toLowerCase().includes('<!doctype html>') && htmlSim.code.includes('<svg'));
+  const htmlSimA1 = await runA1StaticDiscovery(htmlSim.code, 'HTML');
+  assert.equal(htmlSimA1.metrics.hasSyntaxError, false);
+  assert.equal(htmlSimA1.findings.length, 0);
+
+  // Özgün Python isteği AST + sandbox kontrolünden geçmeli
+  const pyRes = buildCodeLocally({ prompt: 'Python ile sera nem sensörü kalibrasyon ve ortalama analiz aracı yaz' });
+  assert.equal(pyRes.language, 'Python');
+  const pyA1 = await runA1StaticDiscovery(pyRes.code, 'Python');
+  assert.equal(pyA1.metrics.hasSyntaxError, false);
+  const pyExec = await executeInIsolatedSandbox({ language: 'Python', code: pyRes.code });
+  assert.equal(pyExec.exitCode, 0, pyExec.stderr);
+
+  // Özgün TypeScript isteği tsc --noEmit ve sandbox execution kontrolünden geçmeli
+  const tsRes = buildCodeLocally({ prompt: 'TypeScript ile lojistik kargo rota maliyet hesaplayıcı yaz' });
+  assert.equal(tsRes.language, 'TypeScript');
+  const tsA1 = await runA1StaticDiscovery(tsRes.code, 'TypeScript');
+  assert.equal(tsA1.metrics.hasSyntaxError, false);
+  assert.equal(tsA1.metrics.hasTypeError, false);
+  const tsExec = await executeInIsolatedSandbox({ language: 'TypeScript', code: tsRes.code });
+  assert.equal(tsExec.exitCode, 0, tsExec.stderr);
+
+  // HTTP /api/build uç noktası A1-A7 ajan izini dönmeli ve API anahtarı yokken Hibrit seçilse bile yerel motora düşmeli
+  const prevApiKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const buildHttp = await fetch(`${baseUrl}/api/build`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: 'JavaScript ile elektrikli araç şarj maliyeti ve menzil hesaplayıcı yaz',
+        engineMode: 'hybrid',
+      }),
+    });
+    assert.equal(buildHttp.status, 200);
+    const buildJson = (await buildHttp.json()) as {
+      language: string;
+      engineUsed: string;
+      fallbackNotice?: string | null;
+      verificationReport?: {
+        verdict: string;
+        trace: Array<{ agentId: string; status: string }>;
+      };
+    };
+
+    assert.equal(buildJson.language, 'JavaScript');
+    assert.equal(buildJson.engineUsed, 'local');
+    assert.ok(buildJson.fallbackNotice && buildJson.fallbackNotice.length > 0);
+    assert.ok(buildJson.verificationReport);
+    assert.equal(buildJson.verificationReport.verdict, 'verified_clean');
+    const traceIds = buildJson.verificationReport.trace.map((t) => t.agentId);
+    for (const id of ['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7']) {
+      assert.ok(traceIds.includes(id), `Eksik ajan izi: ${id}`);
+    }
+  } finally {
+    if (prevApiKey !== undefined) {
+      process.env.GEMINI_API_KEY = prevApiKey;
+    } else {
+      delete process.env.GEMINI_API_KEY;
+    }
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+

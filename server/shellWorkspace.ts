@@ -414,6 +414,7 @@ export function getOrCreateWorkspaceSession(params: {
   activeEditorCode?: string;
   activeEditorLanguage?: string;
   restoreFiles?: WorkspaceFile[];
+  restoreFromCloud?: boolean;
 }): WorkspaceSession {
   if (!params.ownerId || !params.ownerId.trim()) {
     throw new WorkspaceOwnershipError('Oturum için doğrulanmış kullanıcı kimliği gereklidir.');
@@ -463,6 +464,7 @@ export function getOrCreateWorkspaceSession(params: {
       sessions.set(id, session);
     } else {
       const now = new Date().toISOString();
+      const hasCloudSnapshot = Boolean(params.restoreFromCloud);
       const seeded = seedStarterFiles();
       const fsRoot = path.join(os.tmpdir(), `ajan-ws-${id}`);
       removeSessionDiskDir(fsRoot);
@@ -472,8 +474,8 @@ export function getOrCreateWorkspaceSession(params: {
         ownerId,
         fsRoot,
         cwd: '/',
-        dirs: seeded.dirs,
-        files: seeded.files,
+        dirs: hasCloudSnapshot ? new Set<string>(['/', '/ornekler', '/projeler', '/yuklenenler']) : seeded.dirs,
+        files: hasCloudSnapshot ? new Map<string, WorkspaceFile>() : seeded.files,
         history: [],
         lastAccess: Date.now(),
       };
@@ -1367,15 +1369,6 @@ export async function executeTerminalCommand(params: {
         } else if (a !== '--hybrid') {
           promptParts.push(a);
         }
-      }
-
-      if (targetLanguage === 'auto' && outPathArg) {
-        const ext = path.posix.extname(outPathArg).toLowerCase();
-        if (ext === '.html' || ext === '.htm') targetLanguage = 'HTML';
-        else if (ext === '.js' || ext === '.mjs') targetLanguage = 'JavaScript';
-        else if (ext === '.ts') targetLanguage = 'TypeScript';
-        else if (ext === '.py') targetLanguage = 'Python';
-        else if (ext === '.sql') targetLanguage = 'SQL';
       }
 
       if (targetLanguage === 'auto' && outPathArg) {

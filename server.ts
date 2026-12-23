@@ -112,6 +112,12 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
       });
       return;
     }
+    if (user.emailVerified !== true) {
+      res.status(401).json({
+        error: 'Terminal ve çalışma alanı API’leri için doğrulanmış e-posta hesabı (email_verified) gereklidir.',
+      });
+      return;
+    }
     req.authUser = user;
     next();
   };
@@ -332,7 +338,7 @@ app.post(
     const createdAt = new Date().toISOString();
     const requestedMode = parsed.data.engineMode;
     const useLocal = requestedMode === 'local' || !isGeminiConfigured();
-    const fallbackNotice =
+    let fallbackNotice: string | null =
       requestedMode === 'hybrid' && !isGeminiConfigured()
         ? 'GEMINI_API_KEY tanımlı olmadığı için Hibrit yerine gelişmiş Yerel İnşa Motoru (API gerekmez) çalıştırıldı.'
         : null;
@@ -361,43 +367,60 @@ app.post(
         limitations = built.limitations;
         engineUsed = 'local';
       } else {
-        const parts = [
-          `Kullanıcı isteği: ${parsed.data.prompt.trim()}`,
-          `İstenen dil: ${parsed.data.targetLanguage}`,
-        ];
-        if (parsed.data.existingCode) {
-          parts.push('', `Mevcut kod (${parsed.data.existingLanguage || 'auto'}):\n\`\`\`\n${parsed.data.existingCode}\n\`\`\``);
-        }
-        const ai = await callGeminiStructured({
-          systemInstruction: `Sen kıdemli bir tam yığın yazılım mimarısın. Kullanıcının Türkçe/İngilizce sözlü veya yazılı tarifini doğrudan çalışan, temiz, güvenli ve eksiksiz koda dönüştür.
+        try {
+          const parts = [
+            `Kullanıcı isteği: ${parsed.data.prompt.trim()}`,
+            `İstenen dil: ${parsed.data.targetLanguage}`,
+          ];
+          if (parsed.data.existingCode) {
+            parts.push('', `Mevcut kod (${parsed.data.existingLanguage || 'auto'}):\n\`\`\`\n${parsed.data.existingCode}\n\`\`\``);
+          }
+          const ai = await callGeminiStructured({
+            systemInstruction: `Sen kıdemli bir tam yığın yazılım mimarısın. Kullanıcının Türkçe/İngilizce sözlü veya yazılı tarifini doğrudan çalışan, temiz, güvenli ve eksiksiz koda dönüştür.
 
 Kurallar:
 - HTML uygulamaları tek dosya olsun; harici CDN veya ağ çağrısı kullanma; XSS için innerHTML yerine textContent kullan; eval/new Function kullanma.
 - JavaScript/TypeScript/Python/SQL çıktılarında sözdizimi ve tip hatası bırakma; SQL'de parametreli sorgu ve doğru GROUP BY kullan.
 - Mevcut kod verildiyse onu koruyarak yalnızca istenen değişikliği uygula.
 - Tüm açıklama alanlarını Türkçe yaz.`,
-          input: parts.join('\n'),
-          responseJsonSchema: BUILDER_JSON_SCHEMA,
-          zodSchema: BuilderModelOutputSchema,
-          store: parsed.data.storeData,
-          thinkingLevel: 'low',
-        });
-        code = ai.data.code;
-        language = ai.data.language;
-        filename = ai.data.filename;
-        usageHint = ai.data.usageHint;
-        engineUsed = 'hybrid';
-        plan = {
-          archetype: 'hybrid-custom',
-          title: filename,
-          detectedLanguage: language,
-          isModification: Boolean(parsed.data.existingCode),
-          extractedFeatures: ai.data.featuresImplemented,
-          extractedEntities: [],
-          extractedNumbers: [],
-          steps: ai.data.steps,
-          summary: ai.data.summary,
-        };
+            input: parts.join('\n'),
+            responseJsonSchema: BUILDER_JSON_SCHEMA,
+            zodSchema: BuilderModelOutputSchema,
+            store: parsed.data.storeData,
+            thinkingLevel: 'low',
+          });
+          code = ai.data.code;
+          language = ai.data.language;
+          filename = ai.data.filename;
+          usageHint = ai.data.usageHint;
+          engineUsed = 'hybrid';
+          plan = {
+            archetype: 'hybrid-custom',
+            title: filename,
+            detectedLanguage: language,
+            isModification: Boolean(parsed.data.existingCode),
+            extractedFeatures: ai.data.featuresImplemented,
+            extractedEntities: [],
+            extractedNumbers: [],
+            steps: ai.data.steps,
+            summary: ai.data.summary,
+          };
+        } catch (aiErr) {
+          const built = buildCodeLocally({
+            prompt: parsed.data.prompt,
+            targetLanguage: parsed.data.targetLanguage,
+            existingCode: parsed.data.existingCode,
+            existingLanguage: parsed.data.existingLanguage,
+          });
+          code = built.code;
+          language = built.language;
+          filename = built.filename;
+          plan = built.plan;
+          usageHint = built.usageHint;
+          limitations = built.limitations;
+          engineUsed = 'local';
+          fallbackNotice = `Gemini API yanıtı alınamadığı için (${aiErr instanceof Error ? aiErr.message : 'hata'}) gelişmiş Yerel İnşa Motoruna otomatik geçildi.`;
+        }
       }
 
       // Üretilen kodu gerçek Seviye 2 A1–A7 orkestratörüyle doğrula ve gerekirse A3/A6 ile otomatik iyileştir!
@@ -407,7 +430,8 @@ Kurallar:
           code,
           languageHint: language,
           focus: 'all',
-          engineMode: 'local',
+          engineMode: engineUsed === 'hybrid' ? 'hybrid' : 'local',
+          storeData: engineUsed === 'hybrid' ? parsed.data.storeData : false,
         });
         if (
           verificationReport.fixedCode &&
@@ -482,6 +506,7 @@ app.post(
         activeEditorCode: parsed.data.activeEditorCode,
         activeEditorLanguage: parsed.data.activeEditorLanguage,
         restoreFiles: parsed.data.restoreFiles,
+        restoreFromCloud: parsed.data.restoreFromCloud,
       });
       res.json({
         sessionId: session.id,

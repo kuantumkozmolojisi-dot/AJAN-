@@ -23,7 +23,12 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
-import type { WorkspaceFile } from '../shared/contracts';
+import {
+  planCloudFileSync,
+  type CloudDesiredFileRecord,
+  type CloudExistingFileRecord,
+  type WorkspaceFile,
+} from '../shared/contracts';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -225,6 +230,24 @@ export async function ensureCloudWorkspace(
   }
 }
 
+export async function loadCloudWorkspaceState(
+  uid: string,
+  workspaceId: string
+): Promise<{ exists: boolean; files: WorkspaceFile[] }> {
+  if (!uid || !workspaceId) return { exists: false, files: [] };
+  const wsPath = `users/${uid}/workspaces/${workspaceId}`;
+  try {
+    const wsSnap = await getDoc(doc(db, 'users', uid, 'workspaces', workspaceId));
+    const files = await loadCloudWorkspaceFiles(uid, workspaceId);
+    return {
+      exists: wsSnap.exists() || files.length > 0,
+      files,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, wsPath);
+  }
+}
+
 export async function loadCloudWorkspaceFiles(
   uid: string,
   workspaceId: string
@@ -263,7 +286,7 @@ export async function saveCloudWorkspaceFiles(
   cwd: string,
   files: WorkspaceFile[]
 ): Promise<void> {
-  if (!user.uid || !workspaceId || !user.emailVerified || files.length === 0) return;
+  if (!user.uid || !workspaceId || !user.emailVerified) return;
   await ensureCloudWorkspace(user, workspaceId, cwd);
 
   const colPath = `users/${user.uid}/workspaces/${workspaceId}/files`;
@@ -275,45 +298,70 @@ export async function saveCloudWorkspaceFiles(
       limit(150)
     );
     const existingSnap = await getDocs(q);
-    const existingById = new Map<string, { content: string; language: string }>();
-    existingSnap.docs.forEach((d) => {
+    const existingRecords: CloudExistingFileRecord[] = existingSnap.docs.map((d) => {
       const data = d.data() as { content: string; language: string };
-      existingById.set(d.id, { content: data.content, language: data.language });
+      return {
+        docId: d.id,
+        content: data.content,
+        language: data.language,
+      };
     });
 
     const capped = files.slice(0, 150);
-    const batch = writeBatch(db);
-    let ops = 0;
-
+    const desiredRecords: CloudDesiredFileRecord[] = [];
     for (const file of capped) {
       if (file.path.length > 200 || file.content.length > 262_144) continue;
       const docId = await pathToFileDocId(file.path);
-      const ref = doc(db, 'users', user.uid, 'workspaces', workspaceId, 'files', docId);
-      const prev = existingById.get(docId);
-
-      if (!prev) {
-        batch.set(ref, {
-          id: docId,
-          ownerId: user.uid,
-          workspaceId,
-          path: file.path,
-          content: file.content,
-          language: file.language.slice(0, 40) || 'JavaScript',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        ops++;
-      } else if (prev.content !== file.content || prev.language !== file.language) {
-        batch.update(ref, {
-          content: file.content,
-          language: file.language.slice(0, 40) || 'JavaScript',
-          updatedAt: serverTimestamp(),
-        });
-        ops++;
-      }
+      desiredRecords.push({
+        docId,
+        path: file.path,
+        content: file.content,
+        language: file.language.slice(0, 40) || 'JavaScript',
+      });
     }
 
-    if (ops > 0) {
+    const plan = planCloudFileSync(existingRecords, desiredRecords);
+    const allOps: Array<
+      | { kind: 'create'; item: CloudDesiredFileRecord }
+      | { kind: 'update'; item: CloudDesiredFileRecord }
+      | { kind: 'delete'; docId: string }
+    > = [
+      ...plan.creates.map((item) => ({ kind: 'create' as const, item })),
+      ...plan.updates.map((item) => ({ kind: 'update' as const, item })),
+      ...plan.deleteDocIds.map((docId) => ({ kind: 'delete' as const, docId })),
+    ];
+
+    if (allOps.length === 0) return;
+
+    const BATCH_LIMIT = 400;
+    for (let offset = 0; offset < allOps.length; offset += BATCH_LIMIT) {
+      const chunk = allOps.slice(offset, offset + BATCH_LIMIT);
+      const batch = writeBatch(db);
+      for (const op of chunk) {
+        if (op.kind === 'create') {
+          const ref = doc(db, 'users', user.uid, 'workspaces', workspaceId, 'files', op.item.docId);
+          batch.set(ref, {
+            id: op.item.docId,
+            ownerId: user.uid,
+            workspaceId,
+            path: op.item.path,
+            content: op.item.content,
+            language: op.item.language,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else if (op.kind === 'update') {
+          const ref = doc(db, 'users', user.uid, 'workspaces', workspaceId, 'files', op.item.docId);
+          batch.update(ref, {
+            content: op.item.content,
+            language: op.item.language,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          const ref = doc(db, 'users', user.uid, 'workspaces', workspaceId, 'files', op.docId);
+          batch.delete(ref);
+        }
+      }
       await batch.commit();
     }
   } catch (error) {

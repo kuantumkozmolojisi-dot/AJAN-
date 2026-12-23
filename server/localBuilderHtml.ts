@@ -2318,46 +2318,96 @@ export function buildUniversalInteractiveHtml(opts: HtmlBuildOptions & { rawProm
   const promptClean = (opts.rawPrompt || opts.title || 'Özel Araç').trim();
   const baseFields = opts.entities.length >= 2
     ? opts.entities.slice(0, 4)
-    : ['Ana Değer', 'Ağırlık / Katsayı', 'Hedef Sınır', 'Açıklama'];
+    : ['Senaryo / Kalem', 'Ana Değer', 'Katsayı / Oran', 'Hedef Sınır'];
 
-  const inputRows = baseFields.map((label, idx) => {
-    const isNum = idx < 3 && !/ad|isim|başlık|açıklama|not|kategori/i.test(label);
-    const defaultVal = idx === 0 ? '100' : idx === 1 ? '1.25' : idx === 2 ? '80' : 'Örnek Senaryo';
-    return `        <div>
-          <label class="meta" for="param_${idx}">${escapeHtml(label)}</label>
-          <input id="param_${idx}" type="${isNum ? 'number' : 'text'}" step="any" value="${defaultVal}" data-label="${escapeHtml(label)}" data-kind="${isNum ? 'number' : 'text'}" />
-        </div>`;
-  }).join('\n');
+  const inputSpecs = baseFields.map((label, idx) => {
+    const lower = label.toLocaleLowerCase('tr-TR');
+    const isTextLike = /ad|isim|başlık|baslik|açıklama|aciklama|not|kategori|senaryo|konu|kalem|durum|tip/i.test(lower);
+    const isNum = !isTextLike || idx === 1 || idx === 2;
+    const defaultVal = !isNum
+      ? 'Örnek Senaryo'
+      : idx === 0
+      ? '100'
+      : idx === 1
+      ? '120'
+      : idx === 2
+      ? '1.25'
+      : '100';
+    return { label, isNum, defaultVal, idx };
+  });
+
+  const inputRows = inputSpecs
+    .map(
+      (spec) => `        <div>
+          <label class="meta" for="param_${spec.idx}">${escapeHtml(spec.label)}</label>
+          <input id="param_${spec.idx}" type="${spec.isNum ? 'number' : 'text'}" step="any" value="${escapeHtml(spec.defaultVal)}" data-label="${escapeHtml(spec.label)}" data-kind="${spec.isNum ? 'number' : 'text'}" />
+        </div>`
+    )
+    .join('\n');
 
   const body = `    <div class="card">
       <h1>${escapeHtml(opts.title)}</h1>
-      <p class="sub">İsteğinize özel oluşturulan etkileşimli çalışma stüdyosu: ${escapeHtml(promptClean.slice(0, 140))}</p>
+      <p class="sub">İsteğiniz için üretilen tam etkileşimli çalışma alanı: ${escapeHtml(promptClean.slice(0, 150))}</p>
       <div class="grid" style="margin-bottom:12px">
 ${inputRows}
       </div>
       <div class="row">
-        <button id="runCalcBtn" type="button">Hesapla ve Kaydet</button>
-        <button id="sampleBtn" type="button" class="secondary">Örnek Senaryo</button>
+        <button id="runCalcBtn" type="button">Hesapla &amp; Kaydet</button>
+        <button id="sampleBtn" type="button" class="secondary">Örnek Senaryo Ekle</button>
+        <button id="exportCsvBtn" type="button" class="secondary">CSV İndir</button>
         <button id="exportJsonBtn" type="button" class="secondary">JSON İndir</button>
+        <button id="clearAllBtn" type="button" class="secondary">Temizle</button>
       </div>
       <div id="studioMsg" class="msg"></div>
       <div class="stats" style="margin-top:12px">
-        <div class="stat"><div class="stat-label">Hesaplanan Sonuç</div><div id="resScore" class="stat-val">0</div></div>
-        <div class="stat"><div class="stat-label">Durum Değerlendirmesi</div><div id="resStatus" class="stat-val" style="font-size:1rem">Hazır</div></div>
-        <div class="stat"><div class="stat-label">Kayıtlı Çalıştırma</div><div id="resCount" class="stat-val">0</div></div>
+        <div class="stat"><div class="stat-label">Son Sonuç</div><div id="resScore" class="stat-val">0</div></div>
+        <div class="stat"><div class="stat-label">Ortalama</div><div id="resAvg" class="stat-val">0</div></div>
+        <div class="stat"><div class="stat-label">Durum</div><div id="resStatus" class="stat-val" style="font-size:1rem">Hazır</div></div>
+        <div class="stat"><div class="stat-label">Kayıt Sayısı</div><div id="resCount" class="stat-val">0</div></div>
       </div>
     </div>
     <div class="card">
-      <strong>Çalıştırma Geçmişi & Senaryo Karşılaştırma</strong>
+      <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:10px">
+        <strong>Senaryo Karşılaştırma Grafiği</strong>
+        <input id="searchLogs" type="text" placeholder="Kayıtlarda ara..." style="max-width:220px" />
+      </div>
+      <svg id="chartSvg" viewBox="0 0 640 160" width="100%" height="160" role="img" aria-label="Senaryo karşılaştırma grafiği" style="display:block; background:rgba(148,163,184,0.08); border-radius:10px; margin-bottom:12px"></svg>
+      <strong>Çalıştırma &amp; Kayıt Geçmişi</strong>
       <ul id="runHistory" class="list"></ul>
     </div>`;
 
-  const script = `const FIELD_COUNT = ${baseFields.length};
-const runLogs = [];
+  const storageKey = 'ajan_universal_studio_v1';
+  const script = `const FIELD_COUNT = ${inputSpecs.length};
+const STORAGE_KEY = "${storageKey}";
+let runLogs = [];
+
+function loadSaved() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) runLogs = parsed.slice(0, 40);
+    }
+  } catch {
+    runLogs = [];
+  }
+}
+
+function persistLogs() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(runLogs.slice(0, 40)));
+  } catch (err) {
+    const msgEl = document.getElementById("studioMsg");
+    if (msgEl && !msgEl.textContent) {
+      msgEl.textContent = "Tarayıcı depolaması kullanılamadı: " + (err && err.message ? err.message : "geçici oturum modu");
+    }
+  }
+}
 
 function evaluateScenario(saveToHistory) {
   const inputs = [];
   const nums = [];
+  let titleText = "";
   for (let i = 0; i < FIELD_COUNT; i++) {
     const el = document.getElementById("param_" + i);
     const label = el.getAttribute("data-label") || ("Alan " + (i + 1));
@@ -2365,9 +2415,11 @@ function evaluateScenario(saveToHistory) {
     const val = el.value.trim();
     if (kind === "number") {
       const n = Number(val);
-      if (Number.isFinite(n)) nums.push(n);
-      inputs.push({ label, value: Number.isFinite(n) ? n : 0 });
+      const safe = Number.isFinite(n) ? n : 0;
+      nums.push(safe);
+      inputs.push({ label, value: safe });
     } else {
+      if (!titleText && val) titleText = val;
       inputs.push({ label, value: val || "-" });
     }
   }
@@ -2375,65 +2427,144 @@ function evaluateScenario(saveToHistory) {
   const primary = nums.length > 0 ? nums[0] : 0;
   const factor = nums.length > 1 ? nums[1] : 1;
   const target = nums.length > 2 ? nums[2] : 50;
-  const computed = Number((primary * factor).toFixed(2));
+  const computed = Number((primary * (factor === 0 ? 1 : factor)).toFixed(2));
   const passed = computed >= target;
 
   document.getElementById("resScore").textContent = String(computed);
-  document.getElementById("resStatus").textContent = passed ? "Hedef Karşılandı" : "Hedef Altında";
+  document.getElementById("resStatus").textContent = passed ? "Hedef Üstü" : "Hedef Altı";
   const msg = document.getElementById("studioMsg");
   msg.className = passed ? "msg ok" : "msg err";
-  msg.textContent = "Hesaplanan değer (" + computed + ") hedef sınıra (" + target + ") göre değerlendirildi.";
+  msg.textContent = (titleText ? titleText + ": " : "") + "Hesaplanan değer (" + computed + ") hedef sınıra (" + target + ") göre değerlendirildi.";
 
   if (saveToHistory) {
     runLogs.unshift({
+      id: Date.now() + "-" + Math.floor(Math.random() * 1000),
+      label: titleText || ("Senaryo #" + (runLogs.length + 1)),
       computed,
       target,
       passed,
       summary: inputs.map((x) => x.label + ": " + x.value).join(" · "),
       at: new Date().toLocaleTimeString("tr-TR")
     });
+    persistLogs();
     renderLogs();
   }
 }
 
+function renderChart(visibleLogs) {
+  const svg = document.getElementById("chartSvg");
+  svg.replaceChildren();
+  const sample = visibleLogs.slice(0, 8).reverse();
+  if (sample.length === 0) return;
+  const maxVal = Math.max(1, ...sample.map((x) => Math.abs(x.computed)));
+  const ns = "http://www.w3.org/2000/svg";
+  const colW = 600 / sample.length;
+
+  sample.forEach((item, i) => {
+    const h = Math.max(10, Math.round((Math.abs(item.computed) / maxVal) * 105));
+    const x = Math.round(24 + i * colW);
+    const y = 130 - h;
+    const rect = document.createElementNS(ns, "rect");
+    rect.setAttribute("x", String(x));
+    rect.setAttribute("y", String(y));
+    rect.setAttribute("width", String(Math.max(18, Math.round(colW * 0.56))));
+    rect.setAttribute("height", String(h));
+    rect.setAttribute("rx", "5");
+    rect.setAttribute("fill", item.passed ? "#16a34a" : "#2563eb");
+
+    const txt = document.createElementNS(ns, "text");
+    txt.setAttribute("x", String(x));
+    txt.setAttribute("y", "148");
+    txt.setAttribute("font-size", "10");
+    txt.setAttribute("fill", "#64748b");
+    txt.textContent = String(item.computed);
+
+    svg.appendChild(rect);
+    svg.appendChild(txt);
+  });
+}
+
 function renderLogs() {
+  const query = (document.getElementById("searchLogs").value || "").trim().toLowerCase();
+  const filtered = query
+    ? runLogs.filter((l) => (l.label + " " + l.summary).toLowerCase().includes(query))
+    : runLogs;
+
   document.getElementById("resCount").textContent = String(runLogs.length);
+  const avg = runLogs.length > 0
+    ? Number((runLogs.reduce((s, x) => s + x.computed, 0) / runLogs.length).toFixed(2))
+    : 0;
+  document.getElementById("resAvg").textContent = String(avg);
+
+  renderChart(filtered);
+
   const ul = document.getElementById("runHistory");
   ul.replaceChildren();
-  if (runLogs.length === 0) {
+  if (filtered.length === 0) {
     const empty = document.createElement("li");
     empty.className = "empty";
-    empty.textContent = "Henüz kaydedilmiş çalıştırma yok.";
+    empty.textContent = query ? "Aramayla eşleşen kayıt bulunamadı." : "Henüz kaydedilmiş senaryo yok.";
     ul.appendChild(empty);
     return;
   }
-  for (const log of runLogs) {
+
+  for (const log of filtered) {
     const li = document.createElement("li");
     li.className = "item";
     const left = document.createElement("div");
     const t = document.createElement("div");
-    t.textContent = "Sonuç: " + log.computed + " (" + (log.passed ? "Uygun" : "Hedef Altı") + ")";
+    t.textContent = log.label + " — Sonuç: " + log.computed + " (" + (log.passed ? "Uygun" : "Hedef Altı") + ")";
     const m = document.createElement("div");
     m.className = "meta";
     m.textContent = log.summary + " · " + log.at;
     left.appendChild(t);
     left.appendChild(m);
+
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "secondary";
+    del.textContent = "Sil";
+    del.addEventListener("click", () => {
+      runLogs = runLogs.filter((x) => x.id !== log.id);
+      persistLogs();
+      renderLogs();
+    });
+
     li.appendChild(left);
+    li.appendChild(del);
     ul.appendChild(li);
   }
 }
 
 document.getElementById("runCalcBtn").addEventListener("click", () => evaluateScenario(true));
+document.getElementById("searchLogs").addEventListener("input", renderLogs);
+document.getElementById("clearAllBtn").addEventListener("click", () => {
+  runLogs = [];
+  persistLogs();
+  renderLogs();
+});
 document.getElementById("sampleBtn").addEventListener("click", () => {
   for (let i = 0; i < FIELD_COUNT; i++) {
     const el = document.getElementById("param_" + i);
     if (el.getAttribute("data-kind") === "number") {
-      el.value = i === 0 ? "140" : i === 1 ? "1.4" : "120";
+      el.value = i === 0 ? "145" : i === 1 ? "160" : i === 2 ? "1.35" : "120";
     } else {
-      el.value = "Yüksek Verim Testi";
+      el.value = "Senaryo #" + (runLogs.length + 1);
     }
   }
   evaluateScenario(true);
+});
+document.getElementById("exportCsvBtn").addEventListener("click", () => {
+  const rows = [["Baslik", "Sonuc", "Hedef", "Durum", "Saat"]];
+  for (const l of runLogs) {
+    rows.push([l.label, String(l.computed), String(l.target), l.passed ? "Uygun" : "Hedef Alti", l.at]);
+  }
+  const csv = rows.map((r) => r.map((c) => '"' + String(c).replace(/"/g, '""') + '"').join(",")).join("\\n");
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "calisma_sonuclari.csv";
+  a.click();
 });
 document.getElementById("exportJsonBtn").addEventListener("click", () => {
   const blob = new Blob([JSON.stringify(runLogs, null, 2)], { type: "application/json" });
@@ -2442,7 +2573,13 @@ document.getElementById("exportJsonBtn").addEventListener("click", () => {
   a.download = "calisma_sonuclari.json";
   a.click();
 });
-evaluateScenario(true);`;
+
+loadSaved();
+if (runLogs.length === 0) {
+  evaluateScenario(true);
+} else {
+  renderLogs();
+}`;
 
   return wrapHtml(opts.title, opts.darkTheme, body, script);
 }

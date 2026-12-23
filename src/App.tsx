@@ -152,7 +152,7 @@ export default function App() {
     const unsubscribe = subscribeAuthState((user) => {
       setFirebaseUser(user);
       setAuthReady(true);
-      if (user) {
+      if (user && user.emailVerified) {
         void ensureUserProfile(user).catch((err) => {
           console.error('Kullanıcı profili senkronlanamadı:', err);
         });
@@ -357,6 +357,32 @@ export default function App() {
     if (!report?.fixedCode) return;
     setCode(report.fixedCode);
     setActiveTab('analyze');
+  };
+
+  const applySyncedReport = (syncedReport: FullAnalysisReport, nextCode?: string, nextLang?: string) => {
+    if (nextCode !== undefined) setCode(nextCode);
+    if (nextLang !== undefined) setLanguage(nextLang);
+    setReport(syncedReport);
+    setRetryCount(syncedReport.retryCount);
+    setLiveTrace(syncedReport.trace);
+    setRetryEvents([]);
+    setActiveError(null);
+    setAgents(
+      (['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7'] as AgentId[]).map((id) => {
+        const entries = syncedReport.trace.filter((t) => t.agentId === id);
+        const latest = entries[entries.length - 1];
+        if (!latest) {
+          return { id, status: 'pending', attempt: 1, summary: 'Bekliyor.', durationMs: null };
+        }
+        return {
+          id,
+          status: latest.status,
+          attempt: latest.attempt,
+          summary: latest.outputSummary,
+          durationMs: latest.durationMs,
+        };
+      })
+    );
   };
 
   return (
@@ -600,16 +626,13 @@ export default function App() {
             backendAvailable={backendAvailable}
             deepAvailable={backendAvailable && deepAvailable}
             defaultEngineMode={engineMode}
+            onSyncReport={(builtReport, builtCode, builtLang) => {
+              applySyncedReport(builtReport, builtCode, builtLang);
+            }}
+            onOpenPipelineTab={(tab) => setActiveTab(tab)}
             onSendToAuditor={(builtCode, builtLang) => {
               setCode(builtCode);
               setLanguage(builtLang === 'HTML' ? 'HTML' : builtLang);
-              setReport(null);
-              setLiveTrace([]);
-              setRetryEvents([]);
-              setRetryCount(0);
-              setActiveError(null);
-              setHighlightedLine(null);
-              setAgents(createInitialAgents());
               setActiveTab('analyze');
             }}
             onSendToTerminal={(builtCode, builtLang, filename) => {
@@ -655,6 +678,7 @@ export default function App() {
             fixedCode={report?.fixedCode ?? ''}
             detectedLanguage={previewMetrics.detectedLanguage}
             backendAvailable={backendAvailable}
+            deepAvailable={backendAvailable && deepAvailable}
             engineMode={engineMode}
             firebaseUser={firebaseUser}
             authReady={authReady}
@@ -677,9 +701,7 @@ export default function App() {
               setActiveTab('analyze');
             }}
             onSyncReport={(syncedReport) => {
-              setReport(syncedReport);
-              setRetryCount(syncedReport.retryCount);
-              setLiveTrace(syncedReport.trace);
+              applySyncedReport(syncedReport);
             }}
             pendingFileToSync={pendingTerminalFile}
             onConsumedPendingFile={() => setPendingTerminalFile(null)}

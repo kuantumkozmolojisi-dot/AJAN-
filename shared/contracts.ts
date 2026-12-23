@@ -391,6 +391,7 @@ export const TerminalSessionSyncSchema = z.object({
   activeEditorCode: z.string().max(262_144).optional(),
   activeEditorLanguage: z.string().max(40).optional(),
   restoreFiles: z.array(WorkspaceFileSchema).max(150).optional(),
+  restoreFromCloud: z.boolean().optional(),
 });
 
 export const TerminalExecRequestSchema = z.object({
@@ -453,3 +454,59 @@ export interface TerminalExecResponse {
   } | null;
 }
 
+export interface CloudExistingFileRecord {
+  docId: string;
+  content: string;
+  language: string;
+}
+
+export interface CloudDesiredFileRecord {
+  docId: string;
+  path: string;
+  content: string;
+  language: string;
+}
+
+export interface CloudFileSyncPlan {
+  creates: CloudDesiredFileRecord[];
+  updates: CloudDesiredFileRecord[];
+  deleteDocIds: string[];
+}
+
+/**
+ * Yerel çalışma alanı dosyaları ile Firestore'daki mevcut belgeleri karşılaştırıp
+ * oluşturulacak, güncellenecek ve silinecek belgeleri deterministik biçimde planlar.
+ */
+export function planCloudFileSync(
+  existing: CloudExistingFileRecord[],
+  desired: CloudDesiredFileRecord[]
+): CloudFileSyncPlan {
+  const existingById = new Map<string, CloudExistingFileRecord>();
+  for (const item of existing) {
+    existingById.set(item.docId, item);
+  }
+
+  const desiredIds = new Set<string>();
+  const creates: CloudDesiredFileRecord[] = [];
+  const updates: CloudDesiredFileRecord[] = [];
+
+  for (const item of desired) {
+    if (desiredIds.has(item.docId)) continue;
+    desiredIds.add(item.docId);
+    const prev = existingById.get(item.docId);
+    if (!prev) {
+      creates.push(item);
+    } else if (prev.content !== item.content || prev.language !== item.language) {
+      updates.push(item);
+    }
+  }
+
+  const deleteDocIds: string[] = [];
+  for (const item of existing) {
+    if (!desiredIds.has(item.docId)) {
+      deleteDocIds.push(item.docId);
+    }
+  }
+
+  return { creates, updates, deleteDocIds };
+}

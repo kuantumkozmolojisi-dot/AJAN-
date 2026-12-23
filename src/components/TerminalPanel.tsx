@@ -34,7 +34,7 @@ import {
 } from 'lucide-react';
 import {
   getFreshIdToken,
-  loadCloudWorkspaceFiles,
+  loadCloudWorkspaceState,
   saveCloudWorkspaceFiles,
 } from '../firebase';
 import type {
@@ -121,6 +121,7 @@ interface TerminalPanelProps {
   fixedCode: string;
   detectedLanguage: string;
   backendAvailable: boolean;
+  deepAvailable?: boolean;
   engineMode?: AnalysisEngineMode;
   firebaseUser?: User | null;
   authReady?: boolean;
@@ -169,12 +170,20 @@ function getStorageKeyForUid(uid?: string | null): string {
   return `${SHELL_SESSION_STORAGE_PREFIX}${uid ? uid.slice(0, 16) : 'anon'}`;
 }
 
+function filesFingerprint(list: WorkspaceFile[]): string {
+  return list
+    .map((f) => `${f.path}\u0001${f.language}\u0001${f.content}`)
+    .sort()
+    .join('\u0002');
+}
+
 export function TerminalPanel({
   lines,
   originalCode,
   fixedCode,
   detectedLanguage,
   backendAvailable,
+  deepAvailable = false,
   engineMode = 'local',
   firebaseUser = null,
   authReady = true,
@@ -199,6 +208,7 @@ export function TerminalPanel({
   // Orkestratör Hızlı İnşa Çubuğu
   const [quickPrompt, setQuickPrompt] = useState<string>('');
   const [quickTargetLang, setQuickTargetLang] = useState<BuilderTargetLanguage>('auto');
+  const [quickEngineMode, setQuickEngineMode] = useState<AnalysisEngineMode>(engineMode);
   const [quickBuilding, setQuickBuilding] = useState<boolean>(false);
   const [lastBuildMeta, setLastBuildMeta] = useState<{
     title: string;
@@ -232,6 +242,16 @@ export function TerminalPanel({
   const [savingFile, setSavingFile] = useState<boolean>(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [previewHtml, setPreviewHtml] = useState<{ path: string; html: string } | null>(null);
+  const [studioExecPreview, setStudioExecPreview] = useState<{
+    path: string;
+    language: string;
+    running: boolean;
+    ok: boolean | null;
+    stdout: string;
+    stderr: string;
+    durationMs: number | null;
+    exitCode: number | null;
+  } | null>(null);
   const [studioAuditReport, setStudioAuditReport] = useState<FullAnalysisReport | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -289,7 +309,7 @@ export function TerminalPanel({
   };
 
   const mirrorFilesToCloud = (sid: string, nextCwd: string, nextFiles: WorkspaceFile[]) => {
-    if (!firebaseUser || !firebaseUser.emailVerified || !sid || nextFiles.length === 0) return;
+    if (!firebaseUser || !firebaseUser.emailVerified || !sid) return;
     void saveCloudWorkspaceFiles(firebaseUser, sid, nextCwd, nextFiles)
       .then(() => {
         setCloudSyncedAt(nowTimestamp());
@@ -308,7 +328,7 @@ export function TerminalPanel({
   };
 
   const syncWorkspaceSession = async (announce = false, explicitSessionId?: string) => {
-    if (!backendAvailable || !firebaseUser) return null;
+    if (!backendAvailable || !firebaseUser || !firebaseUser.emailVerified) return null;
     const headers = await getAuthorizedHeaders();
     if (!headers) return null;
 
@@ -324,11 +344,13 @@ export function TerminalPanel({
       }
 
       let restoreFiles: WorkspaceFile[] | undefined;
+      let restoreFromCloud = false;
       if (storedSid && firebaseUser.emailVerified) {
         try {
-          const cloudFiles = await loadCloudWorkspaceFiles(firebaseUser.uid, storedSid);
-          if (cloudFiles.length > 0) {
-            restoreFiles = cloudFiles;
+          const cloudState = await loadCloudWorkspaceState(firebaseUser.uid, storedSid);
+          if (cloudState.exists) {
+            restoreFiles = cloudState.files;
+            restoreFromCloud = true;
           }
         } catch {
           // Buluttan okuma başarısızsa sunucu SQLite kopyasıyla devam et
@@ -343,6 +365,7 @@ export function TerminalPanel({
           activeEditorCode: originalCode.trim() ? originalCode : undefined,
           activeEditorLanguage: detectedLanguage || 'auto',
           restoreFiles,
+          restoreFromCloud,
         }),
       });
       const data = (await resp.json()) as {
@@ -484,6 +507,48 @@ export function TerminalPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingFileToSync, backendAvailable, firebaseUser?.uid]);
 
+  const runFileLivePreview = async (filePath: string, codeContent: string, lang: 'JavaScript' | 'TypeScript' | 'Python') => {
+    setStudioExecPreview({
+      path: filePath,
+      language: lang,
+      running: true,
+      ok: null,
+      stdout: '',
+      stderr: '',
+      durationMs: null,
+      exitCode: null,
+    });
+    try {
+      const resp = await fetch('/api/execute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: codeContent, language: lang, timeoutMs: 3000 }),
+      });
+      const data = (await resp.json()) as ExecuteApiResponse;
+      setStudioExecPreview({
+        path: filePath,
+        language: lang,
+        running: false,
+        ok: resp.ok ? data.ok : false,
+        stdout: data.stdout || '',
+        stderr: data.stderr || data.error || '',
+        durationMs: data.durationMs ?? null,
+        exitCode: data.exitCode ?? (data.ok ? 0 : 1),
+      });
+    } catch (err) {
+      setStudioExecPreview({
+        path: filePath,
+        language: lang,
+        running: false,
+        ok: false,
+        stdout: '',
+        stderr: err instanceof Error ? err.message : 'Çalıştırılamadı.',
+        durationMs: null,
+        exitCode: 1,
+      });
+    }
+  };
+
   const handleQuickOrchestrateBuild = async (e: FormEvent) => {
     e.preventDefault();
     const trimmed = quickPrompt.trim();
@@ -495,7 +560,7 @@ export function TerminalPanel({
       {
         id: `orch-start-${Date.now()}`,
         kind: 'cmd',
-        text: `[Orkestratör] "${trimmed}" -> Planlama, Kod İnşa ve A1–A7 doğrulama başlatıldı...`,
+        text: `[Orkestratör · ${quickEngineMode === 'hybrid' ? 'Hibrit' : 'Yerel'}] "${trimmed}" -> Planlama, Kod İnşa ve A1–A7 doğrulama başlatıldı...`,
         timestamp: ts,
       },
     ]);
@@ -513,7 +578,7 @@ export function TerminalPanel({
         body: JSON.stringify({
           prompt: trimmed,
           targetLanguage: quickTargetLang,
-          engineMode,
+          engineMode: quickEngineMode,
           verifyWithPipeline: true,
         }),
       });
@@ -551,11 +616,21 @@ export function TerminalPanel({
           setSelectedFilePath(savePath);
           setEditingFile({ path: savePath, content: built.code, language: built.language });
         }
+      } else {
+        setSelectedFilePath(savePath);
+        setEditingFile({ path: savePath, content: built.code, language: built.language });
       }
 
       if (built.language === 'HTML') {
         setPreviewHtml({ path: savePath, html: built.code });
         setStudioTab('preview');
+      } else if (
+        built.language === 'JavaScript' ||
+        built.language === 'TypeScript' ||
+        built.language === 'Python'
+      ) {
+        setStudioTab('preview');
+        void runFileLivePreview(savePath, built.code, built.language);
       } else {
         setStudioTab('editor');
       }
@@ -872,6 +947,7 @@ export function TerminalPanel({
         throw new Error('Çalışma alanı oturumu oluşturulamadı.');
       }
 
+      const prevFingerprint = filesFingerprint(files);
       const resp = await fetch('/api/terminal/exec', {
         method: 'POST',
         headers,
@@ -888,11 +964,23 @@ export function TerminalPanel({
         throw new Error(data.error || 'Terminal komutu çalıştırılamadı.');
       }
 
+      const nextFiles = data.files || [];
       persistSessionId(data.sessionId, firebaseUser?.uid);
       setCwd(data.cwd || '/');
-      setFiles(data.files || []);
-      if (data.outputKind === 'files' || data.outputKind === 'fix' || data.outputKind === 'build') {
-        mirrorFilesToCloud(data.sessionId, data.cwd || '/', data.files || []);
+      setFiles(nextFiles);
+      if (editingFile && !nextFiles.some((f) => f.path === editingFile.path)) {
+        setEditingFile(null);
+      }
+      if (previewHtml && !nextFiles.some((f) => f.path === previewHtml.path)) {
+        setPreviewHtml(null);
+      }
+      if (
+        filesFingerprint(nextFiles) !== prevFingerprint ||
+        data.outputKind === 'files' ||
+        data.outputKind === 'fix' ||
+        data.outputKind === 'build'
+      ) {
+        mirrorFilesToCloud(data.sessionId, data.cwd || '/', nextFiles);
       }
       setLastDurationMs(data.durationMs);
       setLastExitCode(data.exitCode);
@@ -1368,6 +1456,12 @@ export function TerminalPanel({
         </div>
       )}
 
+      {authReady && firebaseUser && !firebaseUser.emailVerified && (
+        <section className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-4 py-3 text-xs text-[#92400E]">
+          Çalışma alanı ve bulut senkronizasyonu için hesabınızın e-posta adresinin doğrulanmış olması gerekir.
+        </section>
+      )}
+
       {authReady && !firebaseUser && (
         <section className="rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] p-5">
           <div className="flex flex-wrap items-center justify-between gap-4">
@@ -1490,7 +1584,19 @@ export function TerminalPanel({
             />
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <select
+              value={quickEngineMode}
+              onChange={(e) => setQuickEngineMode(e.target.value as AnalysisEngineMode)}
+              aria-label="Orkestratör motoru"
+              className="rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-2 text-xs text-[#111827] focus:border-[#1D4ED8] focus:outline-none"
+            >
+              <option value="local">API&apos;siz Yerel</option>
+              <option value="hybrid">
+                {deepAvailable ? 'Gemini Hibrit' : 'Hibrit (yedekli)'}
+              </option>
+            </select>
+
             <select
               value={quickTargetLang}
               onChange={(e) => setQuickTargetLang(e.target.value as BuilderTargetLanguage)}
@@ -1913,14 +2019,77 @@ export function TerminalPanel({
 
             {studioTab === 'preview' && (
               <div>
-                {previewHtml ? (
+                {editingFile && editingFile.language === 'HTML' ? (
+                  <div>
+                    <div className="flex items-center justify-between border-b border-[#E2E5EA] bg-[#F8FAFC] px-3.5 py-2 text-xs">
+                      <span className="flex items-center gap-1.5 font-medium text-[#111827]">
+                        <ShieldCheck className="h-3.5 w-3.5 text-[#15803D]" />
+                        İzole Önizleme: <span className="font-mono text-[#1D4ED8]">{editingFile.path}</span>
+                      </span>
+                      <span className="text-[11px] text-[#64748B]">sandbox=&quot;allow-scripts&quot;</span>
+                    </div>
+                    <iframe
+                      title={`Önizleme: ${editingFile.path}`}
+                      sandbox="allow-scripts"
+                      srcDoc={editingFile.content}
+                      className="h-[420px] w-full border-0 bg-white"
+                    />
+                  </div>
+                ) : editingFile &&
+                  (editingFile.language === 'JavaScript' ||
+                    editingFile.language === 'TypeScript' ||
+                    editingFile.language === 'Python') ? (
+                  <div className="bg-[#0F172A] text-[#E2E8F0] min-h-[340px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] px-3.5 py-2 text-xs">
+                      <span className="font-mono text-[#38BDF8]">
+                        {editingFile.path} ({editingFile.language}) · İzole Sandbox Önizlemesi
+                      </span>
+                      <button
+                        type="button"
+                        disabled={studioExecPreview?.running}
+                        onClick={() =>
+                          void runFileLivePreview(
+                            editingFile.path,
+                            editingFile.content,
+                            editingFile.language as 'JavaScript' | 'TypeScript' | 'Python'
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 rounded bg-[#1D4ED8] px-3 py-1 text-xs font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50"
+                      >
+                        <Play className="h-3 w-3" />
+                        <span>{studioExecPreview?.running ? 'Çalıştırılıyor...' : 'Şimdi Çalıştır'}</span>
+                      </button>
+                    </div>
+                    <div className="p-4 space-y-3 font-mono text-xs">
+                      {studioExecPreview && studioExecPreview.path === editingFile.path ? (
+                        <>
+                          <div className="text-[11px] text-[#94A3B8]">
+                            Çıkış: {studioExecPreview.exitCode ?? '—'} · Süre: {studioExecPreview.durationMs ?? '—'} ms
+                          </div>
+                          <pre className="rounded border border-[#1E293B] bg-[#0B1220] p-3 max-h-[240px] overflow-auto whitespace-pre-wrap text-[#86EFAC]">
+                            {studioExecPreview.stdout || '(Standart çıktı boş)'}
+                          </pre>
+                          {studioExecPreview.stderr && (
+                            <pre className="rounded border border-[#7F1D1D] bg-[#450A0A] p-3 max-h-[160px] overflow-auto whitespace-pre-wrap text-[#FECACA]">
+                              {studioExecPreview.stderr}
+                            </pre>
+                          )}
+                        </>
+                      ) : (
+                        <p className="text-[#94A3B8]">
+                          Bu dosyanın canlı çıktısını görmek için sağ üstteki <strong>Şimdi Çalıştır</strong> düğmesine basın.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                ) : previewHtml ? (
                   <div>
                     <div className="flex items-center justify-between border-b border-[#E2E5EA] bg-[#F8FAFC] px-3.5 py-2 text-xs">
                       <span className="flex items-center gap-1.5 font-medium text-[#111827]">
                         <ShieldCheck className="h-3.5 w-3.5 text-[#15803D]" />
                         İzole Önizleme: <span className="font-mono text-[#1D4ED8]">{previewHtml.path}</span>
                       </span>
-                      <span className="text-[11px] text-[#64748B]">sandbox="allow-scripts"</span>
+                      <span className="text-[11px] text-[#64748B]">sandbox=&quot;allow-scripts&quot;</span>
                     </div>
                     <iframe
                       title={`Önizleme: ${previewHtml.path}`}
@@ -1931,8 +2100,7 @@ export function TerminalPanel({
                   </div>
                 ) : (
                   <div className="p-6 text-xs text-[#64748B]">
-                    Önizlenecek HTML dosyası seçilmedi. Üst çubuktan bir web uygulaması isteyin
-                    veya sol gezginden bir <span className="font-mono">.html</span> dosyası açın.
+                    Önizlenecek dosya seçilmedi. Üst çubuktan herhangi bir web uygulaması, Python veya JS/TS modülü isteyin.
                   </div>
                 )}
               </div>

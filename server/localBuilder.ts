@@ -65,7 +65,7 @@ const DOMAIN_TEMPLATES: DomainTemplate[] = [
   { pattern: /hasta|klinik|randevu|muayene|doktor|poliklinik/i, title: 'Hasta ve Randevu Takibi', fields: ['Hasta Adı', 'Bölüm', 'Tarih', 'Durum'] },
   { pattern: /öğrenci|ogrenci|okul|ders|sınav|sinav|not\s*takip/i, title: 'Öğrenci Not ve Takip Paneli', fields: ['Öğrenci Adı', 'Ders', 'Puan', 'Tarih'] },
   { pattern: /personel|çalışan|calisan|\bik\b|insan kaynak|ekip|maaş|maas/i, title: 'Personel Yönetimi Paneli', fields: ['Ad Soyad', 'Departman', 'E-posta', 'Maaş'] },
-  { pattern: /araç|arac|filo|bakım|bakim|servis|plaka/i, title: 'Araç ve Filo Bakım Paneli', fields: ['Plaka', 'Model', 'Km', 'Durum'] },
+  { pattern: /(?:araç|arac)\s+(?:filo|bakım|bakim|servis|kiralama|takip)|filo|plaka|otomobil|araba|taşıt|tasit/i, title: 'Araç ve Filo Bakım Paneli', fields: ['Plaka', 'Model', 'Km', 'Durum'] },
   { pattern: /restoran|sipariş|siparis|menü|menu|kafe|masa/i, title: 'Restoran Sipariş Paneli', fields: ['Sipariş', 'Masa', 'Tutar', 'Durum'] },
   { pattern: /fatura|ödeme|odeme|alacak|tahsilat|veresiye/i, title: 'Fatura ve Ödeme Takip Paneli', fields: ['Firma', 'Tutar', 'Tarih', 'Durum'] },
   { pattern: /müşteri|musteri|\bcrm\b|satış|satis|teklif|bayi/i, title: 'Müşteri ve CRM Paneli', fields: ['Müşteri Adı', 'E-posta', 'Şehir', 'Durum'] },
@@ -158,6 +158,33 @@ function extractEntities(prompt: string): string[] {
     }
   }
 
+  // Kalıp 4: Tamamen yeni / bilinmeyen konularda anlamlı kelimelerden akıllı alan çıkarımı
+  if (results.length === 0) {
+    const STOP_WORDS = new Set([
+      'bana', 'bir', 'tane', 'lütfen', 'lutfen', 'ile', 'için', 'icin', 'olan', 'yapan', 'olsun',
+      'yap', 'yaz', 'oluştur', 'olustur', 'geliştir', 'gelistir', 'tasarla', 'uygulama', 'uygulaması',
+      'uygulamasi', 'panel', 'paneli', 'araç', 'arac', 'aracı', 'araci', 'sistem', 'sistemi', 'modül',
+      'modul', 'modülü', 'kod', 'kodu', 'web', 'html', 'javascript', 'typescript', 'python', 'sql',
+      'modern', 'koyu', 'açık', 'acik', 'tema', 'temalı', 'temali', 'basit', 'gelişmiş', 'gelismis',
+      'özel', 'ozel', 'etkileşimli', 'etkilesimli', 'interaktif', 'hesaplama', 'hesaplayan', 'simülatör',
+      'simulator', 'simülatörü', 'çalışan', 'calisan', 'canlı', 'canli', 'günlük', 'gunluk', 'veya',
+    ]);
+    const keywords = prompt
+      .replace(/[^a-zA-ZçğıöşüÇĞİÖŞÜ0-9\s]/g, ' ')
+      .split(/\s+/)
+      .map((w) => w.trim())
+      .filter((w) => w.length >= 3 && !/^\d+$/.test(w) && !STOP_WORDS.has(w.toLocaleLowerCase('tr-TR')));
+    for (const kw of keywords) {
+      const cap = capitalizeTr(kw);
+      if (!results.includes(cap)) results.push(cap);
+      if (results.length >= 3) break;
+    }
+    if (results.length > 0 && !results.some((r) => /Oran|Katsayı|Hedef|Sınır|Miktar|Değer/i.test(r))) {
+      results.push('Katsayı');
+      results.push('Hedef Sınır');
+    }
+  }
+
   return [...new Set(results)].slice(0, 6);
 }
 
@@ -238,7 +265,7 @@ export function parsePromptIntent(
   const extractedNumbers: string[] = [];
 
   // Özellik tespiti
-  if (/ara|arama|search|filtre|bul/i.test(q)) features.add('search');
+  if (/(?:^|[^a-zA-ZçğıöşüÇĞİÖŞÜ])(ara|arama|arayan|search|filtre\w*|bul\w*)(?=$|[^a-zA-ZçğıöşüÇĞİÖŞÜ])/i.test(q)) features.add('search');
   if (/sil|silme|delete|kaldır|kaldir/i.test(q)) features.add('delete');
   if (/düzenle|duzenle|güncelle|guncelle|edit/i.test(q)) features.add('edit');
   if (/csv|excel|dışa aktar|disa aktar|indir|export/i.test(q)) features.add('exportCsv');
@@ -320,8 +347,8 @@ export function parsePromptIntent(
   } else if (/\b(javascript|node\.js|nodejs|js)\b/i.test(q) && !/\b(html|web sayfası|web sayfasi)\b/i.test(q)) {
     language = 'JavaScript';
   } else if (
-    /\bhtml\b|\bweb\b|arayüz|arayuz|ekran|sayfa|uygulama|panel|buton|form|hesap makinesi|pomodoro|zamanlayıcı|zamanlayici|kronometre|bütçe|butce|gelir|gider|not defteri|yapılacak|yapilacak|todo|görev|gorev|kanban|quiz|sınav|sinav|test uygulama|dönüştürücü|donusturucu|birim çevirici|kur çevirici|oyun|xox|tic.?tac.?toe|markdown|renk palet|kontrast|wcag|grafik|svg chart|base64|şifre üret|sifre uret|uuid üret|regex.*(araç|arac|test|laboratuvar|stüdyo)/i.test(q) &&
-    !/\b(api|express|endpoint|sunucu|backend|sınıf|sinif|algoritma|fonksiyon|csv.*json|json.*csv|hash|scrypt|pbkdf2|lru|heap|state\s*machine|durum makinesi|binary\s*search|matris|vektör|graf|bfs|dfs)\b/i.test(q)
+    /\bhtml\b|\bweb\b|site|sayfa|arayüz|arayuz|ekran|uygulama|panel|dashboard|buton|form|hesap makinesi|hesaplayıcı|hesaplayici|takip|arac[ıi]|planlayıcı|planlayici|simülatör|simulator|izleyici|önizleyici|onizleyici|stüdyo|studyosu|pomodoro|zamanlayıcı|zamanlayici|kronometre|bütçe|butce|gelir|gider|not defteri|yapılacak|yapilacak|todo|görev|gorev|kanban|quiz|sınav|sinav|test uygulama|dönüştürücü|donusturucu|birim çevirici|kur çevirici|oyun|xox|tic.?tac.?toe|markdown|renk palet|kontrast|wcag|grafik|svg chart|base64|şifre üret|sifre uret|uuid üret/i.test(q) &&
+    !/\b(api|express|endpoint|sunucu|backend|sınıf|sinif|algoritma|fonksiyon|modül|modul|csv.*json|json.*csv|hash|scrypt|pbkdf2|lru|heap|state\s*machine|durum makinesi|binary\s*search|matris|vektör|graf|bfs|dfs)\b/i.test(q)
   ) {
     language = 'HTML';
   } else {
@@ -1300,17 +1327,22 @@ console.log(cakismalariBul([
       .split(/\s+/)
       .filter((w) => w.length >= 2);
     const fnBase = toCamel(words.slice(0, 3).join('_') || 'ozelCozum') || 'ozelCozum';
+    const className = `${fnBase.charAt(0).toUpperCase() + fnBase.slice(1)}Motoru`;
     const rawNums = (intent.rawPrompt.match(/\d+(?:[.,]\d+)?/g) ?? []).map((n) => Number(n.replace(',', '.'))).filter(Number.isFinite);
     const defaultFactor = rawNums.length > 0 ? rawNums[0] : 1.15;
+    const defaultTarget = rawNums.length > 1 ? rawNums[1] : 100;
     const fields = intent.entities.length > 0 ? intent.entities.map(toCamel) : ['girdi', 'katsayi'];
+    const primaryField = fields[0] || 'girdi';
+    const factorField = fields[1] || 'katsayi';
 
     const code = `/**
- * İstek Odaklı Özel Çözüm Modülü
+ * İstek Odaklı Çok İşlevli Çözüm Motoru
  * Konu: ${intent.rawPrompt.replace(/\*\//g, '').slice(0, 140)}
  */
-${isTs ? 'export interface OzelCozumCiktisi {\n  konu: string;\n  hamGirdi: Record<string, unknown>;\n  hesaplananDeger: number;\n  uygunluk: string;\n  adimlar: string[];\n}\n\nexport ' : ''}class ${fnBase.charAt(0).toUpperCase() + fnBase.slice(1)}Motoru {
-  ${isTs ? 'private readonly varsayilanKatsayi: number;\n\n  ' : ''}constructor(varsayilanKatsayi${isTs ? ': number' : ''} = ${defaultFactor}) {
+${isTs ? 'export interface OzelCozumCiktisi {\n  konu: string;\n  hamGirdi: Record<string, unknown>;\n  hesaplananDeger: number;\n  hedefEsik: number;\n  uygunluk: string;\n  adimlar: string[];\n}\n\nexport interface TopluAnalizOzeti {\n  toplamKayit: number;\n  ortalama: number;\n  enYuksek: number;\n  enDusuk: number;\n  uygunSayisi: number;\n  sonuclar: OzelCozumCiktisi[];\n}\n\nexport ' : ''}class ${className} {
+  ${isTs ? 'private readonly varsayilanKatsayi: number;\n  private readonly hedefEsik: number;\n\n  ' : ''}constructor(varsayilanKatsayi${isTs ? ': number' : ''} = ${defaultFactor}, hedefEsik${isTs ? ': number' : ''} = ${defaultTarget}) {
     this.varsayilanKatsayi = Number.isFinite(varsayilanKatsayi) && varsayilanKatsayi > 0 ? varsayilanKatsayi : 1;
+    this.hedefEsik = Number.isFinite(hedefEsik) ? hedefEsik : 100;
   }
 
   calistir(
@@ -1319,29 +1351,51 @@ ${isTs ? 'export interface OzelCozumCiktisi {\n  konu: string;\n  hamGirdi: Reco
     if (!girdi || typeof girdi !== "object") {
       throw new TypeError("Geçerli bir girdi nesnesi bekleniyor.");
     }
-    const sayisal = Number(girdi["${fields[0]}"] ?? girdi.deger ?? girdi.miktar ?? 100);
-    const oran = Number(girdi["${fields[1] ?? 'katsayi'}"] ?? girdi.katsayi ?? this.varsayilanKatsayi);
+    const sayisal = Number(girdi["${primaryField}"] ?? girdi.deger ?? girdi.miktar ?? 100);
+    const oran = Number(girdi["${factorField}"] ?? girdi.katsayi ?? this.varsayilanKatsayi);
     const ana = Number.isFinite(sayisal) ? sayisal : 0;
     const carpan = Number.isFinite(oran) ? oran : 1;
     const sonuc = Number((ana * carpan).toFixed(4));
+    const uygun = sonuc >= this.hedefEsik && sonuc >= 0;
     return {
       konu: "${intent.title.replace(/"/g, '\\"')}",
       hamGirdi: girdi,
       hesaplananDeger: sonuc,
-      uygunluk: sonuc >= 0 ? "gecerli" : "sinir_disi",
+      hedefEsik: this.hedefEsik,
+      uygunluk: uygun ? "gecerli" : "hedef_alti",
       adimlar: [
         "Girdi doğrulandı (" + Object.keys(girdi).length + " alan)",
-        "Çarpan (" + carpan + ") uygulandı -> " + sonuc,
+        "Çarpan (" + carpan + ") uygulandı -> " + sonuc + " (hedef: " + this.hedefEsik + ")",
       ],
+    };
+  }
+
+  topluAnaliz(kayitlar${isTs ? ': Array<Record<string, unknown>>' : ''})${isTs ? ': TopluAnalizOzeti' : ''} {
+    if (!Array.isArray(kayitlar) || kayitlar.length === 0) {
+      return { toplamKayit: 0, ortalama: 0, enYuksek: 0, enDusuk: 0, uygunSayisi: 0, sonuclar: [] };
+    }
+    const sonuclar = kayitlar.map((k) => this.calistir(k));
+    const degerler = sonuclar.map((s) => s.hesaplananDeger);
+    const toplam = degerler.reduce((acc, v) => acc + v, 0);
+    return {
+      toplamKayit: sonuclar.length,
+      ortalama: Number((toplam / sonuclar.length).toFixed(4)),
+      enYuksek: Math.max(...degerler),
+      enDusuk: Math.min(...degerler),
+      uygunSayisi: sonuclar.filter((s) => s.uygunluk === "gecerli").length,
+      sonuclar,
     };
   }
 }
 
-const motor = new ${fnBase.charAt(0).toUpperCase() + fnBase.slice(1)}Motoru(${defaultFactor});
-console.log(motor.calistir({ ${fields[0]}: 120, etiket: "Örnek Çalıştırma" }));`;
+const motor = new ${className}(${defaultFactor}, ${defaultTarget});
+console.log(motor.topluAnaliz([
+  { ${primaryField}: 120, etiket: "Senaryo A" },
+  { ${primaryField}: 85, etiket: "Senaryo B" },
+]));`;
     return {
       code,
-      usageHint: `"${intent.title}" isteğinize özel olarak oluşturulmuş çalışan ${intent.language} motoru; doğrudan sandbox'ta test edildi.`,
+      usageHint: `"${intent.title}" isteğinize özel çoklu senaryo ve istatistik destekli ${intent.language} motoru oluşturuldu.`,
     };
   }
 
@@ -2073,92 +2127,40 @@ if __name__ == "__main__":
     );
     const rawNums = (intent.rawPrompt.match(/\d+(?:[.,]\d+)?/g) ?? []).map((n) => Number(n.replace(',', '.'))).filter(Number.isFinite);
     const factor = rawNums.length > 0 ? rawNums[0] : 1.15;
+    const target = rawNums.length > 1 ? rawNums[1] : 100.0;
     return {
-      code: `from typing import Dict
+      code: `from typing import Dict, List
 
 
-def ${fnName}(deger: float, katsayi: float = ${factor}) -> Dict[str, object]:
+def ${fnName}(deger: float, katsayi: float = ${factor}, hedef: float = ${target}) -> Dict[str, object]:
     sonuc = round(float(deger) * float(katsayi), 4)
     return {
         "konu": "${intent.title.replace(/"/g, '\\"')}",
         "girdi": float(deger),
         "katsayi": float(katsayi),
+        "hedef": float(hedef),
         "sonuc": sonuc,
-        "durum": "gecerli" if sonuc >= 0 else "sinir_disi",
+        "durum": "gecerli" if sonuc >= float(hedef) and sonuc >= 0 else "hedef_alti",
+    }
+
+
+def toplu_${fnName}(degerler: List[float], katsayi: float = ${factor}, hedef: float = ${target}) -> Dict[str, object]:
+    if not degerler:
+        return {"toplam_kayit": 0, "ortalama": 0.0, "sonuclar": []}
+    sonuclar = [${fnName}(v, katsayi, hedef) for v in degerler]
+    sayilar = [float(s["sonuc"]) for s in sonuclar]
+    return {
+        "toplam_kayit": len(sonuclar),
+        "ortalama": round(sum(sayilar) / len(sayilar), 4),
+        "en_yuksek": max(sayilar),
+        "en_dusuk": min(sayilar),
+        "sonuclar": sonuclar,
     }
 
 
 if __name__ == "__main__":
-    print(${fnName}(120.0))`,
-      usageHint: `"${intent.title}" isteğinize özel oluşturulmuş Python çözüm modülü.`,
-    };
-  }
-
-  if (intent.archetype === 'matrix-math') {
-    return {
-      code: `from typing import List
-
-
-def matris_carp(a: List[List[float]], b: List[List[float]]) -> List[List[float]]:
-    if not a or not b or len(a[0]) != len(b):
-        raise ValueError("Matris boyutları çarpım için uyumsuz.")
-    return [
-        [sum(a[i][k] * b[k][j] for k in range(len(b))) for j in range(len(b[0]))]
-        for i in range(len(a))
-    ]
-
-
-if __name__ == "__main__":
-    print(matris_carp([[1, 2, 3], [4, 5, 6]], [[7, 8], [9, 10], [11, 12]]))`,
-      usageHint: 'Boyut doğrulamalı matris çarpımı modülü (Python).',
-    };
-  }
-
-  if (intent.archetype === 'regex-utils') {
-    return {
-      code: `import re
-from typing import Dict, List
-
-
-def metinden_desen_cikar(metin: str) -> Dict[str, List[str]]:
-    return {
-        "epostalar": re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", metin),
-        "tarihler": re.findall(r"\\b\\d{2}[./-]\\d{2}[./-]\\d{4}\\b", metin),
-        "sayilar": re.findall(r"-?\\d+(?:\\.\\d+)?", metin),
-    }
-
-
-if __name__ == "__main__":
-    print(metinden_desen_cikar("Test: dev@ornek.com — Tarih: 22.12.2026 — Skor: 98.5"))`,
-      usageHint: 'Düzenli ifadelerle e-posta, tarih ve sayı ayıklayan Python modülü.',
-    };
-  }
-
-  if (intent.archetype === 'universal-module') {
-    const fnName = toSafeIdentifier(
-      intent.rawPrompt.replace(/^(?:python|py)\s+ile\s+/i, '').split(/\s+/).slice(0, 3).join('_'),
-      'ozel_cozum'
-    );
-    const rawNums = (intent.rawPrompt.match(/\d+(?:[.,]\d+)?/g) ?? []).map((n) => Number(n.replace(',', '.'))).filter(Number.isFinite);
-    const factor = rawNums.length > 0 ? rawNums[0] : 1.15;
-    return {
-      code: `from typing import Dict
-
-
-def ${fnName}(deger: float, katsayi: float = ${factor}) -> Dict[str, object]:
-    sonuc = round(float(deger) * float(katsayi), 4)
-    return {
-        "konu": "${intent.title.replace(/"/g, '\\"')}",
-        "girdi": float(deger),
-        "katsayi": float(katsayi),
-        "sonuc": sonuc,
-        "durum": "gecerli" if sonuc >= 0 else "sinir_disi",
-    }
-
-
-if __name__ == "__main__":
-    print(${fnName}(120.0))`,
-      usageHint: `"${intent.title}" isteğinize özel oluşturulmuş Python çözüm modülü.`,
+    print(toplu_${fnName}([120.0, 85.0, 145.0]))`,
+      usageHint: `"${intent.title}" isteğinize özel çoklu senaryo ve istatistik destekli Python modülü.`,
     };
   }
 
@@ -2543,38 +2545,6 @@ export function buildCodeLocally(params: {
       discountRate: intent.discountRate,
     };
     switch (intent.archetype) {
-      case 'regex-lab':
-        code = buildRegexLabHtml(htmlOpts);
-        usageHint = 'Düzenli ifadeleri canlı test edip yakalama gruplarını inceleyebilirsiniz.';
-        break;
-      case 'encoding-studio':
-        code = buildEncodingStudioHtml(htmlOpts);
-        usageHint = 'JSON biçimlendirme, Base64/URL kodlama ve FNV-1a özet alma aracını deneyin.';
-        break;
-      case 'generator-app':
-        code = buildGeneratorStudioHtml(htmlOpts);
-        usageHint = 'Kriptografik güvenli parola ve UUID v4 üretecini Canlı Önizleme sekmesinde kullanın.';
-        break;
-      case 'markdown-studio':
-        code = buildMarkdownStudioHtml(htmlOpts);
-        usageHint = 'XSS riski olmadan Markdown metinlerinizi canlı önizleyin.';
-        break;
-      case 'color-studio':
-        code = buildColorStudioHtml(htmlOpts);
-        usageHint = 'Renk seçip WCAG AA / AAA kontrast oranını anlık test edebilirsiniz.';
-        break;
-      case 'chart-studio':
-        code = buildChartStudioHtml(htmlOpts);
-        usageHint = 'Dinamik veri noktaları ekleyip SVG çubuk grafik üretebilirsiniz.';
-        break;
-      case 'game-app':
-        code = buildGameAppHtml(htmlOpts);
-        usageHint = 'Bilgisayara karşı veya iki oyunculu XOX oyununu hemen oynayabilirsiniz.';
-        break;
-      case 'universal-web-tool':
-        code = buildUniversalInteractiveHtml({ ...htmlOpts, rawPrompt: params.prompt });
-        usageHint = `"${intent.title}" isteğiniz için dinamik parametreli etkileşimli web aracı oluşturuldu.`;
-        break;
       case 'regex-lab':
         code = buildRegexLabHtml(htmlOpts);
         usageHint = 'Düzenli ifadeleri canlı test edip yakalama gruplarını inceleyebilirsiniz.';
