@@ -67,6 +67,7 @@ interface FlashVerifyResponse {
   longContext: {
     seqLen: number;
     contextMultiplierVs256: number;
+    attentionWindowSize: number;
     dModel: number;
     nHeads: number;
     nKvHeads: number;
@@ -527,8 +528,8 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
               <span>1. FlashAttention-2 O(T) &amp; 45×+ Sparse SwiGLU-MoE (Adafactor Rank-1 + Muon)</span>
             </div>
             <p className="mt-0.5 text-xs text-[#64748B]">
-              Float32Array ağırlık + Top-2 seyrek uzman gradyanı + 5 adımlı Newton-Schulz matris ortogonalizasyonuyla{' '}
-              <b>211.7M+ parametre</b> ve <b>11.520 token (45×)</b> bağlam bellek taşmadan CPU’da çalışır.
+              MoE parametre/bellek hesabı ile FlashAttention stres testi ayrı ölçümlerdir. <b>211.7M+ parametre</b> analitik model boyutudur;{' '}
+              <b>11.520 token</b> testi 256-token kayan pencere kullanan bağımsız çekirdek testidir. Tam MoE modelinin bu uzunlukta uçtan uca eğitimi kanıtlanmış değildir.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -686,11 +687,11 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
               </b>
             </div>
             <div>
-              Uzun Bağlam: <b>{flashRes.longContext.seqLen.toLocaleString('tr-TR')}</b> ({flashRes.longContext.contextMultiplierVs256}×)
+              Dizi / pencere: <b>{flashRes.longContext.seqLen.toLocaleString('tr-TR')}</b> / {flashRes.longContext.attentionWindowSize} token ({flashRes.longContext.contextMultiplierVs256}× dizi)
             </div>
             <div>
-              Ayrılan O(T): <b>{formatBytes(flashRes.longContext.flashBytesAllocated)}</b> vs{' '}
-              {formatBytes(flashRes.longContext.denseEquivalentBytes)}
+              Çekirdek belleği (Q/K/V hariç): <b>{formatBytes(flashRes.longContext.flashBytesAllocated)}</b> vs{' '}
+              {formatBytes(flashRes.longContext.denseEquivalentBytes)} yoğun dikkat
             </div>
             <div>
               Bellek Kazancı: <b className="text-[#15803D]">%{flashRes.longContext.memorySavedPct}</b> ({flashRes.longContext.durationMs} ms)
