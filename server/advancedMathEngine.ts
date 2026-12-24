@@ -2039,6 +2039,7 @@ export interface GrpoResult {
   meanRewardBefore: number;
   meanRewardAfter: number;
   meanKlDiv: number;
+  maxInitialRatioError: number;
   gradNorm: number;
   candidates: GrpoCandidateTrace[];
   durationMs: number;
@@ -2081,6 +2082,28 @@ export function runGrpoAlignmentStep(params: {
   }
 
   const sampled: SampledCand[] = [];
+  const maskedPolicyDistribution = (logits: Float64Array, allowEos: boolean): Float64Array => {
+    const probs = new Float64Array(V);
+    let maxLogit = -Infinity;
+    for (let v = 0; v < V; v++) {
+      if (v === PAD_ID || v === BOS_ID || (!allowEos && v === EOS_ID)) continue;
+      if (logits[v] > maxLogit) maxLogit = logits[v];
+    }
+    let sum = 0;
+    for (let v = 0; v < V; v++) {
+      if (v === PAD_ID || v === BOS_ID || (!allowEos && v === EOS_ID)) continue;
+      const p = Math.exp(Math.max(-40, Math.min(40, logits[v] - maxLogit)));
+      probs[v] = p;
+      sum += p;
+    }
+    if (!(sum > 0) || !Number.isFinite(sum)) {
+      throw new Error('GRPO policy distribution has no finite probability mass.');
+    }
+    for (let v = 0; v < V; v++) probs[v] /= sum;
+    return probs;
+  };
+
+  let maxInitialRatioError = 0;
   for (let g = 0; g < G; g++) {
     const kv = createKvCache(st.cfg, promptIds.length + maxNew + 4);
     let lastLogits: Float64Array | null = null;
@@ -2088,48 +2111,41 @@ export function runGrpoAlignmentStep(params: {
       lastLogits = transformerStepWithKvCache(st.cfg, st.weights, kv, tid, V);
     }
 
+  const maskedPolicyDistribution = (logits: Float64Array, allowEos: boolean): Float64Array => {
+    const probs = new Float64Array(V);
+    let maxLogit = -Infinity;
+    for (let v = 0; v < V; v++) {
+      if (v === PAD_ID || v === BOS_ID || (!allowEos && v === EOS_ID)) continue;
+      if (logits[v] > maxLogit) maxLogit = logits[v];
+    }
+    let sum = 0;
+    for (let v = 0; v < V; v++) {
+      if (v === PAD_ID || v === BOS_ID || (!allowEos && v === EOS_ID)) continue;
+      const p = Math.exp(Math.max(-40, Math.min(40, logits[v] - maxLogit)));
+      probs[v] = p;
+      sum += p;
+    }
+    if (!(sum > 0) || !Number.isFinite(sum)) {
+      throw new Error('GRPO policy distribution has no finite probability mass.');
+    }
+    for (let v = 0; v < V; v++) probs[v] /= sum;
+    return probs;
+  };
+
     const genIds: number[] = [];
     const oldTokenProbs: number[] = [];
-    const temp = 0.55 + g * 0.15; // kontrollü grup çeşitliliği
 
     for (let step = 0; step < maxNew && lastLogits; step++) {
-      let mx = -Infinity;
+      // Sample and store probabilities from the same masked pi_old distribution.
+      const probs = maskedPolicyDistribution(lastLogits, step >= 2);
+      const u = ((Math.sin((g + 1) * 97.13 + (step + 1) * 31.7 + st.step * 17.3) + 1) * 0.5) % 1;
+      let acc = 0;
+      let chosen = V - 1;
       for (let v = 0; v < V; v++) {
-        if (v === PAD_ID || v === BOS_ID) continue;
-        if (v === EOS_ID && step < 2) continue;
-        const sc = lastLogits[v] / temp;
-        if (sc > mx) mx = sc;
-      }
-      const probs = new Float64Array(V);
-      let sum = 0;
-      for (let v = 0; v < V; v++) {
-        if (v === PAD_ID || v === BOS_ID || (v === EOS_ID && step < 2)) continue;
-        const p = Math.exp(Math.max(-40, Math.min(40, lastLogits[v] / temp - mx)));
-        probs[v] = p;
-        sum += p;
-      }
-      for (let v = 0; v < V; v++) probs[v] /= Math.max(1e-12, sum);
-
-      // İlk aday greedy (en olası), diğerleri sıcaklıklı örnekleme
-      let chosen = 0;
-      if (g === 0 && step === 0) {
-        let bestP = -1;
-        for (let v = 0; v < V; v++) {
-          if (probs[v] > bestP) {
-            bestP = probs[v];
-            chosen = v;
-          }
-        }
-      } else {
-        const u = ((Math.sin((g + 1) * 97.13 + (step + 1) * 31.7 + st.step * 17.3) + 1) * 0.5) % 1;
-        let acc = 0;
-        chosen = V - 1;
-        for (let v = 0; v < V; v++) {
-          acc += probs[v];
-          if (u <= acc) {
-            chosen = v;
-            break;
-          }
+        acc += probs[v];
+        if (u <= acc) {
+          chosen = v;
+          break;
         }
       }
       genIds.push(chosen);
@@ -2165,7 +2181,6 @@ export function runGrpoAlignmentStep(params: {
   // 3. Politika + Referans KL + Analitik Logit Gradyanı Birikimi (GRPO Amaç Fonksiyonu)
   const totalGrads = createZeroGradsExportHelper(st.weights);
   const candTraces: GrpoCandidateTrace[] = [];
-  let totalKlAll = 0;
 
   for (let g = 0; g < G; g++) {
     const c = sampled[g];
@@ -2176,39 +2191,45 @@ export function runGrpoAlignmentStep(params: {
     const dLogits = new Float64Array(c.fullIds.length * V);
     const genLen = Math.max(1, c.genIds.length);
     const invWeight = 1 / (G * genLen);
-    let candKl = 0;
 
     for (let t = promptIds.length - 1; t < c.fullIds.length - 1; t++) {
       const targetId = c.fullIds[t + 1];
-      if (targetId === PAD_ID) continue;
-      const off = t * V;
-      const pCur = Math.max(1e-12, cacheCur.probs[off + targetId]);
-      const pRef = Math.max(1e-12, cacheRef.probs[off + targetId]);
-      const pOld = Math.max(1e-12, c.oldTokenProbs[t - (promptIds.length - 1)] ?? pCur);
-
+      const genStep = t - (promptIds.length - 1);
+      const pCurDist = maskedPolicyDistribution(cacheCur.logits.subarray(t * V, (t + 1) * V), genStep >= 2);
+      const pRefDist = maskedPolicyDistribution(cacheRef.logits.subarray(t * V, (t + 1) * V), genStep >= 2);
+      const pCur = Math.max(1e-12, pCurDist[targetId]);
+      const pOld = Math.max(1e-12, c.oldTokenProbs[genStep] ?? pCur);
       const ratio = pCur / pOld;
+      maxInitialRatioError = Math.max(maxInitialRatioError, Math.abs(ratio - 1));
+
       const unclipped = ratio * adv;
       const clippedRatio = Math.max(1 - clipEps, Math.min(1 + clipEps, ratio));
       const clipped = clippedRatio * adv;
       const isClipped = (adv >= 0 && unclipped > clipped) || (adv < 0 && unclipped < clipped);
 
-      // Schulman unbiased KL: r_ref = p_ref / p_cur; D_KL = r_ref - log(r_ref) - 1
-      const rRef = Math.min(50, pRef / pCur);
-      const kl = Math.max(0, rRef - Math.log(Math.max(1e-12, rRef)) - 1);
-      candKl += kl / genLen;
-
-      // Analitik türev (minimize -J_GRPO):
-      // Surrogate gradyanı d(-ratio * adv)/d(log p_cur) = -(ratio * adv) (kırpılmadıysa)
-      // KL gradyanı d(beta * D_KL)/d(log p_cur) = beta * (1 - p_ref / p_cur)
-      const dLogP = (isClipped ? 0 : -ratio * adv) + betaKl * (1 - rRef);
+      // Exact categorical forward KL: sum_v pi(v) * log(pi(v) / pi_ref(v)).
+      let kl = 0;
       for (let v = 0; v < V; v++) {
+        if (pCurDist[v] > 0) {
+          kl += pCurDist[v] * Math.log(pCurDist[v] / Math.max(1e-12, pRefDist[v]));
+        }
+      }
+      // d KL(pi || pi_ref) / d logits_v = pi_v * (log(pi_v/pi_ref_v) - KL).
+      const policyLogProbGrad = isClipped ? 0 : -ratio * adv;
+      for (let v = 0; v < V; v++) {
+        const p = pCurDist[v];
+        if (p === 0) {
+          dLogits[t * V + v] = 0;
+          continue;
+        }
         const y = v === targetId ? 1 : 0;
-        dLogits[off + v] = dLogP * (cacheCur.probs[off + v] - y) * invWeight;
+        const policyGrad = policyLogProbGrad * (p - y);
+        const klGrad = betaKl * p * (Math.log(p / Math.max(1e-12, pRefDist[v])) - kl);
+        dLogits[t * V + v] = (policyGrad + klGrad) * invWeight;
       }
     }
 
     transformerBackwardFromLogitGrad(st.cfg, st.weights, totalGrads, cacheCur, dLogits, V);
-    totalKlAll += candKl / G;
 
     candTraces.push({
       candidateIndex: g,
@@ -2226,18 +2247,26 @@ export function runGrpoAlignmentStep(params: {
   const refs = collectParamRefs(st.weights, totalGrads, st.adamM, st.adamV);
   const gradNorm = applyOptimizerStep(refs, 'adamw', st.step, lr, 0.01);
 
-  // Güncelleme sonrası değerlendirme (greedy + grup ortalaması ölçümü)
+  // Güncelleme sonrası gerçek forward-KL ve aynı adaylar üzerindeki ödül ölçümü.
   let rewardAfterSum = 0;
-  for (const c of sampled) {
+  let totalKlAll = 0;
+  for (let g = 0; g < G; g++) {
+    const c = sampled[g];
     const postCache = transformerForward(st.cfg, st.weights, c.fullIds, V);
+    const refCache = transformerForward(st.cfg, refWeights, c.fullIds, V);
     const btPost = sigmoid(scoreWithRewardHead(st.cfg, st.weights, rewardHead, c.fullIds, V).score);
-    // Ayrıca hedef token olasılıklarındaki log-prob değişimiyle beklenen ödülü tart
-    let logProbSum = 0;
+    let candidateKl = 0;
     for (let t = promptIds.length - 1; t < c.fullIds.length - 1; t++) {
-      logProbSum += Math.log(Math.max(1e-12, postCache.probs[t * V + c.fullIds[t + 1]]));
+      const genStep = t - (promptIds.length - 1);
+      const pPost = maskedPolicyDistribution(postCache.logits.subarray(t * V, (t + 1) * V), genStep >= 2);
+      const pRef = maskedPolicyDistribution(refCache.logits.subarray(t * V, (t + 1) * V), genStep >= 2);
+      for (let v = 0; v < V; v++) {
+        if (pPost[v] > 0) candidateKl += (pPost[v] * Math.log(pPost[v] / Math.max(1e-12, pRef[v]))) / Math.max(1, c.genIds.length);
+      }
     }
-    const probWeight = Math.exp(Math.max(-20, logProbSum / Math.max(1, c.genIds.length)));
-    rewardAfterSum += (0.65 * c.verifiableScore + 0.35 * btPost) * (0.85 + 0.3 * probWeight);
+    candTraces[g].meanKl = Number(candidateKl.toFixed(5));
+    totalKlAll += candidateKl / G;
+    rewardAfterSum += 0.65 * c.verifiableScore + 0.35 * btPost;
   }
   const meanAfter = Number((rewardAfterSum / G).toFixed(4));
 
@@ -2263,6 +2292,7 @@ export function runGrpoAlignmentStep(params: {
     meanRewardBefore: Number(meanBefore.toFixed(4)),
     meanRewardAfter: meanAfter,
     meanKlDiv: Number(totalKlAll.toFixed(5)),
+    maxInitialRatioError: Number(maxInitialRatioError.toExponential(3)),
     gradNorm,
     candidates: candTraces,
     durationMs: Math.max(1, Math.round(performance.now() - t0)),
