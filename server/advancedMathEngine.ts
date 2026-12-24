@@ -1721,7 +1721,8 @@ export async function runRingZero2DistributedTrain(params: {
       }
       totalComputeMs += stepRes.reduce((mx, r) => Math.max(mx, r.computeMs), 0);
       totalRingCommMs += stepRes.reduce((mx, r) => Math.max(mx, r.ringCommMs), 0);
-      zero2OptBytesPerWorker = stepRes[0]?.zero2OptimizerBytes ?? 0;
+      // Report the largest shard, not an arbitrary rank, as the conservative per-worker memory requirement.
+      zero2OptBytesPerWorker = stepRes.reduce((maxBytes, result) => Math.max(maxBytes, result.zero2OptimizerBytes), 0);
       if (stepRes[0]?.updatedFlatWeights) {
         flatWeights = stepRes[0].updatedFlatWeights;
       }
