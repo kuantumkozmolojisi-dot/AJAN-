@@ -27,6 +27,50 @@ export interface FlashAttnConfig {
   windowSize?: number; // isteğe bağlı kayan pencere; tanımsızsa tam causal
 }
 
+function validateFlashAttentionInputs(
+  q: Float64Array,
+  k: Float64Array,
+  v: Float64Array,
+  cfg: FlashAttnConfig,
+  out?: Float64Array,
+  logSumExp?: Float64Array,
+  dOut?: Float64Array
+): void {
+  const { seqLen, nHeads, nKvHeads, headDim } = cfg;
+  const isPositiveInt = (n: number) => Number.isSafeInteger(n) && n > 0;
+  if (![seqLen, nHeads, nKvHeads, headDim].every(isPositiveInt)) {
+    throw new RangeError('FlashAttention dimensions must be positive safe integers.');
+  }
+  if (nHeads % nKvHeads !== 0) {
+    throw new RangeError('FlashAttention requires nHeads to be divisible by nKvHeads.');
+  }
+  if (cfg.scale !== undefined && (!Number.isFinite(cfg.scale) || cfg.scale <= 0)) {
+    throw new RangeError('FlashAttention scale must be a finite positive number.');
+  }
+  for (const [name, value] of [['blockR', cfg.blockR], ['blockC', cfg.blockC], ['windowSize', cfg.windowSize]] as const) {
+    if (value !== undefined && (!isPositiveInt(value))) {
+      throw new RangeError(`FlashAttention ${name} must be a positive integer.`);
+    }
+  }
+  const qLength = seqLen * nHeads * headDim;
+  const kvLength = seqLen * nKvHeads * headDim;
+  if (!Number.isSafeInteger(qLength) || !Number.isSafeInteger(kvLength)) {
+    throw new RangeError('FlashAttention tensor dimensions exceed safe indexing limits.');
+  }
+  if (q.length !== qLength || k.length !== kvLength || v.length !== kvLength) {
+    throw new RangeError('FlashAttention Q/K/V tensor lengths do not match the supplied dimensions.');
+  }
+  if (out && out.length !== qLength) {
+    throw new RangeError('FlashAttention output tensor length does not match Q.');
+  }
+  if (dOut && dOut.length !== qLength) {
+    throw new RangeError('FlashAttention dOut tensor length does not match Q.');
+  }
+  if (logSumExp && logSumExp.length !== seqLen * nHeads) {
+    throw new RangeError('FlashAttention logSumExp length does not match seqLen × nHeads.');
+  }
+}
+
 export interface FlashAttnForwardResult {
   out: Float64Array;      // [T * nHeads * headDim]
   logSumExp: Float64Array; // [nHeads * T]  --> O(T) bellek!
@@ -41,6 +85,7 @@ export function flashAttentionForward(
   v: Float64Array, // [T * nKvHeads * headDim]
   cfg: FlashAttnConfig
 ): FlashAttnForwardResult {
+  validateFlashAttentionInputs(q, k, v, cfg);
   const T = cfg.seqLen;
   const H = cfg.nHeads;
   const KVH = cfg.nKvHeads;
@@ -163,7 +208,7 @@ export function flashAttentionForward(
     logSumExp,
     tileCount,
     bytesAllocated: out.byteLength + logSumExp.byteLength + scoresTile.byteLength * 2,
-    denseEquivalentBytes: H * T * T * 8 * 2,
+    denseEquivalentBytes: H * T * T * Float64Array.BYTES_PER_ELEMENT, // one reusable dense score/probability matrix
   };
 }
 
@@ -176,6 +221,7 @@ export function flashAttentionBackward(
   dOut: Float64Array,
   cfg: FlashAttnConfig
 ): { dQ: Float64Array; dK: Float64Array; dV: Float64Array } {
+  validateFlashAttentionInputs(q, k, v, cfg, out, logSumExp, dOut);
   const T = cfg.seqLen;
   const H = cfg.nHeads;
   const KVH = cfg.nKvHeads;
