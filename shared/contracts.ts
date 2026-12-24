@@ -877,6 +877,20 @@ export const LearningCenterCommunicateSchema = z.object({
   register: z.enum(['concise', 'explanatory', 'socratic', 'analytical']).optional().default('explanatory'),
 });
 
+// --- Unified Mind Hub (/api/unified/*) ---
+export const UnifiedThinkSchema = z.object({
+  message: z.string().min(1, 'Mesaj boş olamaz.').max(2400),
+  sessionId: z.string().min(1).max(64).optional().default('default'),
+});
+
+export const UnifiedFeedbackSchema = z.object({
+  turnId: z.string().min(1).max(120),
+  verdict: z.enum(['positive', 'negative']),
+  predictedConfidence: z.number().min(0).max(1).optional(),
+  correction: z.string().max(800).optional(),
+  sessionId: z.string().min(1).max(64).optional().default('default'),
+});
+
 export type BuildStreamEvent =
   | {
       type: 'build_started';

@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { createApp } from '../server.ts';
 import { resetNextGenDbForTests } from '../server/nextGenBrain.ts';
 import { resetAutonomousCenterForTests } from '../server/autonomousLearningCenter.ts';
+import { resetUnifiedMindForTests } from '../server/unifiedMindEngine.ts';
 import type { TokenVerifier } from '../server/auth.ts';
 import { runA1StaticDiscovery } from '../server/astAnalyzer.ts';
 import { buildCodeLocally } from '../server/localBuilder.ts';
@@ -3152,6 +3153,118 @@ test('59. Autonomous Real Learning Center: 50/hr automation, self-discovery, PPM
     if (prevCron !== undefined) process.env.CRON_SECRET = prevCron;
     else delete process.env.CRON_SECRET;
     resetAutonomousCenterForTests(prevBrPath);
+    resetBrainDbForTests(prevBrPath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('60. Birleşik Zeka Tek Merkez: öğrenme+mantık+kelime bağı tek akışta, SPPMI α=0.75, Beta-Binomial GA, Noisy-OR, Brier/ECE/Platt kalibrasyon ve spektral entropi (VERCEL=1)', async () => {
+  const prevBrPath = process.env.BRAIN_DB_PATH;
+  const prevVercel = process.env.VERCEL;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'um-t60-'));
+  const dbPath = path.join(tmpDir, 'brain_t60.db');
+  process.env.BRAIN_DB_PATH = dbPath;
+  process.env.VERCEL = '1';
+  resetBrainDbForTests(dbPath);
+  resetNextGenDbForTests(dbPath);
+  resetAutonomousCenterForTests(dbPath);
+  resetUnifiedMindForTests(dbPath);
+
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // 1. Tek giriş noktasından doğal öğretme -> hem bilgi ağı hem SPPMI hem mantık güncellenmeli
+    const t1 = await fetch(`${baseUrl}/api/unified/think`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: 'Critical thinking reduces cognitive bias. Cognitive bias causes poor judgment. Elma kırmızı bir meyvedir.',
+        sessionId: 't60',
+      }),
+    });
+    assert.equal(t1.status, 200);
+    const j1 = (await t1.json()) as {
+      evidence: {
+        kind: string;
+        factsLearned: number;
+        logicRulesAdded: number;
+        calibratedConfidence: number;
+        credibleInterval: { ciLow: number; ciHigh: number };
+      };
+      state: {
+        learning: { totalWordConnections: number; totalLogicRules: number };
+        math: { consistencyRatio: number; spectralEntropy: number; leadingEigenvalue: number };
+      };
+    };
+    assert.equal(j1.evidence.kind, 'teach');
+    assert.ok(j1.evidence.factsLearned >= 1);
+    assert.ok(j1.state.learning.totalWordConnections >= 10, 'Tek girişten SPPMI kelime ağı güncellenmeli');
+    assert.ok(j1.state.learning.totalLogicRules >= 1, 'Tek girişten mantık kuralları çıkarılmalı');
+    assert.ok(j1.evidence.credibleInterval.ciLow >= 0 && j1.evidence.credibleInterval.ciHigh <= 1);
+    assert.ok(j1.evidence.credibleInterval.ciLow <= j1.evidence.credibleInterval.ciHigh);
+
+    // 2. Mantık güçlendirme + spektral/graf metrikleri doğrulaması
+    const stRes = await fetch(`${baseUrl}/api/unified/strengthen`, { method: 'POST' });
+    assert.equal(stRes.status, 200);
+    const stJson = (await stRes.json()) as {
+      math: { consistencyRatio: number; closureGain: number; spectralEntropy: number; leadingEigenvalue: number };
+    };
+    assert.ok(stJson.math.consistencyRatio >= 0 && stJson.math.consistencyRatio <= 1);
+    assert.ok(stJson.math.spectralEntropy >= 0 && stJson.math.spectralEntropy <= 1);
+    assert.ok(stJson.math.leadingEigenvalue >= 0);
+
+    // 3. Birleşik çıkarım sorgusu -> Noisy-OR birleşik güven + Beta %95 GA + mantık izi
+    const t2 = await fetch(`${baseUrl}/api/unified/think`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'What does critical thinking reduce?', sessionId: 't60' }),
+    });
+    assert.equal(t2.status, 200);
+    const j2 = (await t2.json()) as {
+      evidence: {
+        turnId: string;
+        noisyOrEvidence: number;
+        calibratedConfidence: number;
+        reasoningSteps: string[];
+      };
+    };
+    assert.ok(j2.evidence.noisyOrEvidence > 0.3);
+    assert.ok(j2.evidence.reasoningSteps.length >= 2);
+
+    // 4. Online Platt/Brier/ECE kalibrasyon geri bildirimi
+    const fb1 = await fetch(`${baseUrl}/api/unified/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        turnId: j2.evidence.turnId,
+        verdict: 'positive',
+        predictedConfidence: j2.evidence.calibratedConfidence,
+        sessionId: 't60',
+      }),
+    });
+    assert.equal(fb1.status, 200);
+    const fbj = (await fb1.json()) as {
+      loraDeltaNorm: number;
+      calibration: { sampleCount: number; brierScore: number; ece: number; temperature: number };
+    };
+    assert.equal(fbj.calibration.sampleCount, 1);
+    assert.ok(fbj.calibration.brierScore >= 0 && fbj.calibration.brierScore <= 1);
+    assert.ok(fbj.calibration.ece >= 0 && fbj.calibration.ece <= 1);
+    assert.ok(fbj.calibration.temperature >= 0.45 && fbj.calibration.temperature <= 2.5);
+    assert.ok(fbj.loraDeltaNorm > 0);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
+    else delete process.env.VERCEL;
+    resetUnifiedMindForTests(prevBrPath);
+    resetAutonomousCenterForTests(prevBrPath);
+    resetNextGenDbForTests(prevBrPath);
     resetBrainDbForTests(prevBrPath);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

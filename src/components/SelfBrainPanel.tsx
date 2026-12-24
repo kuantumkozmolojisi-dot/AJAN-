@@ -22,8 +22,10 @@ import { TransformerLab } from './TransformerLab';
 import { FrontierLab } from './FrontierLab';
 import { NextGenChatPanel } from './NextGenChatPanel';
 import { LearningCenterPanel } from './LearningCenterPanel';
+import { UnifiedMindPanel } from './UnifiedMindPanel';
 import { fetchJsonSafe } from '../lib/safeFetch';
 
+type TopView = 'hub' | 'labs';
 type WorkspaceTab = 'center' | 'chat' | 'learn' | 'frontier' | 'gpt' | 'memory';
 type TeachMode = 'text' | 'qa';
 type LangOption = 'HTML' | 'JavaScript' | 'TypeScript' | 'Python' | 'SQL';
@@ -139,6 +141,7 @@ const QUICK_PROBES = [
 ];
 
 export function SelfBrainPanel() {
+  const [view, setView] = useState<TopView>('hub');
   const [tab, setTab] = useState<WorkspaceTab>('center');
   const [teachMode, setTeachMode] = useState<TeachMode>('text');
 
@@ -460,78 +463,30 @@ export function SelfBrainPanel() {
           </p>
         </div>
 
-        <nav className="flex flex-wrap items-center gap-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-1">
+        <nav className="flex items-center gap-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-1">
           <button
             type="button"
-            onClick={() => setTab('center')}
-            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors ${
-              tab === 'center'
-                ? 'bg-white text-[#0F172A] shadow-sm'
-                : 'text-[#64748B] hover:text-[#0F172A]'
-            }`}
-          >
-            <Globe className="h-3.5 w-3.5" />
-            Learning Center
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('chat')}
-            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors ${
-              tab === 'chat'
-                ? 'bg-white text-[#0F172A] shadow-sm'
-                : 'text-[#64748B] hover:text-[#0F172A]'
-            }`}
-          >
-            <MessageSquare className="h-3.5 w-3.5" />
-            Sohbet &amp; Öğren
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('learn')}
-            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors ${
-              tab === 'learn'
+            onClick={() => setView('hub')}
+            className={`flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-[13px] font-medium transition-colors ${
+              view === 'hub'
                 ? 'bg-white text-[#0F172A] shadow-sm'
                 : 'text-[#64748B] hover:text-[#0F172A]'
             }`}
           >
             <Sparkles className="h-3.5 w-3.5" />
-            Bilgi Ağı
+            Birleşik Zeka
           </button>
           <button
             type="button"
-            onClick={() => setTab('frontier')}
-            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors ${
-              tab === 'frontier'
+            onClick={() => setView('labs')}
+            className={`flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-[13px] font-medium transition-colors ${
+              view === 'labs'
                 ? 'bg-white text-[#0F172A] shadow-sm'
                 : 'text-[#64748B] hover:text-[#0F172A]'
             }`}
           >
             <Layers className="h-3.5 w-3.5" />
-            İleri Motorlar
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('gpt')}
-            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors ${
-              tab === 'gpt'
-                ? 'bg-white text-[#0F172A] shadow-sm'
-                : 'text-[#64748B] hover:text-[#0F172A]'
-            }`}
-          >
-            <Cpu className="h-3.5 w-3.5" />
-            GPT &amp; Lab
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('memory')}
-            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors ${
-              tab === 'memory'
-                ? 'bg-white text-[#0F172A] shadow-sm'
-                : 'text-[#64748B] hover:text-[#0F172A]'
-            }`}
-          >
-            <Database className="h-3.5 w-3.5" />
-            Hafıza &amp; Yedek
+            Araçlar &amp; Lab
           </button>
         </nav>
       </header>
@@ -542,18 +497,51 @@ export function SelfBrainPanel() {
         </div>
       )}
 
+      {/* ANA TEK MERKEZ: Birleşik Öğrenme, Mantık, Kelime Ağı & Matematik */}
+      {view === 'hub' && (
+        <UnifiedMindPanel onKnowledgeChanged={() => void refreshLists()} />
+      )}
+
+      {/* İKİNCİL RAF: Detaylı Laboratuvar ve Araçlar */}
+      {view === 'labs' && (
+        <div className="flex flex-wrap items-center gap-1 border-b border-[#E2E8F0] pb-2">
+          {[
+            { id: 'center' as const, label: 'Otomasyon & Kelime', icon: Globe },
+            { id: 'chat' as const, label: 'Sohbet & Öğren', icon: MessageSquare },
+            { id: 'learn' as const, label: 'Bilgi Tablosu', icon: Sparkles },
+            { id: 'frontier' as const, label: '16 İleri Motor', icon: Layers },
+            { id: 'gpt' as const, label: 'GPT Lab', icon: Cpu },
+            { id: 'memory' as const, label: 'Hafıza & Yedek', icon: Database },
+          ].map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setTab(id)}
+              className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[12.5px] font-medium transition-colors ${
+                tab === id
+                  ? 'bg-[#0F172A] text-white'
+                  : 'text-[#64748B] hover:bg-[#F1F5F9] hover:text-[#0F172A]'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* TAB -1: AUTONOMOUS REAL LEARNING CENTER */}
-      {tab === 'center' && (
+      {view === 'labs' && tab === 'center' && (
         <LearningCenterPanel onKnowledgeChanged={() => void refreshLists()} />
       )}
 
       {/* TAB 0: YENİ NESİL SOHBET & SÜREKLİ ÖĞRENME */}
-      {tab === 'chat' && (
+      {view === 'labs' && tab === 'chat' && (
         <NextGenChatPanel onKnowledgeChanged={() => void refreshLists()} />
       )}
 
       {/* TAB 1: BİLGİ AĞI */}
-      {tab === 'learn' && (
+      {view === 'labs' && tab === 'learn' && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
             {/* Sol: Öğret */}
@@ -938,21 +926,21 @@ export function SelfBrainPanel() {
       )}
 
       {/* TAB 2: İLERİ MOTORLAR (16 Algoritma) */}
-      {tab === 'frontier' && (
+      {view === 'labs' && tab === 'frontier' && (
         <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 sm:p-5">
           <FrontierLab />
         </div>
       )}
 
       {/* TAB 3: GPT & LABORATUVAR */}
-      {tab === 'gpt' && (
+      {view === 'labs' && tab === 'gpt' && (
         <div className="rounded-xl border border-[#E2E8F0] bg-white p-2 sm:p-4">
           <TransformerLab />
         </div>
       )}
 
       {/* TAB 3: KOD HAFIZASI & YEDEK */}
-      {tab === 'memory' && (
+      {view === 'labs' && tab === 'memory' && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           <section className="space-y-4 rounded-xl border border-[#E2E8F0] bg-white p-5 lg:col-span-5">
             <h2 className="text-[15px] font-semibold text-[#0F172A]">Eğitim &amp; Yedek</h2>

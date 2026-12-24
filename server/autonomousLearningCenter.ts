@@ -1017,25 +1017,35 @@ function indexWordConnections(db: DatabaseSync, title: string, text: string): { 
   const grandTotalCooc = Math.max(1, getTotalCoocPairs(db) + totalCoocAdded);
   setMeta(db, 'total_cooc', String(grandTotalCooc));
 
-  // Recompute exact PPMI for all touched edges
-  const totalWordTokensRow = db.prepare('SELECT COALESCE(SUM(total_count), 1) as s FROM alc_word_freq').get() as { s: number };
-  const totalWordTokens = Math.max(1, totalWordTokensRow.s);
+  // Recompute Context-Distribution-Smoothed Shifted Positive PMI (SPPMI, Levy & Goldberg 2015)
+  // P_alpha(w) = c(w)^alpha / sum_u c(u)^alpha with alpha = 0.75 reduces rare-word bias
+  const ALPHA_CDS = 0.75;
+  const SHIFT_K = 1.25; // slight shift suppresses weak accidental co-occurrences
+  const totalSmoothedRow = db
+    .prepare('SELECT COALESCE(SUM(POWER(total_count, ?)), 1) as s FROM alc_word_freq')
+    .get(ALPHA_CDS) as { s: number } | undefined;
+  let totalSmoothed = totalSmoothedRow?.s ?? 0;
+  if (!Number.isFinite(totalSmoothed) || totalSmoothed <= 0) {
+    // Fallback for SQLite builds without POWER(): compute in JS over bounded vocab
+    const allCounts = db.prepare('SELECT total_count FROM alc_word_freq').all() as Array<{ total_count: number }>;
+    totalSmoothed = allCounts.reduce((acc, r) => acc + Math.pow(Math.max(1, r.total_count), ALPHA_CDS), 0) || 1;
+  }
   const getFreq = db.prepare('SELECT total_count FROM alc_word_freq WHERE word = ?');
   const getPair = db.prepare('SELECT count FROM alc_word_cooc WHERE w1 = ? AND w2 = ?');
   const updatePpmi = db.prepare('UPDATE alc_word_cooc SET ppmi = ? WHERE w1 = ? AND w2 = ?');
 
   for (const [key] of topPairs) {
     const [w1, w2] = key.split('\t');
-    const c1 = (getFreq.get(w1) as { total_count: number } | undefined)?.total_count ?? 1;
-    const c2 = (getFreq.get(w2) as { total_count: number } | undefined)?.total_count ?? 1;
-    const c12 = (getPair.get(w1, w2) as { count: number } | undefined)?.count ?? 1;
+    const c1 = Math.max(1, (getFreq.get(w1) as { total_count: number } | undefined)?.total_count ?? 1);
+    const c2 = Math.max(1, (getFreq.get(w2) as { total_count: number } | undefined)?.total_count ?? 1);
+    const c12 = Math.max(1, (getPair.get(w1, w2) as { count: number } | undefined)?.count ?? 1);
 
-    const p12 = c12 / grandTotalCooc;
-    const p1 = c1 / totalWordTokens;
-    const p2 = c2 / totalWordTokens;
-    const rawPmi = Math.log2((p12 + 1e-12) / (Math.max(p1 * p2, 1e-12)));
-    // Slight length-smoothed positive PMI so meaningful pairs stand out cleanly
-    const ppmi = round4(clamp(rawPmi, 0, 12));
+    // Dirichlet-smoothed joint probability + context distribution smoothed marginals
+    const p12 = (c12 + 0.15) / (grandTotalCooc + 0.15 * Math.max(1, topPairs.length));
+    const p1Alpha = Math.pow(c1, ALPHA_CDS) / totalSmoothed;
+    const p2Alpha = Math.pow(c2, ALPHA_CDS) / totalSmoothed;
+    const sppmi = Math.log2((p12 + 1e-12) / Math.max(p1Alpha * p2Alpha, 1e-12)) - Math.log2(SHIFT_K);
+    const ppmi = round4(clamp(sppmi, 0, 12));
     updatePpmi.run(ppmi, w1, w2);
   }
 
@@ -1071,8 +1081,31 @@ function cleanPhrase(raw: string): string {
     .trim();
 }
 
-function bayesianConfidence(support: number, contradict: number): number {
-  return round4((support + 1) / (support + contradict + 2));
+// Beta-Binomial posterior mean with weakly informative prior (alpha0=1.5, beta0=1.0)
+export function bayesianConfidence(support: number, contradict: number): number {
+  const alpha = support + 1.5;
+  const beta = contradict + 1.0;
+  return round4(alpha / (alpha + beta));
+}
+
+export function betaCredibleStats(support: number, contradict: number): {
+  mean: number;
+  variance: number;
+  ciLow: number;
+  ciHigh: number;
+} {
+  const alpha = support + 1.5;
+  const beta = contradict + 1.0;
+  const sum = alpha + beta;
+  const mean = alpha / sum;
+  const variance = (alpha * beta) / (sum * sum * (sum + 1));
+  const halfWidth = 1.96 * Math.sqrt(variance);
+  return {
+    mean: round4(mean),
+    variance: round4(variance),
+    ciLow: round4(clamp(mean - halfWidth, 0, 1)),
+    ciHigh: round4(clamp(mean + halfWidth, 0, 1)),
+  };
 }
 
 function upsertLogicRule(
@@ -2014,7 +2047,14 @@ export function reasonLogically(rawQuery: string): LogicalReasoningResult {
     verdict = chainedConclusion
       ? chainedConclusion
       : `Based on learned logical rules, ${primary.antecedent} ${primary.predicate.toLowerCase().replace('_', ' ')} ${primary.consequent}.`;
-    confidence = round4(clamp(usedRules.reduce((s, r) => s + r.confidence, 0) / usedRules.length, 0.2, 0.98));
+    // Noisy-OR aggregation over independent supporting rule probabilities,
+    // damped by contradiction penalty if conflicts exist.
+    const failureProb = usedRules
+      .slice(0, 5)
+      .reduce((acc, r) => acc * (1 - clamp(r.confidence * (r.derived ? 0.92 : 1), 0.05, 0.96)), 1);
+    const noisyOr = 1 - failureProb;
+    const contradictionPenalty = Math.pow(0.84, relevantContradictions.length);
+    confidence = round4(clamp(noisyOr * contradictionPenalty, 0.15, 0.98));
     groundedness = round4(clamp(usedRules.length / Math.max(2, tokens.length * 0.6), 0.55, 1));
   } else if (tokens.length >= 2) {
     const bridge = findWordBridge(tokens[0], tokens[tokens.length - 1]);
@@ -2337,5 +2377,155 @@ export function getLearningCenterStatus(): LearningCenterStatus {
     topLogicRules,
     contradictions,
     recentRuns,
+  };
+}
+
+/**
+ * Single-entry hook used by the Unified Mind Engine so every user teaching,
+ * analogy, or correction immediately updates SPPMI word links, formal logic rules,
+ * forward-chaining closure, and self-discovery topic queue in one place.
+ */
+export function ingestTextIntoLearningCenter(params: {
+  title: string;
+  domain: string;
+  text: string;
+}): { wordsIndexed: number; connectionsAdded: number; logicRulesAdded: number; derivedAdded: number; newTopics: string[] } {
+  const db = ensureAlcDb();
+  const cfg = getConfigInternal(db);
+  const { wordsIndexed, connectionsAdded } = indexWordConnections(db, params.title, params.text);
+  const logicRulesAdded = extractAndStoreLogicRules(db, params.text);
+  const strength = logicRulesAdded > 0 ? runLogicStrengtheningPass() : { derivedAdded: 0 };
+  const newTopics = discoverNextTopics(db, params.title, params.text, [], cfg.autoExpandTopics);
+  return {
+    wordsIndexed,
+    connectionsAdded,
+    logicRulesAdded,
+    derivedAdded: strength.derivedAdded,
+    newTopics,
+  };
+}
+
+/**
+ * Computes real spectral & logical math metrics over the live SPPMI word graph
+ * and formal logic rule base using deflated power iteration on the normalized
+ * affinity matrix (fast, bounded, pure TypeScript, 100% Vercel-safe).
+ */
+export function computeGraphMathMetrics(): {
+  consistencyRatio: number;
+  closureGain: number;
+  avgNodeDegree: number;
+  spectralEntropy: number;
+  leadingEigenvalue: number;
+  vocabSize: number;
+  edgeCount: number;
+  baseRules: number;
+  derivedRules: number;
+  contradictionsCount: number;
+} {
+  const db = ensureAlcDb();
+  const vocabSize = (db.prepare('SELECT COUNT(*) as c FROM alc_word_freq').get() as { c: number }).c;
+  const edgeCount = (db.prepare('SELECT COUNT(*) as c FROM alc_word_cooc').get() as { c: number }).c;
+  const baseRules = (db.prepare('SELECT COUNT(*) as c FROM alc_logic_rules WHERE derived = 0').get() as { c: number }).c;
+  const derivedRules = (db.prepare('SELECT COUNT(*) as c FROM alc_logic_rules WHERE derived = 1').get() as { c: number }).c;
+  const totalRules = baseRules + derivedRules;
+  const contradictionsCount = (db.prepare('SELECT COUNT(*) as c FROM alc_contradictions').get() as { c: number }).c;
+
+  const consistencyRatio = totalRules > 0 ? round4(clamp(1 - contradictionsCount / Math.max(1, totalRules), 0, 1)) : 1;
+  const closureGain = baseRules > 0 ? round4(derivedRules / baseRules) : 0;
+  const avgNodeDegree = vocabSize > 0 ? round4((2 * edgeCount) / vocabSize) : 0;
+
+  // Spectral entropy & leading eigenvalue via power iteration on top-K SPPMI subgraph
+  const topNodes = db.prepare(`
+    SELECT word FROM (
+      SELECT w1 as word, ppmi FROM alc_word_cooc
+      UNION ALL
+      SELECT w2 as word, ppmi FROM alc_word_cooc
+    )
+    GROUP BY word
+    ORDER BY SUM(ppmi) DESC
+    LIMIT 24
+  `).all() as Array<{ word: string }>;
+
+  const n = topNodes.length;
+  if (n < 3) {
+    return {
+      consistencyRatio,
+      closureGain,
+      avgNodeDegree,
+      spectralEntropy: 0,
+      leadingEigenvalue: 0,
+      vocabSize,
+      edgeCount,
+      baseRules,
+      derivedRules,
+      contradictionsCount,
+    };
+  }
+
+  const idx = new Map(topNodes.map((r, i) => [r.word, i]));
+  const adj: number[][] = Array.from({ length: n }, () => new Array(n).fill(0));
+  const deg = new Array<number>(n).fill(0);
+
+  const edges = db.prepare('SELECT w1, w2, ppmi FROM alc_word_cooc WHERE ppmi > 0 ORDER BY ppmi DESC LIMIT 400').all() as Array<{
+    w1: string;
+    w2: string;
+    ppmi: number;
+  }>;
+  for (const e of edges) {
+    const i = idx.get(e.w1);
+    const j = idx.get(e.w2);
+    if (i === undefined || j === undefined || i === j) continue;
+    adj[i][j] = e.ppmi;
+    adj[j][i] = e.ppmi;
+    deg[i] += e.ppmi;
+    deg[j] += e.ppmi;
+  }
+
+  // Symmetric normalized affinity S = D^(-1/2) A D^(-1/2)
+  const S: number[][] = Array.from({ length: n }, () => new Array(n).fill(0));
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < n; j++) {
+      if (adj[i][j] > 0 && deg[i] > 0 && deg[j] > 0) {
+        S[i][j] = adj[i][j] / Math.sqrt(deg[i] * deg[j]);
+      }
+    }
+  }
+
+  // Power iteration for leading eigenvalue λ_1
+  let v = new Array<number>(n).fill(1 / Math.sqrt(n));
+  let lambda1 = 0;
+  for (let it = 0; it < 20; it++) {
+    const next = new Array<number>(n).fill(0);
+    for (let i = 0; i < n; i++) {
+      let s = 0;
+      for (let j = 0; j < n; j++) s += S[i][j] * v[j];
+      next[i] = s;
+    }
+    const norm = Math.sqrt(next.reduce((a, b) => a + b * b, 0)) || 1e-9;
+    lambda1 = next.reduce((a, b, i) => a + b * v[i], 0);
+    v = next.map((x) => x / norm);
+  }
+
+  // Normalized Shannon entropy of weighted degree distribution (measures knowledge diversity)
+  const degSum = deg.reduce((a, b) => a + b, 0) || 1;
+  let H = 0;
+  for (const d of deg) {
+    if (d <= 0) continue;
+    const p = d / degSum;
+    H -= p * Math.log(p);
+  }
+  const spectralEntropy = round4(clamp(H / Math.max(Math.log(n), 1e-9), 0, 1));
+
+  return {
+    consistencyRatio,
+    closureGain,
+    avgNodeDegree,
+    spectralEntropy,
+    leadingEigenvalue: round4(Math.max(0, lambda1)),
+    vocabSize,
+    edgeCount,
+    baseRules,
+    derivedRules,
+    contradictionsCount,
   };
 }

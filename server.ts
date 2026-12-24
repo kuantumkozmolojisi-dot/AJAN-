@@ -37,6 +37,8 @@ import {
   LearningCenterUrlSchema,
   NextGenChatSchema,
   NextGenFeedbackSchema,
+  UnifiedFeedbackSchema,
+  UnifiedThinkSchema,
   TransformerArchitectureSchema,
   TransformerBenchmarkSchema,
   TransformerClusterPlanSchema,
@@ -154,6 +156,14 @@ import {
   synthesizeCommunication,
   updateLearningCenterConfig,
 } from './server/autonomousLearningCenter.ts';
+import {
+  getUnifiedMindState,
+  recordUnifiedFeedback,
+  resetUnifiedSession,
+  runUnifiedBenchmark,
+  runUnifiedStrengthening,
+  unifiedThinkAndLearn,
+} from './server/unifiedMindEngine.ts';
 import {
   GeminiServiceError,
   callGeminiText,
@@ -833,6 +843,87 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
       } catch (err) {
         res.status(500).json({ error: err instanceof Error ? err.message : 'Communication synthesis failed.' });
       }
+    }
+  );
+
+  // --- Unified Mind Hub (/api/unified/* — Tek Merkez) ---
+  app.get(
+    '/api/unified/state',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.slice(0, 64) : 'default';
+      try {
+        res.json(getUnifiedMindState(sessionId));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Birleşik durum yüklenemedi.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/unified/think',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    async (req: Request, res: Response) => {
+      const parsed = UnifiedThinkSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz mesaj.' });
+        return;
+      }
+      try {
+        res.json(await unifiedThinkAndLearn(parsed.data));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Birleşik düşünme başarısız.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/unified/feedback',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = UnifiedFeedbackSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz geri bildirim.' });
+        return;
+      }
+      try {
+        res.json(recordUnifiedFeedback(parsed.data));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Geri bildirim işlenemedi.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/unified/strengthen',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (_req: Request, res: Response) => {
+      try {
+        res.json(runUnifiedStrengthening());
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Mantık güçlendirme başarısız.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/unified/benchmark',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (_req: Request, res: Response) => {
+      try {
+        res.json(runUnifiedBenchmark());
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Kıyaslama testi başarısız.' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/unified/session',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.slice(0, 64) : 'default';
+      res.json(resetUnifiedSession(sessionId));
     }
   );
 
