@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { sendCachedJson } from './server/httpCache.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -192,6 +193,7 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
   app.use(express.json({ limit: '256kb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'public, max-age=10, stale-while-revalidate=30');
     const brain = getBrainStatus();
     res.json({
       ok: true,
@@ -202,7 +204,9 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
       sandbox: getSandboxCapabilities(),
       defaultStoreEnabled: false,
       authRequiredForTerminal: true,
-      workspacePersistence: 'sqlite+firestore',
+      workspacePersistence: process.env.VERCEL ? 'firestore-cloud-sync+instance-local-scratch' : 'sqlite+firestore',
+      modelPersistence: process.env.VERCEL ? 'instance-local-ephemeral' : 'local-sqlite-durable',
+      persistenceNote: process.env.VERCEL ? 'Vercel Function /tmp verisi kalıcı değildir; brain ve transformer durumunu harici kalıcı veritabanına taşıyın.' : 'Yerel SQLite dosya saklama.',
       selfLearningBrain: {
         apiDependency: 'none',
         generation: brain.generation,
@@ -217,7 +221,7 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
     '/api/brain/status',
     (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
     (_req: Request, res: Response) => {
-      res.json(getBrainStatus());
+      sendCachedJson(req, res, 'brain-status', 2_000, getBrainStatus);
     }
   );
 
@@ -351,7 +355,7 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
     '/api/transformer/status',
     (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
     (_req: Request, res: Response) => {
-      res.json(getTransformerStatus());
+      sendCachedJson(req, res, 'transformer-status', 2_000, getTransformerStatus);
     }
   );
 

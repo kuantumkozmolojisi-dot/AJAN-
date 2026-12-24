@@ -7,6 +7,7 @@
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { WorkspaceFile } from '../shared/contracts.ts';
@@ -29,6 +30,7 @@ let dbLocation: string | null = null;
 function resolveDbPath(): string {
   const envPath = process.env.WORKSPACE_DB_PATH?.trim();
   if (envPath) return envPath;
+  if (process.env.VERCEL) return path.join(os.tmpdir(), 'ajan-workspaces.db');
   return path.resolve(process.cwd(), 'data', 'workspaces.db');
 }
 

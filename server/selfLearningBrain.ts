@@ -21,6 +21,7 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
@@ -506,6 +507,7 @@ let cachedEpisodes: StoredEpisode[] | null = null;
 function resolveBrainDbPath(): string {
   const custom = process.env.BRAIN_DB_PATH?.trim();
   if (custom) return custom;
+  if (process.env.VERCEL) return path.join(os.tmpdir(), 'ajan-self-brain.db');
   return path.resolve(process.cwd(), 'data', 'self_brain.db');
 }
 

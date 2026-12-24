@@ -1869,6 +1869,7 @@ let cachedEngine: EngineState | null = null;
 function resolveDbPath(): string {
   const envCustom = process.env.TRANSFORMER_DB_PATH?.trim();
   if (envCustom) return envCustom;
+  if (process.env.VERCEL) return path.join(os.tmpdir(), 'ajan-transformer.db');
   return path.resolve(process.cwd(), 'data', 'transformer_gpt.db');
 }
 

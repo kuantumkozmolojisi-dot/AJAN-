@@ -825,6 +825,11 @@ async function runBashInSessionWorkspace(
     return { stdout: '', stderr: sec.error, exitCode: 126, timedOut: false };
   }
 
+  const bashPath = ['/usr/bin/bash', '/bin/bash'].find((candidate) => fs.existsSync(candidate));
+  if (!bashPath) {
+    return { stdout: '', stderr: 'Bu sunucu ortamında Bash bulunmuyor. Terminal komutları için kalıcı Linux container çalışma alanı gerekir.', exitCode: 127, timedOut: false };
+  }
+
   const realRoot = fs.realpathSync(session.fsRoot);
   const absCwd = session.cwd === '/' ? realRoot : path.resolve(realRoot, session.cwd.slice(1));
   if (!fs.existsSync(absCwd)) {
@@ -839,7 +844,7 @@ async function runBashInSessionWorkspace(
   const wrappedScript = [
     'set -o pipefail',
     'ulimit -t 10 -f 40960 2>/dev/null || true',
-    'python() { /usr/bin/python3 "$@"; }',
+    'python() { python3 "$@"; }',
     `trap 'pwd -P > "${cwdMarkerPath}" 2>/dev/null || true' EXIT`,
     sec.rewrittenCmd,
   ].join('\n');
@@ -865,7 +870,7 @@ async function runBashInSessionWorkspace(
       PYTHONDONTWRITEBYTECODE: '1',
     };
 
-    const child = spawn('/usr/bin/bash', ['--noprofile', '--norc', '-s'], {
+    const child = spawn(bashPath, ['--noprofile', '--norc', '-s'], {
       cwd: absCwd,
       env: cleanEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
