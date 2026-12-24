@@ -1472,6 +1472,7 @@ export function runMoeTrainSteps(params: {
 export function testMoeLongContextFlashPass(seqLen = 11520): {
   seqLen: number;
   contextMultiplierVs256: number;
+  attentionWindowSize: number;
   dModel: number;
   nHeads: number;
   nKvHeads: number;
@@ -1492,10 +1493,11 @@ export function testMoeLongContextFlashPass(seqLen = 11520): {
   const q = new Float64Array(T * D);
   const k = new Float64Array(T * kvDim);
   const v = new Float64Array(T * kvDim);
-  for (let i = 0; i < Math.min(q.length, 4096); i++) q[i] = ((i % 19) - 9) * 0.05;
-  for (let i = 0; i < Math.min(k.length, 4096); i++) {
-    k[i] = ((i % 13) - 6) * 0.05;
-    v[i] = ((i % 17) - 8) * 0.05;
+  // Deterministic non-zero data across the complete 11,520-token input, not just a prefix.
+  for (let i = 0; i < q.length; i++) q[i] = (((i * 17) % 101) - 50) * 0.001;
+  for (let i = 0; i < k.length; i++) {
+    k[i] = (((i * 13) % 97) - 48) * 0.001;
+    v[i] = (((i * 19) % 89) - 44) * 0.001;
   }
 
   const t0 = performance.now();
@@ -1514,6 +1516,7 @@ export function testMoeLongContextFlashPass(seqLen = 11520): {
   return {
     seqLen: T,
     contextMultiplierVs256: Number((T / 256).toFixed(2)),
+    attentionWindowSize: 256,
     dModel: D,
     nHeads,
     nKvHeads,
