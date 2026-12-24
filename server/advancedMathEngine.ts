@@ -67,15 +67,30 @@ export function newtonSchulzOrthogonalize(
   cols: number,
   steps = 5
 ): { orth: Float64Array; orthoError: number; frobBefore: number; frobAfter: number } {
+  if (!Number.isSafeInteger(rows) || rows < 1 || !Number.isSafeInteger(cols) || cols < 1) {
+    throw new RangeError('Newton-Schulz matrix dimensions must be positive safe integers.');
+  }
+  if (mat.length !== rows * cols) {
+    throw new RangeError('Newton-Schulz matrix length does not match rows × cols.');
+  }
+  if (!Number.isSafeInteger(steps) || steps < 1 || steps > 20) {
+    throw new RangeError('Newton-Schulz steps must be an integer between 1 and 20.');
+  }
   const transposed = rows > cols;
   const r = transposed ? cols : rows; // küçük boyut
   const c = transposed ? rows : cols; // büyük boyut
 
   const x = new Float64Array(r * c);
   let sumSq = 0;
-  for (let i = 0; i < mat.length; i++) sumSq += mat[i] * mat[i];
+  for (let i = 0; i < mat.length; i++) {
+    if (!Number.isFinite(mat[i])) throw new RangeError('Newton-Schulz matrix values must be finite.');
+    sumSq += mat[i] * mat[i];
+  }
   const frobBefore = Math.sqrt(sumSq);
-  const invNorm = 1 / Math.max(1e-7, frobBefore);
+  if (!(frobBefore > 1e-12) || !Number.isFinite(frobBefore)) {
+    throw new RangeError('Newton-Schulz cannot orthogonalize a zero or non-finite matrix.');
+  }
+  const invNorm = 1 / frobBefore;
 
   if (!transposed) {
     for (let i = 0; i < x.length; i++) x[i] = mat[i] * invNorm;
@@ -228,11 +243,31 @@ export function adafactorFactoredUpdate(
   weightDecay = 0.01,
   useMuon = false
 ): { rmsUpdate: number; orthoError: number | null } {
+  if (!Number.isSafeInteger(rows) || rows < 1 || !Number.isSafeInteger(cols) || cols < 1) {
+    throw new RangeError('Adafactor matrix dimensions must be positive safe integers.');
+  }
+  if (w.length !== rows * cols || g.length !== rows * cols ||
+      state.rowV.length !== rows || state.colV.length !== cols) {
+    throw new RangeError('Adafactor weights, gradients and factored state shapes must match.');
+  }
+  if (!Number.isFinite(lr) || lr < 0 || !Number.isFinite(beta2) || beta2 < 0 || beta2 >= 1 ||
+      !Number.isFinite(weightDecay) || weightDecay < 0) {
+    throw new RangeError('Adafactor hyperparameters must be finite and within valid ranges.');
+  }
   const decayFactor = 1 - lr * weightDecay;
 
   // Muon (Newton-Schulz Polar Faktör Güncellemesi): Adafactor vEst ile bölünmez;
   // doğrudan ortogonal kutupsal faktör U V^T doğrultusunda RMS-normalize adım atar.
   if (useMuon && rows >= 8 && cols >= 8 && Math.min(rows, cols) <= 512) {
+    let gradSq = 0;
+    for (let i = 0; i < g.length; i++) {
+      if (!Number.isFinite(g[i])) throw new RangeError('Muon gradients must be finite.');
+      gradSq += g[i] * g[i];
+    }
+    if (gradSq <= 1e-24) {
+      for (let i = 0; i < w.length; i++) w[i] *= decayFactor;
+      return { rmsUpdate: 0, orthoError: null };
+    }
     const ns = newtonSchulzOrthogonalize(g, rows, cols, 5);
     const orth = ns.orth;
     let sq = 0;
