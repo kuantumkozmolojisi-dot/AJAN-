@@ -1704,8 +1704,9 @@ export async function runRingZero2DistributedTrain(params: {
 
   const paramBytes = flatWeights.byteLength;
   const fullAdamOptBytes = paramBytes * 2; // m + v
-  // Naive gather-broadcast = 2 * W * paramBytes * workersUsed per step vs Ring = 2 * (W-1)/W * paramBytes * workersUsed
-  const naiveEquivBytes = numSteps * workersUsed * 2 * (workersUsed - 1) * paramBytes;
+  // Baseline: every worker sends and receives one full parameter vector.
+  // Ring aggregate traffic is 2 * (W - 1) * P bytes across all workers.
+  const naiveEquivBytes = numSteps * workersUsed * 2 * paramBytes;
   const bwSavingPct =
     naiveEquivBytes > 0
       ? Number(Math.max(0, ((naiveEquivBytes - totalRingBytes) / naiveEquivBytes) * 100).toFixed(1))
@@ -1744,10 +1745,13 @@ export function analyzeClusterAndGenerateScript(params: {
   microBatchesPerStep?: number;
   targetParamsBillion?: number;
   targetTokensBillion?: number;
+  activationReserveGb?: number;
 }): {
   honestLocalNote: string;
   clusterSpec: {
     numGpus: number;
+    activeGpuCount: number;
+    unusedGpuCount: number;
     dpSize: number;
     tpSize: number;
     ppSize: number;
@@ -1756,6 +1760,10 @@ export function analyzeClusterAndGenerateScript(params: {
   };
   analytics: {
     memoryPerGpuGb: number;
+    weightMemoryGbPerGpu: number;
+    gradientMemoryGbPerGpu: number;
+    optimizerAndMasterMemoryGbPerGpu: number;
+    activationReserveGbPerGpu: number;
     fitsInVram: boolean;
     pipelineBubbleFraction: number;
     estimatedH100DaysForTargetTokens: number;
@@ -1768,29 +1776,41 @@ export function analyzeClusterAndGenerateScript(params: {
   const gpuVramGb = Math.max(16, Math.min(192, params.gpuVramGb ?? 80));
   const tp = Math.max(1, Math.min(8, params.tp ?? 4));
   const pp = Math.max(1, Math.min(16, params.pp ?? 2));
-  const dp = Math.max(1, Math.floor(numGpus / (tp * pp)));
+  const modelParallelSize = tp * pp;
+  if (modelParallelSize > numGpus) {
+    throw new RangeError(`TP × PP (${modelParallelSize}) cannot exceed the available GPU count (${numGpus}).`);
+  }
+  const dp = Math.floor(numGpus / modelParallelSize);
+  const activeGpuCount = dp * modelParallelSize;
+  const unusedGpuCount = numGpus - activeGpuCount;
   const zeroStage = params.zeroStage ?? 2;
   const microBatches = Math.max(1, Math.min(128, params.microBatchesPerStep ?? 16));
   const targetParamsB = Math.max(0.05, Math.min(500, params.targetParamsBillion ?? 7));
   const targetTokensB = Math.max(1, Math.min(15000, params.targetTokensBillion ?? 100));
+  const activationReserveGb = Math.max(1, Math.min(128, params.activationReserveGb ?? 6.5));
 
   const P = targetParamsB * 1e9;
-  // BF16 weights (2B) + BF16 grads (2B) + FP32 master+m+v (12B) = 16B total
-  const shardingFactor = zeroStage === 3 ? tp * pp * dp : zeroStage === 2 ? tp * pp * dp : tp * pp;
-  const optAndMasterBytesPerGpu = (12 * P) / shardingFactor;
-  const weightAndGradBytesPerGpu = zeroStage === 3 ? (4 * P) / (tp * pp * dp) : (4 * P) / (tp * pp);
-  const actMemGb = 6.5; // flash-attn + checkpointed acts
-  const memPerGpuGb = Number(((optAndMasterBytesPerGpu + weightAndGradBytesPerGpu) / 1e9 + actMemGb).toFixed(2));
+  const modelShard = modelParallelSize;
+  // BF16 weights/grads: 2 bytes each; FP32 master weights + Adam m/v: 12 bytes.
+  // ZeRO-1 shards optimizer; ZeRO-2 additionally shards gradients; ZeRO-3 shards all.
+  const weightBytesPerGpu = (2 * P) / (zeroStage === 3 ? modelShard * dp : modelShard);
+  const gradientBytesPerGpu = (2 * P) / (zeroStage === 1 ? modelShard : modelShard * dp);
+  const optimizerAndMasterBytesPerGpu = (12 * P) / (modelShard * dp);
+  const weightGb = weightBytesPerGpu / 1e9;
+  const gradientGb = gradientBytesPerGpu / 1e9;
+  const optimizerGb = optimizerAndMasterBytesPerGpu / 1e9;
+  const memPerGpuGb = Number((weightGb + gradientGb + optimizerGb + activationReserveGb).toFixed(2));
   const bubble = pp > 1 ? Number(((pp - 1) / (pp + microBatches - 1)).toFixed(4)) : 0;
 
-  // Roofline: 1 H100 BF16 = 989 TFLOP/s, gerçekçi MFU ~0.46*(1 - bubble)
+  // Analytic assumption: H100 BF16 peak 989 TFLOP/s; MFU is reduced by pipeline bubble and TP overhead.
   const mfu = Number((0.46 * (1 - bubble) * (tp <= 8 ? 0.96 : 0.85)).toFixed(3));
   const totalFlops = 6 * P * (targetTokensB * 1e9);
-  const effectiveFlopsPerSec = numGpus * 989e12 * mfu;
+  const effectiveFlopsPerSec = activeGpuCount * 989e12 * mfu;
   const estDays = Number((totalFlops / effectiveFlopsPerSec / 86400).toFixed(2));
 
-  // Ring All-Reduce over InfiniBand 400Gbps (~50 GB/s) on DP group
-  const msgBytes = (2 * ((dp - 1) / Math.max(1, dp)) * (2 * P)) / (tp * pp);
+  // FSDP2 script reduce_dtype=float32: ring payload is 4 bytes per gradient parameter.
+  const gradientShardBytes = (4 * P) / modelShard;
+  const msgBytes = 2 * ((dp - 1) / dp) * gradientShardBytes;
   const ringLatMs = Number(((msgBytes / 50e9) * 1000).toFixed(2));
 
   const pytorchFsdp2Script = `#!/usr/bin/env python3
@@ -1816,6 +1836,8 @@ if __name__ == "__main__":
     honestLocalNote: `Yerel konteynerde ${os.cpus().length} CPU vardır ve GPU yoktur; bu modül gerçek dış çoklu-GPU kümesi için analitik Roofline hesabı ve FSDP2 kodu üretir.`,
     clusterSpec: {
       numGpus,
+      activeGpuCount,
+      unusedGpuCount,
       dpSize: dp,
       tpSize: tp,
       ppSize: pp,
@@ -1824,6 +1846,10 @@ if __name__ == "__main__":
     },
     analytics: {
       memoryPerGpuGb: memPerGpuGb,
+      weightMemoryGbPerGpu: Number(weightGb.toFixed(3)),
+      gradientMemoryGbPerGpu: Number(gradientGb.toFixed(3)),
+      optimizerAndMasterMemoryGbPerGpu: Number(optimizerGb.toFixed(3)),
+      activationReserveGbPerGpu: activationReserveGb,
       fitsInVram: memPerGpuGb <= gpuVramGb * 0.92,
       pipelineBubbleFraction: bubble,
       estimatedH100DaysForTargetTokens: estDays,
