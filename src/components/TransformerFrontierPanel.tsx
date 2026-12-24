@@ -985,7 +985,7 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
           <div>
             <div className="flex items-center gap-2 text-sm font-semibold text-[#111827]">
               <Sparkles className="h-4 w-4 text-[#7C3AED]" />
-              <span>4. Bradley-Terry Ödül Modeli &amp; DeepSeek-R1 Tarzı GRPO Hizalama (Schulman Unbiased KL)</span>
+              <span>4. Bradley-Terry Ödül Modeli &amp; DeepSeek-R1 Tarzı GRPO Hizalama (Tam Kategorik KL)</span>
             </div>
             <p className="mt-0.5 text-xs text-[#64748B]">
               Grup içi G adet aday yanıt üretir, doğrulanabilir + BT ödülüyle grup avantajını{' '}
