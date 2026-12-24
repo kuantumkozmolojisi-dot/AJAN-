@@ -2193,14 +2193,19 @@ export function runGrpoAlignmentStep(params: {
       const probs = maskedPolicyDistribution(lastLogits, step >= 2);
       const u = ((Math.sin((g + 1) * 97.13 + (step + 1) * 31.7 + st.step * 17.3) + 1) * 0.5) % 1;
       let acc = 0;
-      let chosen = V - 1;
+      let chosen = -1;
+      let lastPositive = -1;
       for (let v = 0; v < V; v++) {
+        if (probs[v] <= 0) continue;
+        lastPositive = v;
         acc += probs[v];
-        if (probs[v] > 0 && u < acc) {
+        if (u < acc) {
           chosen = v;
           break;
         }
       }
+      if (chosen < 0) chosen = lastPositive;
+      if (chosen < 0) throw new Error('GRPO sampling found no selectable token.');
       genIds.push(chosen);
       oldTokenProbs.push(probs[chosen]);
       if (chosen === EOS_ID) break;
