@@ -1977,6 +1977,20 @@ export function ensureDb(): DatabaseSync {
       tokens_processed INTEGER NOT NULL,
       created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS gpt_grpo_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      step INTEGER NOT NULL,
+      objective_loss_before REAL NOT NULL,
+      objective_loss_after REAL NOT NULL,
+      reward_before REAL NOT NULL,
+      reward_after REAL NOT NULL,
+      kl_after REAL NOT NULL,
+      grad_norm REAL NOT NULL,
+      beta_kl REAL NOT NULL,
+      clip_eps REAL NOT NULL,
+      lr REAL NOT NULL,
+      created_at TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS gpt_benchmarks (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       created_at TEXT NOT NULL,
