@@ -2386,6 +2386,8 @@ test('51. 45Ã—+ Sparse MoE (211.7M+ param, 11.520 ctx) Float32/Adafactor/Muon eÄ
     assert.equal(cluster.clusterSpec.dpSize, 8);
     assert.equal(cluster.clusterSpec.activeGpuCount, 64);
     assert.equal(cluster.clusterSpec.unusedGpuCount, 0);
+    assert.equal(cluster.clusterSpec.activeVramTb, 5);
+    assert.ok(cluster.pytorchFsdp2Script.includes('--nproc_per_node=8 --nnodes=8'));
     assert.equal(cluster.analytics.weightMemoryGbPerGpu, 1.75);
     assert.equal(cluster.analytics.gradientMemoryGbPerGpu, 0.219);
     assert.equal(cluster.analytics.optimizerAndMasterMemoryGbPerGpu, 1.313);
@@ -2415,6 +2417,7 @@ test('51. 45Ã—+ Sparse MoE (211.7M+ param, 11.520 ctx) Float32/Adafactor/Muon eÄ
     });
     assert.equal(partialCluster.clusterSpec.activeGpuCount, 8);
     assert.equal(partialCluster.clusterSpec.unusedGpuCount, 2);
+    assert.ok(partialCluster.pytorchFsdp2Script.includes('--nproc_per_node=8 --nnodes=1'));
     assert.throws(
       () => analyzeClusterAndGenerateScript({ numGpus: 4, tp: 4, pp: 2 }),
       /cannot exceed the available GPU count/
