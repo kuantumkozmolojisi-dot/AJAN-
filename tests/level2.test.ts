@@ -71,6 +71,8 @@ import {
 } from '../server/corpusCurator.ts';
 import {
   analyzeClusterAndGenerateScript,
+  estimateMoeParameters,
+  MOE_PRESETS,
   getMoeStatus,
   initMoeModel,
   newtonSchulzOrthogonalize,
@@ -2231,6 +2233,13 @@ test('50. FlashAttention-2 O(T) matematiksel eşdeğerliği, 11.520 token (45× 
   const longCtx = testMoeLongContextFlashPass(11520);
   assert.equal(longCtx.seqLen, 11520);
   assert.equal(longCtx.contextMultiplierVs256, 45);
+  assert.equal(longCtx.denseEquivalentBytes, 8 * 11520 * 11520 * Float64Array.BYTES_PER_ELEMENT);
+  assert.equal(
+    longCtx.flashBytesAllocated,
+    11520 * 384 * Float64Array.BYTES_PER_ELEMENT +
+      8 * 11520 * Float64Array.BYTES_PER_ELEMENT +
+      2 * 32 * 64 * Float64Array.BYTES_PER_ELEMENT
+  );
   assert.ok(longCtx.memorySavedPct > 99, `Beklenen >%99 bellek tasarrufu, gelen: ${longCtx.memorySavedPct}`);
   assert.ok(longCtx.flashBytesAllocated < longCtx.denseEquivalentBytes);
 
@@ -2271,6 +2280,14 @@ test('51. 45×+ Sparse MoE (211.7M+ param, 11.520 ctx) Float32/Adafactor/Muon e�
     // 1. 45×+ Sparse MoE Başlatma ve Eğitim (Adafactor Rank-1 + Muon + WSD + Disk Packed Shards)
     const moeInit = initMoeModel('moe-205m-45x');
     assert.equal(moeInit.initialized, true);
+    const exactMoeCounts = estimateMoeParameters(MOE_PRESETS['moe-205m-45x'], moeInit.vocabSize);
+    assert.equal(moeInit.totalParameters, exactMoeCounts.total);
+    assert.equal(moeInit.activeParametersPerToken, exactMoeCounts.activePerToken);
+    assert.ok(exactMoeCounts.activePerToken / exactMoeCounts.total < 0.11);
+    assert.equal(
+      moeInit.weightMemoryMb,
+      Number(((exactMoeCounts.total * Float32Array.BYTES_PER_ELEMENT) / 1048576).toFixed(2))
+    );
     assert.ok(
       moeInit.totalParameters > 203_500_000,
       `45× parametre (>203.5M) bekleniyordu, gelen: ${moeInit.totalParameters}`
