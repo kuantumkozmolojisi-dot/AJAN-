@@ -1790,6 +1790,7 @@ export function analyzeClusterAndGenerateScript(params: {
     numGpus: number;
     activeGpuCount: number;
     unusedGpuCount: number;
+    activeVramTb: number;
     dpSize: number;
     tpSize: number;
     ppSize: number;
@@ -1851,9 +1852,13 @@ export function analyzeClusterAndGenerateScript(params: {
   const msgBytes = 2 * ((dp - 1) / dp) * gradientShardBytes;
   const ringLatMs = Number(((msgBytes / 50e9) * 1000).toFixed(2));
 
+  let gpusPerNode = Math.min(8, activeGpuCount);
+  while (gpusPerNode > 1 && activeGpuCount % gpusPerNode !== 0) gpusPerNode -= 1;
+  const nodeCount = activeGpuCount / gpusPerNode;
   const pytorchFsdp2Script = `#!/usr/bin/env python3
-# Dış Çoklu-GPU Kümesi (PyTorch FSDP2 + torch.compile + FlashAttention-2) Başlatma Betiği
-# Komut: torchrun --nproc_per_node=8 --nnodes=${Math.max(1, Math.floor(numGpus / 8))} train_fsdp2.py
+# Dış Çoklu-GPU Kümesi (PyTorch FSDP2 + torch.compile + FlashAttention-2) Başlangıç iskeleti
+# Komut: torchrun --nproc_per_node=${gpusPerNode} --nnodes=${nodeCount} train_fsdp2.py
+# Not: Model, optimizer, veri yükleyici ve fully_shard katman sarmalama adımları ayrıca uygulanmalıdır.
 import os, math, torch, torch.distributed as dist
 from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
 
@@ -1876,6 +1881,7 @@ if __name__ == "__main__":
       numGpus,
       activeGpuCount,
       unusedGpuCount,
+      activeVramTb: Number(((activeGpuCount * gpuVramGb) / 1024).toFixed(2)),
       dpSize: dp,
       tpSize: tp,
       ppSize: pp,
