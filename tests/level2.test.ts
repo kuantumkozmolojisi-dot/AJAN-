@@ -71,6 +71,7 @@ import {
   readPackedShardBlock,
 } from '../server/corpusCurator.ts';
 import {
+  adafactorFactoredUpdate,
   analyzeClusterAndGenerateScript,
   estimateMoeParameters,
   MOE_PRESETS,
@@ -2269,6 +2270,17 @@ test('50. FlashAttention-2 O(T) matematiksel eşdeğerliği, 11.520 token (45× 
   for (let i = 0; i < r * r; i++) mat[i] = Math.sin(i * 0.73) * 0.8 + (i % (r + 1) === 0 ? 1.1 : 0);
   const ortho = newtonSchulzOrthogonalize(mat, r, r, 5);
   assert.ok(ortho.orthoError < 0.08, `Newton-Schulz ortogonallik hatası yüksek: ${ortho.orthoError}`);
+  assert.throws(() => newtonSchulzOrthogonalize(new Float64Array(3), 2, 2, 5), /length does not match/);
+  assert.throws(() => newtonSchulzOrthogonalize(new Float64Array(64), 8, 8, 5), /zero or non-finite/);
+
+  const zeroGradWeights = new Float32Array(64).fill(1);
+  const zeroGradState = { rowV: new Float64Array(8), colV: new Float64Array(8), step: 0 };
+  const zeroGradUpdate = adafactorFactoredUpdate(
+    zeroGradWeights, new Float32Array(64), 8, 8, zeroGradState, 0.01, 0.999, 0.01, true
+  );
+  assert.equal(zeroGradUpdate.rmsUpdate, 0);
+  assert.equal(zeroGradUpdate.orthoError, null);
+  assert.ok(zeroGradWeights.every((value) => value < 1), 'Sıfır gradyanda yalnızca AdamW weight decay uygulanmalı');
 
   // 4. 7 Alanlı Külliyat + MinHash-LSH tekilleştirme + Sıfır-Padding İkili Disk Shard
   const raw7 = generateDiverseMultiDomainCorpus({ includeSyntheticVariations: true });
