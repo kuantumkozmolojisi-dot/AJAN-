@@ -534,7 +534,7 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
             </div>
             <p className="mt-0.5 text-xs text-[#64748B]">
               MoE parametre/bellek hesabı ile FlashAttention stres testi ayrı ölçümlerdir. <b>211.7M+ parametre</b> analitik model boyutudur;{' '}
-              <b>11.520 token</b> testi 256-token kayan pencere kullanan bağımsız çekirdek testidir. Tam MoE modelinin bu uzunlukta uçtan uca eğitimi kanıtlanmış değildir.
+              <b>11.520 token</b> testi 256-token kayan pencere kullanan bağımsız CPU Float64 referans çekirdeği testidir (CUDA fused kernel değildir). Tam MoE modelinin bu uzunlukta uçtan uca eğitimi kanıtlanmış değildir.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
