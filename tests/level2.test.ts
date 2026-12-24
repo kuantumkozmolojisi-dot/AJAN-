@@ -2219,6 +2219,13 @@ test('50. FlashAttention-2 O(T) matematiksel eşdeğerliği, 11.520 token (45× 
   assert.ok(eq.maxDkDiff < 1e-10, `Flash dK farkı yüksek: ${eq.maxDkDiff}`);
   assert.ok(eq.maxDvDiff < 1e-10, `Flash dV farkı yüksek: ${eq.maxDvDiff}`);
   assert.ok(eq.flashBytes < eq.denseBytes);
+  assert.equal(eq.denseBytes, 4 * 48 * 48 * Float64Array.BYTES_PER_ELEMENT);
+  assert.throws(
+    () => flashAttentionForward(new Float64Array(1), new Float64Array(1), new Float64Array(1), {
+      seqLen: 4, nHeads: 4, nKvHeads: 3, headDim: 8,
+    }),
+    /divisible by nKvHeads/
+  );
 
   // 2. 45× Bağlam Uzunluğu (11.520 token) O(T) FlashAttention-2 geçişi (~8.5 GB yerine <150 MB)
   const longCtx = testMoeLongContextFlashPass(11520);
@@ -2303,6 +2310,14 @@ test('51. 45×+ Sparse MoE (211.7M+ param, 11.520 ctx) Float32/Adafactor/Muon e�
     assert.equal(ringRes.workersUsed, 2);
     assert.equal(ringRes.ringRoundsPerStep, 2);
     assert.ok(ringRes.ringBytesSentTotal > 0);
+    assert.ok(
+      Math.abs(ringRes.bandwidthSavingPct - 50) < 0.1,
+      `2 worker full-vector baseline karşısında Ring tasarrufu %50 olmalı: ${ringRes.bandwidthSavingPct}`
+    );
+    assert.ok(
+      Math.abs(ringRes.naiveAllReduceBytesEquivalent - ringRes.ringBytesSentTotal * 2) < 1e-6,
+      '2 worker için tam-vektör gönder/al baseline trafiği Ring toplam trafiğinin 2 katı olmalı'
+    );
     assert.ok(ringRes.optimizerMemorySavingPct >= 49, `ZeRO-2 >=%49 tasarruf sağlamalı: ${ringRes.optimizerMemorySavingPct}`);
     assert.ok(
       ringRes.lossAfter < ringRes.lossBefore,
@@ -2320,7 +2335,41 @@ test('51. 45×+ Sparse MoE (211.7M+ param, 11.520 ctx) Float32/Adafactor/Muon e�
       targetTokensBillion: 140,
     });
     assert.equal(cluster.clusterSpec.dpSize, 8);
+    assert.equal(cluster.clusterSpec.activeGpuCount, 64);
+    assert.equal(cluster.clusterSpec.unusedGpuCount, 0);
+    assert.equal(cluster.analytics.weightMemoryGbPerGpu, 1.75);
+    assert.equal(cluster.analytics.gradientMemoryGbPerGpu, 0.219);
+    assert.equal(cluster.analytics.optimizerAndMasterMemoryGbPerGpu, 1.313);
+    assert.equal(cluster.analytics.activationReserveGbPerGpu, 6.5);
+    assert.equal(cluster.analytics.memoryPerGpuGb, 9.78);
     assert.equal(cluster.analytics.fitsInVram, true);
+
+    const clusterZ1 = analyzeClusterAndGenerateScript({
+      numGpus: 64, gpuVramGb: 80, tp: 4, pp: 2, zeroStage: 1,
+      targetParamsBillion: 7, targetTokensBillion: 140,
+    });
+    assert.equal(clusterZ1.analytics.weightMemoryGbPerGpu, 1.75);
+    assert.equal(clusterZ1.analytics.gradientMemoryGbPerGpu, 1.75);
+    assert.equal(clusterZ1.analytics.optimizerAndMasterMemoryGbPerGpu, 1.313);
+
+    const clusterZ3 = analyzeClusterAndGenerateScript({
+      numGpus: 64, gpuVramGb: 80, tp: 4, pp: 2, zeroStage: 3,
+      targetParamsBillion: 7, targetTokensBillion: 140,
+    });
+    assert.equal(clusterZ3.analytics.weightMemoryGbPerGpu, 0.219);
+    assert.equal(clusterZ3.analytics.gradientMemoryGbPerGpu, 0.219);
+    assert.equal(clusterZ3.analytics.optimizerAndMasterMemoryGbPerGpu, 1.313);
+
+    const partialCluster = analyzeClusterAndGenerateScript({
+      numGpus: 10, gpuVramGb: 80, tp: 4, pp: 2,
+      targetParamsBillion: 7, targetTokensBillion: 140,
+    });
+    assert.equal(partialCluster.clusterSpec.activeGpuCount, 8);
+    assert.equal(partialCluster.clusterSpec.unusedGpuCount, 2);
+    assert.throws(
+      () => analyzeClusterAndGenerateScript({ numGpus: 4, tp: 4, pp: 2 }),
+      /cannot exceed the available GPU count/
+    );
     assert.ok(cluster.pytorchFsdp2Script.includes('fully_shard'));
     assert.ok(cluster.honestLocalNote.includes('GPU yoktur'));
 
