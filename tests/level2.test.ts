@@ -3270,6 +3270,127 @@ test('60. Birleşik Zeka Tek Merkez: öğrenme+mantık+kelime bağı tek akışt
   }
 });
 
+test('62. Derin çift dilli mantık düşünme: Türkçe kural çıkarımı, çift negatif (−×−=+), hipotez doğrulama/çürütme, Modus Tollens, tasım, nedensel gerilim ve safsata tespiti (VERCEL=1)', async () => {
+  const prevBrPath = process.env.BRAIN_DB_PATH;
+  const prevVercel = process.env.VERCEL;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'um-t62-'));
+  const dbPath = path.join(tmpDir, 'brain_t62.db');
+  process.env.BRAIN_DB_PATH = dbPath;
+  process.env.VERCEL = '1';
+  resetBrainDbForTests(dbPath);
+  resetNextGenDbForTests(dbPath);
+  resetAutonomousCenterForTests(dbPath);
+  resetUnifiedMindForTests(dbPath);
+
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // 1. Türkçe çift negatif nedensel zincir:
+    //    Egzersiz stresi azaltır (−), Stres odaklanmayı azaltır (−) ⊢ Egzersiz odaklanmayı artırır (+)
+    const t1 = await fetch(`${baseUrl}/api/unified/think`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: 'Egzersiz stresi azaltır. Stres odaklanmayı azaltır. Odaklanma başarıyı gerektirir. Tüm insanlar ölümlüdür. Sokrates bir insandır.',
+        sessionId: 't62',
+      }),
+    });
+    assert.equal(t1.status, 200);
+    const j1 = (await t1.json()) as {
+      evidence: { logicRulesAdded: number };
+    };
+    assert.ok(j1.evidence.logicRulesAdded >= 3, `Türkçe mantık kuralları çıkarılmalı, bulunan: ${j1.evidence.logicRulesAdded}`);
+
+    // Mantık güçlendirme (2 geçişli tümdengelim + çift negatif cebiri)
+    const stRes = await fetch(`${baseUrl}/api/unified/strengthen`, { method: 'POST' });
+    assert.equal(stRes.status, 200);
+
+    // 2. Hipotez destekleme: "Egzersiz odaklanmayı artırır mı?" -> supported, netPolarity +1
+    const hPos = await fetch(`${baseUrl}/api/unified/logic-check`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: 'Egzersiz odaklanmayı artırır mı?' }),
+    });
+    assert.equal(hPos.status, 200);
+    const hPosJson = (await hPos.json()) as {
+      resolved: boolean;
+      verdict: string;
+      deep: { hypothesisStatus: string; bestProof: { netPolarity: number; hops: number } | null };
+    };
+    assert.equal(hPosJson.resolved, true);
+    assert.equal(hPosJson.deep.hypothesisStatus, 'supported', `Beklenen supported, alınan: ${hPosJson.deep.hypothesisStatus} (${hPosJson.verdict})`);
+    assert.equal(hPosJson.deep.bestProof?.netPolarity, 1);
+
+    // 3. Hipotez çürütme: "Egzersiz odaklanmayı azaltır mı?" -> refuted
+    const hNeg = await fetch(`${baseUrl}/api/unified/logic-check`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: 'Egzersiz odaklanmayı azaltır mı?' }),
+    });
+    assert.equal(hNeg.status, 200);
+    const hNegJson = (await hNeg.json()) as { deep: { hypothesisStatus: string } };
+    assert.equal(hNegJson.deep.hypothesisStatus, 'refuted');
+
+    // 4. Modus Tollens: "Odaklanma başarıyı gerektirir" + "Başarı olmazsa?" -> ¬odaklanma
+    const mtRes = await fetch(`${baseUrl}/api/unified/logic-check`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: 'Başarı olmazsa?' }),
+    });
+    assert.equal(mtRes.status, 200);
+    const mtJson = (await mtRes.json()) as {
+      resolved: boolean;
+      deep: { reasoningMode: string; modusTollens: { inferredNegatedAntecedent: string } | null };
+    };
+    assert.equal(mtJson.resolved, true);
+    assert.equal(mtJson.deep.reasoningMode, 'modus_tollens');
+    assert.ok(mtJson.deep.modusTollens?.inferredNegatedAntecedent.includes('odaklan'));
+
+    // 5. Safsata (Aşırı genelleme) tespiti — Türkçe
+    const falRes = await fetch(`${baseUrl}/api/unified/logic-check`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: 'Herkes her zaman yanılır bu kesin kanıtlar.' }),
+    });
+    assert.equal(falRes.status, 200);
+    const falJson = (await falRes.json()) as {
+      fallacyCheck: { hasFallacyRisk: boolean; note: string };
+      deep: { fallacies: Array<{ code: string }> };
+    };
+    assert.equal(falJson.fallacyCheck.hasFallacyRisk, true);
+    assert.ok(falJson.deep.fallacies.some((f) => f.code === 'hasty_generalization'));
+
+    // 6. Tek merkezden doğrudan soru sorulduğunda derin mantık sonucu sohbete de yükselmeli
+    const tMtChat = await fetch(`${baseUrl}/api/unified/think`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: 'ignored', message: 'Başarı olmazsa?', sessionId: 't62' }),
+    });
+    assert.equal(tMtChat.status, 200);
+    const jMtChat = (await tMtChat.json()) as {
+      evidence: { content: string; logicResult: { deep: { reasoningMode: string } } | null };
+    };
+    assert.ok(jMtChat.evidence.content.includes('Modus Tollens'));
+    assert.equal(jMtChat.evidence.logicResult?.deep.reasoningMode, 'modus_tollens');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
+    else delete process.env.VERCEL;
+    resetUnifiedMindForTests(prevBrPath);
+    resetAutonomousCenterForTests(prevBrPath);
+    resetNextGenDbForTests(prevBrPath);
+    resetBrainDbForTests(prevBrPath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 test('61. Strengthened math foundation: 10-check invariant audit, GRPO gradient sign, Murphy Brier decomposition, Wilson CI, LoRA trace identity (VERCEL=1)', async () => {
   const prevBrPath = process.env.BRAIN_DB_PATH;
   const prevVercel = process.env.VERCEL;
@@ -3398,3 +3519,124 @@ test('61. Strengthened math foundation: 10-check invariant audit, GRPO gradient 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('62. Derin çift dilli mantık düşünme: Türkçe kural çıkarımı, çift negatif (−×−=+), hipotez doğrulama/çürütme, Modus Tollens, tasım, nedensel gerilim ve safsata tespiti (VERCEL=1)', async () => {
+  const prevBrPath = process.env.BRAIN_DB_PATH;
+  const prevVercel = process.env.VERCEL;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'um-t62-'));
+  const dbPath = path.join(tmpDir, 'brain_t62.db');
+  process.env.BRAIN_DB_PATH = dbPath;
+  process.env.VERCEL = '1';
+  resetBrainDbForTests(dbPath);
+  resetNextGenDbForTests(dbPath);
+  resetAutonomousCenterForTests(dbPath);
+  resetUnifiedMindForTests(dbPath);
+
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // 1. Türkçe çift negatif nedensel zincir:
+    //    Egzersiz stresi azaltır (−), Stres odaklanmayı azaltır (−) ⊢ Egzersiz odaklanmayı artırır (+)
+    const t1 = await fetch(`${baseUrl}/api/unified/think`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: 'Egzersiz stresi azaltır. Stres odaklanmayı azaltır. Odaklanma başarıyı gerektirir. Tüm insanlar ölümlüdür. Sokrates bir insandır.',
+        sessionId: 't62',
+      }),
+    });
+    assert.equal(t1.status, 200);
+    const j1 = (await t1.json()) as {
+      evidence: { logicRulesAdded: number };
+    };
+    assert.ok(j1.evidence.logicRulesAdded >= 3, `Türkçe mantık kuralları çıkarılmalı, bulunan: ${j1.evidence.logicRulesAdded}`);
+
+    // Mantık güçlendirme (2 geçişli tümdengelim + çift negatif cebiri)
+    const stRes = await fetch(`${baseUrl}/api/unified/strengthen`, { method: 'POST' });
+    assert.equal(stRes.status, 200);
+
+    // 2. Hipotez destekleme: "Egzersiz odaklanmayı artırır mı?" -> supported, netPolarity +1
+    const hPos = await fetch(`${baseUrl}/api/unified/logic-check`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: 'Egzersiz odaklanmayı artırır mı?' }),
+    });
+    assert.equal(hPos.status, 200);
+    const hPosJson = (await hPos.json()) as {
+      resolved: boolean;
+      verdict: string;
+      deep: { hypothesisStatus: string; bestProof: { netPolarity: number; hops: number } | null };
+    };
+    assert.equal(hPosJson.resolved, true);
+    assert.equal(hPosJson.deep.hypothesisStatus, 'supported', `Beklenen supported, alınan: ${hPosJson.deep.hypothesisStatus} (${hPosJson.verdict})`);
+    assert.equal(hPosJson.deep.bestProof?.netPolarity, 1);
+
+    // 3. Hipotez çürütme: "Egzersiz odaklanmayı azaltır mı?" -> refuted
+    const hNeg = await fetch(`${baseUrl}/api/unified/logic-check`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: 'Egzersiz odaklanmayı azaltır mı?' }),
+    });
+    assert.equal(hNeg.status, 200);
+    const hNegJson = (await hNeg.json()) as { deep: { hypothesisStatus: string } };
+    assert.equal(hNegJson.deep.hypothesisStatus, 'refuted');
+
+    // 4. Modus Tollens: "Odaklanma başarıyı gerektirir" + "Başarı olmazsa?" -> ¬odaklanma
+    const mtRes = await fetch(`${baseUrl}/api/unified/logic-check`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: 'Başarı olmazsa?' }),
+    });
+    assert.equal(mtRes.status, 200);
+    const mtJson = (await mtRes.json()) as {
+      resolved: boolean;
+      deep: { reasoningMode: string; modusTollens: { inferredNegatedAntecedent: string } | null };
+    };
+    assert.equal(mtJson.resolved, true);
+    assert.equal(mtJson.deep.reasoningMode, 'modus_tollens');
+    assert.ok(mtJson.deep.modusTollens?.inferredNegatedAntecedent.includes('odaklan'));
+
+    // 5. Safsata (Aşırı genelleme) tespiti — Türkçe
+    const falRes = await fetch(`${baseUrl}/api/unified/logic-check`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: 'Herkes her zaman yanılır bu kesin kanıtlar.' }),
+    });
+    assert.equal(falRes.status, 200);
+    const falJson = (await falRes.json()) as {
+      fallacyCheck: { hasFallacyRisk: boolean; note: string };
+      deep: { fallacies: Array<{ code: string }> };
+    };
+    assert.equal(falJson.fallacyCheck.hasFallacyRisk, true);
+    assert.ok(falJson.deep.fallacies.some((f) => f.code === 'hasty_generalization'));
+
+    // 6. Tek merkezden doğrudan soru sorulduğunda derin mantık sonucu sohbete de yükselmeli
+    const tMtChat = await fetch(`${baseUrl}/api/unified/think`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: 'ignored', message: 'Başarı olmazsa?', sessionId: 't62' }),
+    });
+    assert.equal(tMtChat.status, 200);
+    const jMtChat = (await tMtChat.json()) as {
+      evidence: { content: string; logicResult: { deep: { reasoningMode: string } } | null };
+    };
+    assert.ok(jMtChat.evidence.content.includes('Modus Tollens'));
+    assert.equal(jMtChat.evidence.logicResult?.deep.reasoningMode, 'modus_tollens');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
+    else delete process.env.VERCEL;
+    resetUnifiedMindForTests(prevBrPath);
+    resetAutonomousCenterForTests(prevBrPath);
+    resetNextGenDbForTests(prevBrPath);
+    resetBrainDbForTests(prevBrPath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

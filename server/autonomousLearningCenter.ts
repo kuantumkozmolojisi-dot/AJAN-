@@ -41,6 +41,20 @@ import {
   listKnowledgeFacts,
   type KnowledgeFactRecord,
 } from './selfLearningBrain.ts';
+import {
+  combineLogicPredicates,
+  detectDeepFallacies,
+  extractDeepLogicRules,
+  runDeepLogicalReasoning,
+  type DeepReasoningSummary,
+} from './deepLogicEngine.ts';
+import {
+  combineLogicPredicates,
+  detectDeepFallacies,
+  extractDeepLogicRules,
+  runDeepLogicalReasoning,
+  type DeepReasoningSummary,
+} from './deepLogicEngine.ts';
 
 // --- Types ---
 
@@ -149,13 +163,23 @@ export interface LogicalReasoningResult {
   groundedness: number;
   proofSteps: Array<{
     step: number;
-    ruleType: 'fact' | 'modus_ponens' | 'transitivity' | 'analogy' | 'contradiction' | 'abductive';
+    ruleType:
+      | 'fact'
+      | 'modus_ponens'
+      | 'modus_tollens'
+      | 'syllogism'
+      | 'signed_causal'
+      | 'transitivity'
+      | 'analogy'
+      | 'contradiction'
+      | 'abductive';
     statement: string;
     confidence: number;
   }>;
   relatedRules: LogicRuleRecord[];
   contradictionsFound: ContradictionRecord[];
   fallacyCheck: { hasFallacyRisk: boolean; note: string };
+  deep?: DeepReasoningSummary;
   durationMs: number;
 }
 
@@ -1185,47 +1209,11 @@ function upsertLogicRule(
 }
 
 function extractAndStoreLogicRules(db: DatabaseSync, text: string): number {
-  const sentences = text
-    .split(/[.!?;]+/)
-    .map((s) => s.trim())
-    .filter((s) => s.length >= 12 && s.length <= 240);
-
+  const extracted = extractDeepLogicRules(text);
   let added = 0;
-  for (const rawSent of sentences) {
-    // Split simple relative clause "X, which Y" / "X that Y"
-    const normalized = rawSent.replace(/,/g, ' ').replace(/\s+/g, ' ').trim();
-    for (const pat of LOGIC_PATTERNS) {
-      const m = normalized.match(pat.re);
-      if (m && m[1] && m[2]) {
-        const a = pat.flip ? m[2] : m[1];
-        const c = pat.flip ? m[1] : m[2];
-        if (upsertLogicRule(db, a, pat.pred, c, rawSent, false, 0)) {
-          added++;
-        }
-        break;
-      }
-    }
-
-    // Also pull embedded causal clauses inside longer sentences (e.g. "X reduces Y and strengthens Z")
-    const clauseRe = /\b([a-z]{3,}(?:\s+[a-z]{3,}){0,2})\s+(causes|requires|increases|decreases|reduces|strengthens|improves|prevents|implies|supports|is a|leads to)\s+([a-z]{3,}(?:\s+[a-z]{3,}){0,2})\b/gi;
-    let cm: RegExpExecArray | null;
-    while ((cm = clauseRe.exec(normalized)) !== null) {
-      const verb = cm[2].toLowerCase();
-      const pred: RulePred =
-        verb === 'causes' || verb === 'leads to'
-          ? 'CAUSES'
-          : verb === 'requires'
-            ? 'REQUIRES'
-            : verb === 'increases' || verb === 'strengthens' || verb === 'improves' || verb === 'supports'
-              ? 'INCREASES'
-              : verb === 'decreases' || verb === 'reduces' || verb === 'prevents'
-                ? 'DECREASES'
-                : verb === 'implies'
-                  ? 'IMPLIES'
-                  : 'IS_A';
-      if (upsertLogicRule(db, cm[1], pred, cm[3], rawSent, false, 0)) {
-        added++;
-      }
+  for (const r of extracted) {
+    if (upsertLogicRule(db, r.antecedent, r.predicate, r.consequent, r.evidence, false, 0)) {
+      added++;
     }
   }
   return added;
@@ -1266,32 +1254,45 @@ export function runLogicStrengtheningPass(): {
   const transitive = new Set<RulePred>(['IMPLIES', 'CAUSES', 'IS_A', 'PART_OF', 'REQUIRES', 'INCREASES', 'DECREASES']);
   let derivedAdded = 0;
 
-  for (const r1 of rules) {
-    if (!transitive.has(r1.predicate)) continue;
-    const nexts = byAnt.get(r1.consequent) ?? [];
-    for (const r2 of nexts) {
-      if (!transitive.has(r2.predicate)) continue;
-      if (r1.antecedent === r2.consequent) continue;
-      // Combine predicate semantics cleanly
-      let combined: RulePred | null = null;
-      if (r1.predicate === r2.predicate) combined = r1.predicate;
-      else if (r1.predicate === 'IS_A' && r2.predicate === 'CAUSES') combined = 'CAUSES';
-      else if (r1.predicate === 'IS_A' && r2.predicate === 'REQUIRES') combined = 'REQUIRES';
-      else if (r1.predicate === 'CAUSES' && r2.predicate === 'INCREASES') combined = 'INCREASES';
-      else if (r1.predicate === 'CAUSES' && r2.predicate === 'DECREASES') combined = 'DECREASES';
-      else if (r1.predicate === 'INCREASES' && r2.predicate === 'INCREASES') combined = 'INCREASES';
-      else if (r1.predicate === 'INCREASES' && r2.predicate === 'DECREASES') combined = 'DECREASES';
-      else if (r1.predicate === 'DECREASES' && r2.predicate === 'INCREASES') combined = 'DECREASES';
-      else if (r1.predicate === 'IMPLIES') combined = r2.predicate;
+  // Iterative 2-pass deductive closure with full 4-quadrant signed causal algebra
+  // (including double negation: DECREASES ∘ DECREASES = INCREASES) and taxonomy inheritance.
+  for (let pass = 1; pass <= 2; pass++) {
+    const activeRules = db
+      .prepare('SELECT id, antecedent, predicate, consequent, confidence, derivation_depth, evidence FROM alc_logic_rules LIMIT 500')
+      .all() as typeof rules;
 
-      if (!combined) continue;
-      const ev = `Deduced from: [${r1.antecedent} ${r1.predicate} ${r1.consequent}] ∧ [${r2.antecedent} ${r2.predicate} ${r2.consequent}]`;
-      if (upsertLogicRule(db, r1.antecedent, combined, r2.consequent, ev, true, 1)) {
-        derivedAdded++;
-      }
-      if (derivedAdded >= 80) break;
+    const passByAnt = new Map<string, typeof rules>();
+    for (const r of activeRules) {
+      const list = passByAnt.get(r.antecedent) ?? [];
+      list.push(r);
+      passByAnt.set(r.antecedent, list);
     }
-    if (derivedAdded >= 80) break;
+
+    let passAdded = 0;
+    for (const r1 of activeRules) {
+      if (!transitive.has(r1.predicate)) continue;
+      if (r1.derivation_depth >= 2) continue;
+      const nexts = passByAnt.get(r1.consequent) ?? [];
+      for (const r2 of nexts) {
+        if (!transitive.has(r2.predicate)) continue;
+        if (r1.antecedent === r2.consequent) continue;
+        const depth = Math.max(r1.derivation_depth, r2.derivation_depth) + 1;
+        if (depth > 3) continue;
+
+        const combined = combineLogicPredicates(r1.predicate, r2.predicate);
+        if (!combined) continue;
+
+        const doubleNeg = r1.predicate === 'DECREASES' && r2.predicate === 'DECREASES' ? ' [double negation -> +]' : '';
+        const ev = `Deduced (depth ${depth}${doubleNeg}): [${r1.antecedent} ${r1.predicate} ${r1.consequent}] ∧ [${r2.antecedent} ${r2.predicate} ${r2.consequent}]`;
+        if (upsertLogicRule(db, r1.antecedent, combined, r2.consequent, ev, true, depth)) {
+          derivedAdded++;
+          passAdded++;
+        }
+        if (derivedAdded >= 120) break;
+      }
+      if (derivedAdded >= 120) break;
+    }
+    if (passAdded === 0 || derivedAdded >= 120) break;
   }
 
   // Also cross-check contradictions in brain_facts (color/category conflicts)
@@ -1961,16 +1962,25 @@ export function reasonLogically(rawQuery: string): LogicalReasoningResult {
   const tokens = tokenizeContentWords(query);
   const allRules = (db.prepare('SELECT * FROM alc_logic_rules ORDER BY confidence DESC, support_count DESC LIMIT 400').all() as Array<Record<string, unknown>>).map(mapRuleRow);
 
-  // Fallacy / logical structure check on the input itself
+  // Fallacy / logical structure check on the input itself (TR + EN, 7 classes)
+  const deepFallacies = detectDeepFallacies(query);
   let fallacyNote = 'No obvious logical fallacy pattern detected in the prompt phrasing.';
   let hasFallacyRisk = false;
-  for (const fp of BUILTIN_FALLACY_PATTERNS) {
-    if (fp.regex.test(query)) {
-      hasFallacyRisk = true;
-      fallacyNote = fp.note;
-      break;
+  if (deepFallacies.length > 0) {
+    hasFallacyRisk = true;
+    fallacyNote = `${deepFallacies[0].label}: ${deepFallacies[0].note}`;
+  } else {
+    for (const fp of BUILTIN_FALLACY_PATTERNS) {
+      if (fp.regex.test(query)) {
+        hasFallacyRisk = true;
+        fallacyNote = fp.note;
+        break;
+      }
     }
   }
+
+  // Deep multi-hop signed reasoning (Modus Tollens, causal chains, syllogism, tension, counterfactual)
+  const deep = runDeepLogicalReasoning(allRules, query);
 
   // Match relevant rules against query tokens
   const scoredRules = allRules
@@ -1986,7 +1996,50 @@ export function reasonLogically(rawQuery: string): LogicalReasoningResult {
   const proofSteps: LogicalReasoningResult['proofSteps'] = [];
   const usedRules = scoredRules.map((x) => x.rule);
 
-  for (const sr of scoredRules.slice(0, 5)) {
+  if (deep.modusTollens) {
+    proofSteps.push({
+      step: proofSteps.length + 1,
+      ruleType: 'modus_tollens',
+      statement: deep.modusTollens.explanation,
+      confidence: deep.modusTollens.confidence,
+    });
+  }
+
+  if (deep.competingTension) {
+    proofSteps.push({
+      step: proofSteps.length + 1,
+      ruleType: 'contradiction',
+      statement: deep.competingTension.explanation,
+      confidence: 0.85,
+    });
+  }
+
+  if (deep.bestProof && deep.bestProof.hops >= 2) {
+    proofSteps.push({
+      step: proofSteps.length + 1,
+      ruleType:
+        deep.bestProof.ruleKind === 'syllogism'
+          ? 'syllogism'
+          : deep.bestProof.ruleKind === 'signed_causal'
+            ? 'signed_causal'
+            : deep.bestProof.ruleKind === 'modus_ponens'
+              ? 'modus_ponens'
+              : 'transitivity',
+      statement: deep.bestProof.explanation,
+      confidence: deep.bestProof.confidence,
+    });
+  }
+
+  if (deep.counterfactualNote) {
+    proofSteps.push({
+      step: proofSteps.length + 1,
+      ruleType: 'abductive',
+      statement: deep.counterfactualNote,
+      confidence: deep.bestProof?.confidence ?? deep.modusTollens?.confidence ?? 0.6,
+    });
+  }
+
+  for (const sr of scoredRules.slice(0, 4)) {
     proofSteps.push({
       step: proofSteps.length + 1,
       ruleType: sr.rule.derived ? 'transitivity' : 'fact',
@@ -1995,21 +2048,23 @@ export function reasonLogically(rawQuery: string): LogicalReasoningResult {
     });
   }
 
-  // Try explicit 2-hop Modus Ponens / Transitivity chain among matched rules
-  let chainedConclusion: string | null = null;
-  for (const r1 of allRules) {
-    const r1Hit = tokens.some((t) => r1.antecedent.includes(t));
-    if (!r1Hit) continue;
-    const r2 = allRules.find((cand) => cand.antecedent === r1.consequent && cand.consequent !== r1.antecedent);
-    if (r2) {
-      chainedConclusion = `Since ${r1.antecedent} ${r1.predicate.toLowerCase().replace('_', ' ')} ${r1.consequent}, and ${r2.antecedent} ${r2.predicate.toLowerCase().replace('_', ' ')} ${r2.consequent}, it follows that ${r1.antecedent} connects to ${r2.consequent}.`;
-      proofSteps.push({
-        step: proofSteps.length + 1,
-        ruleType: 'modus_ponens',
-        statement: chainedConclusion,
-        confidence: round4(r1.confidence * r2.confidence),
-      });
-      break;
+  // Fallback explicit 2-hop Modus Ponens / Transitivity chain among matched rules
+  let chainedConclusion: string | null = deep.bestProof && deep.bestProof.hops >= 2 ? deep.bestProof.explanation : null;
+  if (!chainedConclusion) {
+    for (const r1 of allRules) {
+      const r1Hit = tokens.some((t) => r1.antecedent.includes(t));
+      if (!r1Hit) continue;
+      const r2 = allRules.find((cand) => cand.antecedent === r1.consequent && cand.consequent !== r1.antecedent);
+      if (r2) {
+        chainedConclusion = `Since ${r1.antecedent} ${r1.predicate.toLowerCase().replace('_', ' ')} ${r1.consequent}, and ${r2.antecedent} ${r2.predicate.toLowerCase().replace('_', ' ')} ${r2.consequent}, it follows that ${r1.antecedent} connects to ${r2.consequent}.`;
+        proofSteps.push({
+          step: proofSteps.length + 1,
+          ruleType: 'modus_ponens',
+          statement: chainedConclusion,
+          confidence: round4(r1.confidence * r2.confidence),
+        });
+        break;
+      }
     }
   }
 
@@ -2037,25 +2092,43 @@ export function reasonLogically(rawQuery: string): LogicalReasoningResult {
     });
   }
 
-  // If no formal rules yet, try PPMI associative bridge as abductive reasoning
+  // Synthesize verdict prioritizing Modus Tollens > Competing Tension > Hypothesis > Multi-hop Proof
   let verdict = '';
   let confidence = 0;
   let groundedness = 0;
 
-  if (proofSteps.length > 0 && usedRules.length > 0) {
+  if (deep.modusTollens) {
+    verdict = deep.modusTollens.explanation;
+    confidence = deep.modusTollens.confidence;
+    groundedness = 0.92;
+  } else if (deep.competingTension) {
+    verdict = deep.competingTension.explanation;
+    confidence = round4(clamp(Math.max(deep.competingTension.positiveProof.confidence, deep.competingTension.negativeProof.confidence) * 0.72, 0.25, 0.85));
+    groundedness = 0.88;
+  } else if (deep.hypothesisStatus !== 'not_applicable' && deep.hypothesisStatus !== 'insufficient_evidence' && deep.hypothesisExplanation) {
+    verdict = deep.hypothesisExplanation;
+    confidence = deep.bestProof?.confidence ?? 0.72;
+    groundedness = 0.9;
+  } else if (deep.counterfactualNote) {
+    verdict = deep.counterfactualNote;
+    confidence = deep.bestProof?.confidence ?? 0.65;
+    groundedness = 0.8;
+  } else if (proofSteps.length > 0 && (usedRules.length > 0 || deep.bestProof)) {
     const primary = usedRules[0];
     verdict = chainedConclusion
       ? chainedConclusion
-      : `Based on learned logical rules, ${primary.antecedent} ${primary.predicate.toLowerCase().replace('_', ' ')} ${primary.consequent}.`;
-    // Noisy-OR aggregation over independent supporting rule probabilities,
-    // damped by contradiction penalty if conflicts exist.
-    const failureProb = usedRules
-      .slice(0, 5)
-      .reduce((acc, r) => acc * (1 - clamp(r.confidence * (r.derived ? 0.92 : 1), 0.05, 0.96)), 1);
+      : deep.bestProof
+        ? deep.bestProof.explanation
+        : `Based on learned logical rules, ${primary.antecedent} ${primary.predicate.toLowerCase().replace('_', ' ')} ${primary.consequent}.`;
+    const activeSet = usedRules.length > 0 ? usedRules.slice(0, 5) : [];
+    const failureProb =
+      activeSet.length > 0
+        ? activeSet.reduce((acc, r) => acc * (1 - clamp(r.confidence * (r.derived ? 0.92 : 1), 0.05, 0.96)), 1)
+        : 1 - (deep.bestProof?.confidence ?? 0.5);
     const noisyOr = 1 - failureProb;
     const contradictionPenalty = Math.pow(0.84, relevantContradictions.length);
     confidence = round4(clamp(noisyOr * contradictionPenalty, 0.15, 0.98));
-    groundedness = round4(clamp(usedRules.length / Math.max(2, tokens.length * 0.6), 0.55, 1));
+    groundedness = round4(clamp(Math.max(usedRules.length, deep.bestProof?.hops ?? 1) / Math.max(2, tokens.length * 0.6), 0.55, 1));
   } else if (tokens.length >= 2) {
     const bridge = findWordBridge(tokens[0], tokens[tokens.length - 1]);
     if (bridge.connected) {
@@ -2081,7 +2154,7 @@ export function reasonLogically(rawQuery: string): LogicalReasoningResult {
 
   return {
     query,
-    resolved: proofSteps.length > 0,
+    resolved: proofSteps.length > 0 && confidence > 0,
     verdict,
     confidence,
     groundedness,
@@ -2089,6 +2162,7 @@ export function reasonLogically(rawQuery: string): LogicalReasoningResult {
     relatedRules: usedRules.slice(0, 6),
     contradictionsFound: relevantContradictions,
     fallacyCheck: { hasFallacyRisk, note: fallacyNote },
+    deep,
     durationMs: round4(performance.now() - started),
   };
 }

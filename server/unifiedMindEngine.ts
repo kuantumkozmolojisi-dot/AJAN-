@@ -393,7 +393,8 @@ export async function unifiedThinkAndLearn(params: {
     newTopicsQueued = sync.newTopics;
   }
 
-  // 3. Cross-check with Formal Deductive Logic Prover + SPPMI Word Graph
+  // 3. Cross-check with Deep Formal Logic Prover (Modus Tollens, multi-hop signed causal algebra,
+  //    competing-path tension, counterfactuals, 7-class fallacy check) + SPPMI Word Graph
   const logicResult =
     assistant.kind === 'answer' || assistant.kind === 'unknown' ? reasonLogically(message) : null;
   const mainWord = extractMainWord(assistant.activeTopic || message);
@@ -416,13 +417,39 @@ export async function unifiedThinkAndLearn(params: {
   const calibratedConfidence = applyTemperatureCalibration(rawConfidence, temp);
 
   const supportHits = (assistant.factsLearnedCount || 0) + (logicResult?.relatedRules.length ?? 0) + (assistant.reasoningChain.length > 0 ? 2 : 0);
-  const conflictHits = logicResult?.contradictionsFound.length ?? 0;
+  const conflictHits = (logicResult?.contradictionsFound.length ?? 0) + (logicResult?.deep?.competingTension ? 1 : 0);
   const ci = betaCredibleStats(supportHits, conflictHits);
+
+  // Promote verified deep logic findings into the unified response text when meaningful
+  const deep = logicResult?.deep;
+  let unifiedContent = assistant.content;
+  let unifiedKind: UnifiedTurnEvidence['kind'] = assistant.kind;
+  const hasHighSignalDeepLogic = Boolean(
+    deep &&
+      (deep.modusTollens ||
+        deep.competingTension ||
+        (deep.hypothesisStatus !== 'not_applicable' && deep.hypothesisStatus !== 'insufficient_evidence') ||
+        deep.counterfactualNote ||
+        (deep.bestProof && deep.bestProof.hops >= 2 && deep.bestProof.confidence >= 0.25))
+  );
+
+  if (assistant.kind === 'unknown' && logicResult?.resolved && hasHighSignalDeepLogic) {
+    unifiedContent = logicResult.verdict;
+    unifiedKind = 'answer';
+  } else if (assistant.kind === 'answer' && hasHighSignalDeepLogic && logicResult?.verdict) {
+    if (!unifiedContent.includes(logicResult.verdict.slice(0, 28))) {
+      unifiedContent = `${unifiedContent}\n\nMantıksal doğrulama: ${logicResult.verdict}`;
+    }
+  }
+  if (logicResult?.fallacyCheck.hasFallacyRisk && deep && deep.fallacies.length > 0) {
+    unifiedContent = `${unifiedContent}\n\nAkıl yürütme uyarısı (${deep.fallacies[0].label}): ${deep.fallacies[0].note}`;
+  }
 
   // Merge unified reasoning trace
   const reasoningSteps = [
     ...assistant.reasoningChain,
-    ...(logicResult?.proofSteps.slice(0, 3).map((s) => `[Mantık/${s.ruleType}] ${s.statement}`) ?? []),
+    ...(logicResult?.proofSteps.slice(0, 4).map((s) => `[Mantık/${s.ruleType}] ${s.statement}`) ?? []),
+    ...(logicResult?.fallacyCheck.hasFallacyRisk ? [`[Geçerlilik] ${logicResult.fallacyCheck.note}`] : []),
     ...(logicRulesAdded > 0 ? [`+${logicRulesAdded} yeni mantık kuralı çıkarıldı${derivedAdded > 0 ? `, +${derivedAdded} türetilen kural eklendi` : ''}.`] : []),
     ...(wordLinks.length > 0 ? [`SPPMI bağlantıları (${mainWord}): ${wordLinks.slice(0, 4).map((w) => `${w.word}(${w.weight.toFixed(1)})`).join(', ')}`] : []),
     `Noisy-OR birleşik güven: %${Math.round(noisyOr * 100)} → Kalibre (T=${temp.toFixed(2)}): %${Math.round(calibratedConfidence * 100)} · Beta %95 GA: [%${Math.round(ci.ciLow * 100)}, %${Math.round(ci.ciHigh * 100)}]`,
@@ -431,8 +458,8 @@ export async function unifiedThinkAndLearn(params: {
   const evidence: UnifiedTurnEvidence = {
     turnId: assistant.id,
     sessionId,
-    kind: assistant.kind,
-    content: assistant.content,
+    kind: unifiedKind,
+    content: unifiedContent,
     rawConfidence,
     calibratedConfidence,
     noisyOrEvidence: noisyOr,
@@ -512,4 +539,12 @@ export function resetUnifiedSession(sessionId = 'default'): UnifiedMindState {
 
 export function runUnifiedMathAudit(): MathAuditReport {
   return runCoreMathAudit();
+}
+
+export function analyzeUnifiedLogic(query: string): LogicalReasoningResult {
+  return reasonLogically(query);
+}
+
+export function analyzeUnifiedLogic(query: string): LogicalReasoningResult {
+  return reasonLogically(query);
 }

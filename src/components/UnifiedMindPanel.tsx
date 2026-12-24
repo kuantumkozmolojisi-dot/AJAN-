@@ -33,6 +33,20 @@ interface TurnItem {
   durationMs: number;
 }
 
+interface DeepLogicPreview {
+  resolved: boolean;
+  verdict: string;
+  confidence: number;
+  fallacyCheck: { hasFallacyRisk: boolean; note: string };
+  deep?: {
+    reasoningMode: string;
+    hypothesisStatus: string;
+    bestProof?: { hops: number; netPolarity: number; explanation: string } | null;
+    competingTension?: { explanation: string } | null;
+    modusTollens?: { explanation: string } | null;
+  };
+}
+
 interface UnifiedEvidence {
   turnId: string;
   kind: 'teach' | 'correction' | 'analogy' | 'answer' | 'discover' | 'unknown';
@@ -41,6 +55,7 @@ interface UnifiedEvidence {
   calibratedConfidence: number;
   noisyOrEvidence: number;
   credibleInterval: { ciLow: number; ciHigh: number };
+  logicResult?: DeepLogicPreview | null;
   wordLinks: Array<{ word: string; weight: number; relation: string }>;
   factsLearned: number;
   logicRulesAdded: number;
@@ -129,12 +144,21 @@ interface WordBridge {
 }
 
 const STARTERS = [
-  'Elma kırmızı ve tatlı bir meyvedir. Meyveler vitamin içerir. Vitamin bağışıklığı güçlendirir.',
-  'Peki o bağışıklığı güçlendirir mi?',
-  'Armut da elma gibi meyvedir.',
-  'Hayır, elma kırmızı değil yeşildir.',
+  'Egzersiz stresi azaltır. Stres odaklanmayı azaltır.',
+  'Egzersiz odaklanmayı artırır mı?',
+  'Odaklanma başarıyı gerektirir. Başarı olmazsa?',
+  'Elma kırmızı bir meyvedir. Meyveler vitamin içerir.',
   'Araştır: Critical thinking',
 ];
+
+const LOGIC_MODE_LABEL: Record<string, string> = {
+  modus_tollens: 'Modus Tollens',
+  signed_causal_chain: 'İşaretli Nedensel Zincir',
+  syllogism: 'Tasım (Silogizm)',
+  multi_hop_deduction: 'Çok Adımlı Çıkarım',
+  causal_tension: 'Nedensel Gerilim',
+  counterfactual: 'Karşı-Olgusal',
+};
 
 const KIND_LABEL: Record<string, string> = {
   teach: 'Öğrenildi',
@@ -166,6 +190,9 @@ export function UnifiedMindPanel({ onKnowledgeChanged }: { onKnowledgeChanged?: 
     durationMs: number;
   } | null>(null);
   const [auditing, setAuditing] = useState(false);
+  const [logicQuery, setLogicQuery] = useState('');
+  const [logicCheck, setLogicCheck] = useState<DeepLogicPreview | null>(null);
+  const [logicBusy, setLogicBusy] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const loadState = useCallback(async () => {
@@ -393,6 +420,44 @@ export function UnifiedMindPanel({ onKnowledgeChanged }: { onKnowledgeChanged?: 
     }
   };
 
+  const handleLogicCheck = async () => {
+    const q = logicQuery.trim();
+    if (q.length < 3) return;
+    setLogicBusy(true);
+    setError(null);
+    try {
+      const { data } = await fetchJsonSafe<DeepLogicPreview>('/api/unified/logic-check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: q }),
+      });
+      setLogicCheck(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Mantık analizi çalıştırılamadı.');
+    } finally {
+      setLogicBusy(false);
+    }
+  };
+
+  const handleLogicCheck = async () => {
+    const q = logicQuery.trim();
+    if (q.length < 3) return;
+    setLogicBusy(true);
+    setError(null);
+    try {
+      const { data } = await fetchJsonSafe<DeepLogicPreview>('/api/unified/logic-check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: q }),
+      });
+      setLogicCheck(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Mantık analizi çalıştırılamadı.');
+    } finally {
+      setLogicBusy(false);
+    }
+  };
+
   const handleClear = async () => {
     try {
       const { data } = await fetchJsonSafe<UnifiedState>('/api/unified/session?sessionId=default', {
@@ -551,13 +616,16 @@ export function UnifiedMindPanel({ onKnowledgeChanged }: { onKnowledgeChanged?: 
                           : 'border border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A]'
                       }`}
                     >
-                      <p className="whitespace-pre-wrap">{turn.content}</p>
+                      <p className="whitespace-pre-wrap">{turn.role === 'assistant' ? (ev?.content ?? turn.content) : turn.content}</p>
 
                       {turn.role === 'assistant' && (
                         <div className="mt-2 space-y-1.5 border-t border-[#E2E8F0] pt-2 text-[11.5px] text-[#64748B] tabular-nums">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span>
                               {KIND_LABEL[ev?.kind ?? turn.kind] ?? 'Yanıt'}
+                              {ev?.logicResult?.deep?.reasoningMode && LOGIC_MODE_LABEL[ev.logicResult.deep.reasoningMode]
+                                ? ` · ${LOGIC_MODE_LABEL[ev.logicResult.deep.reasoningMode]}`
+                                : ''}
                               {shownConf !== null && shownConf !== undefined ? ` · Güven %${Math.round(shownConf * 100)}` : ''}
                               {ev?.credibleInterval
                                 ? ` [%${Math.round(ev.credibleInterval.ciLow * 100)}–${Math.round(ev.credibleInterval.ciHigh * 100)}]`
@@ -709,6 +777,98 @@ export function UnifiedMindPanel({ onKnowledgeChanged }: { onKnowledgeChanged?: 
             <p className="text-[11px] text-[#64748B] tabular-nums">
               SPPMI α=0.75 · Beta({state?.math.betaPriorAlpha ?? 1.5}, {state?.math.betaPriorBeta ?? 1}) · λ₁={(state?.math.leadingEigenvalue ?? 0).toFixed(2)} · LoRA adım: {state?.chat.loraSteps ?? 0}
             </p>
+          </section>
+
+          {/* Derin Mantık & Hipotez Kontrolü */}
+          <section className="space-y-2.5 rounded-xl border border-[#E2E8F0] bg-white p-4">
+            <h3 className="flex items-center gap-1.5 text-[13px] font-semibold text-[#0F172A]">
+              <GitBranch className="h-3.5 w-3.5 text-[#64748B]" />
+              Derin Mantık Analizi
+            </h3>
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                value={logicQuery}
+                onChange={(e) => setLogicQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleLogicCheck();
+                  }
+                }}
+                placeholder="Hipotez, karşı-olgusal veya koşul…"
+                className="flex-1 rounded-md border border-[#CBD5E1] px-2.5 py-1.5 text-[12px] focus:border-[#0F172A] focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={logicBusy || logicQuery.trim().length < 3}
+                onClick={() => void handleLogicCheck()}
+                className="shrink-0 rounded-md bg-[#0F172A] px-2.5 py-1.5 text-[12px] font-medium text-white disabled:opacity-45"
+              >
+                {logicBusy ? '…' : 'Sına'}
+              </button>
+            </div>
+            {logicCheck && (
+              <div className="space-y-1 rounded-lg border border-[#F1F5F9] bg-[#F8FAFC] p-2.5 text-[11.5px] leading-relaxed">
+                <p className="font-medium text-[#0F172A]">
+                  {logicCheck.deep?.reasoningMode && LOGIC_MODE_LABEL[logicCheck.deep.reasoningMode]
+                    ? `${LOGIC_MODE_LABEL[logicCheck.deep.reasoningMode]} · `
+                    : ''}
+                  Güven %{Math.round(logicCheck.confidence * 100)}
+                  {logicCheck.deep?.bestProof ? ` · ${logicCheck.deep.bestProof.hops} adım` : ''}
+                </p>
+                <p className="text-[#334155]">{logicCheck.verdict}</p>
+                {logicCheck.fallacyCheck.hasFallacyRisk && (
+                  <p className="font-medium text-[#B45309]">{logicCheck.fallacyCheck.note}</p>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* Derin Mantık & Hipotez Kontrolü */}
+          <section className="space-y-2.5 rounded-xl border border-[#E2E8F0] bg-white p-4">
+            <h3 className="flex items-center gap-1.5 text-[13px] font-semibold text-[#0F172A]">
+              <GitBranch className="h-3.5 w-3.5 text-[#64748B]" />
+              Derin Mantık Analizi
+            </h3>
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                value={logicQuery}
+                onChange={(e) => setLogicQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleLogicCheck();
+                  }
+                }}
+                placeholder="Hipotez, karşı-olgusal veya koşul…"
+                className="flex-1 rounded-md border border-[#CBD5E1] px-2.5 py-1.5 text-[12px] focus:border-[#0F172A] focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={logicBusy || logicQuery.trim().length < 3}
+                onClick={() => void handleLogicCheck()}
+                className="shrink-0 rounded-md bg-[#0F172A] px-2.5 py-1.5 text-[12px] font-medium text-white disabled:opacity-45"
+              >
+                {logicBusy ? '…' : 'Sına'}
+              </button>
+            </div>
+            {logicCheck && (
+              <div className="space-y-1 rounded-lg border border-[#F1F5F9] bg-[#F8FAFC] p-2.5 text-[11.5px] leading-relaxed">
+                <p className="font-medium text-[#0F172A]">
+                  {logicCheck.deep?.reasoningMode && LOGIC_MODE_LABEL[logicCheck.deep.reasoningMode]
+                    ? `${LOGIC_MODE_LABEL[logicCheck.deep.reasoningMode]} · `
+                    : ''}
+                  Güven %{Math.round(logicCheck.confidence * 100)}
+                  {logicCheck.deep?.bestProof ? ` · ${logicCheck.deep.bestProof.hops} adım` : ''}
+                </p>
+                <p className="text-[#334155]">{logicCheck.verdict}</p>
+                {logicCheck.fallacyCheck.hasFallacyRisk && (
+                  <p className="font-medium text-[#B45309]">{logicCheck.fallacyCheck.note}</p>
+                )}
+              </div>
+            )}
           </section>
 
           {/* Kelime Köprüsü (SPPMI BFS) */}

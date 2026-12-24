@@ -157,6 +157,7 @@ import {
   updateLearningCenterConfig,
 } from './server/autonomousLearningCenter.ts';
 import {
+  analyzeUnifiedLogic,
   getUnifiedMindState,
   recordUnifiedFeedback,
   resetUnifiedSession,
@@ -936,6 +937,40 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
         res.json(runUnifiedMathAudit());
       } catch (err) {
         res.status(500).json({ error: err instanceof Error ? err.message : 'Matematik doğrulaması başarısız.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/unified/logic-check',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+      if (rawQuery.length < 3 || rawQuery.length > 400) {
+        res.status(400).json({ error: 'En az 3 karakterli bir mantık sorgusu veya hipotez girin.' });
+        return;
+      }
+      try {
+        res.json(analyzeUnifiedLogic(rawQuery));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Mantık analizi başarısız.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/unified/logic-check',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+      if (rawQuery.length < 3 || rawQuery.length > 400) {
+        res.status(400).json({ error: 'En az 3 karakterli bir mantık sorgusu veya hipotez girin.' });
+        return;
+      }
+      try {
+        res.json(analyzeUnifiedLogic(rawQuery));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Mantık analizi başarısız.' });
       }
     }
   );
