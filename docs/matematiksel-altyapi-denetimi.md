@@ -137,6 +137,8 @@ Bu tanımla Ring'in toplam gönderim tasarrufu (1-2/W)'dir:
 
 Bu, ağ topolojisi/latency benchmark'ı değildir; yalnızca algoritmaların toplam gönderilen bayt hesabıdır. İki worker testinde iki yöntemin aynı bayt sayısına sahip olması regresyon testiyle sabitlenmiştir.
 
+**ZeRO kapsamı sınırı:** Worker'lar optimizer'ın (m,v) durumlarını 1/W parçaya böler; fakat yerel hesaplama sırasında her worker iki tam boyutlu Float64 gradyan tamponu (yapısal gradyanlar + düz Ring tamponu) tutar. UI bu çalışma belleğini ayrıca gösterir. Bu nedenle raporlanan optimizer-state tasarrufu, toplam tepe RAM tasarrufu olarak yorumlanmamalıdır; uygulama tam gradient-sharding bellek profiline sahip bir ZeRO-2 motoru değildir.
+
 ### GPU küme belleği
 
 7B parametre, TP=4, PP=2, DP=8, aktivasyon rezervi 6,5 GB örneği. Model-parallel dilim boyutu (TP\times PP=8). FP16/BF16 ağırlık ve gradyan 2 bayt; FP32 master ağırlık + Adam (m,v) toplam 12 bayt/parametre varsayılmıştır.
