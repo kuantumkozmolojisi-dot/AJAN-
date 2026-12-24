@@ -38,7 +38,7 @@ Embedding, LM head ve final norm: (2VD + D + V) → **91.126**
 Token başına aktif parametre hesabı tüm 38 uzmanı değil, Top-2 uzmanı sayar:
 
 ```text
-12\times(368.640+15.360+442.368+2\times442.368)+91.126
+12 × (368.640 + 15.360 + 442.368 + 2 × 442.368) + 91.126
 =20.624.374
 ```
 
@@ -57,21 +57,21 @@ Bu değer yalnızca ağırlık belleğidir. Çalışma tamponları, aktivasyonla
 Forward geçici bellek modeli:
 
 ```text
-M_{flash}=8(TD + HT + 2B_rB_c + 2B_r)\text{ bayt}
+M_flash = 8 × (T×D + H×T + 2×Br×Bc + 2×Br) bayt
 ```
 
 Burada (T=11.520), (D=384), (H=8), (B_r=32), (B_c=64).
 
-- Çıktı: (T\times D\times8)
-- LogSumExp: (H\times T\times8)
-- İki tile tamponu: (2\times32\times64\times8)
+- Çıktı: `T × D × 8`
+- LogSumExp: `H × T × 8`
+- İki tile tamponu: `2 × 32 × 64 × 8`
 
 Toplam: **36.160.000 bayt ≈ 34,48 MiB**.
 
 Karşılaştırma tarafı aynı çıktı tensörünü ve tek bir yoğun Float64 skor/olasılık matrisini sayar:
 
 ```text
-M_{dense}=8TD + 8HT^2
+M_dense = 8×T×D + 8×H×T²
 ```
 
 Toplam: **8.528.855.040 bayt ≈ 7,94 GiB**. Q/K/V girdileri her iki tarafta da ortak girdi olduğu için bu karşılaştırmaya dahil değildir.
@@ -100,7 +100,7 @@ Normalize gradyan üzerinde polinom iterasyonu uygulanır:
 X_{k+1}=aX_k+b(X_kX_k^T)X_k+c(X_kX_k^T)^2X_k
 ```
 
-Kullanılan katsayılar (a=3,4445), (b=-4,7750), (c=2,0315)'tir. Kod ayrıca iki klasik Newton-Schulz düzeltmesi uygular ve ortogonallik/projeksiyon hatasını raporlar.
+Kullanılan katsayılar `a=3,4445`, `b=-4,7750`, `c=2,0315`'tir. Kod ayrıca iki klasik Newton-Schulz düzeltmesi uygular ve ortogonallik/projeksiyon hatasını raporlar.
 
 Sıfır gradyanlı, seçilmemiş uzmanlarda ortogonalizasyon matematiksel olarak tanımsızdır. Bu durumda artık sıfır matris normalize edilmeye çalışılmaz; yalnızca weight decay uygulanır. Sıfır/bozuk matrisler ve yanlış şekiller açık hatayla reddedilir.
 
@@ -119,15 +119,15 @@ Sıfır gradyanlı, seçilmemiş uzmanlarda ortogonalizasyon matematiksel olarak
 Ring Reduce-Scatter + All-Gather toplam gönderilen baytı:
 
 ```text
-B_{ring}=2(W-1)P
+B_{ring}=2`W-1`P
 ```
 
 Burada (W) worker sayısı, (P) her worker'ın Float64 gradyan vektörünün bayt boyutudur.
 
-Karşılaştırma artık açıkça tanımlı bir **all-to-all full-vector** tabanıdır: her worker tam vektörünü diğer (W-1) worker'a gönderir.
+Karşılaştırma artık açıkça tanımlı bir **all-to-all full-vector** tabanıdır: her worker tam vektörünü diğer `W-1` worker'a gönderir.
 
 ```text
-B_{all-to-all}=W(W-1)P
+B_{all-to-all}=W`W-1`P
 ```
 
 Bu tanımla Ring'in toplam gönderim tasarrufu (1-2/W)'dir:
@@ -151,7 +151,7 @@ Bu, ağ topolojisi/latency benchmark'ı değildir; yalnızca algoritmaların top
 
 Aktivasyon rezervi sabit bir planlama girdisidir; gerçek model, batch, sequence length ve checkpointing'e göre ayrıca ölçülmelidir. Stage 1/2/3 için ağırlık, gradyan ve optimizer dilimleme formülleri ayrıştırıldı. TP×PP mevcut GPU sayısını aşarsa plan reddedilir; bölünmeyen topolojide kullanılmayan GPU sayısı gösterilir. Roofline hesabı artık istenen GPU sayısı yerine gerçekten kullanılan GPU sayısını temel alır. FSDP2 reduce dtype FP32 olduğundan ring iletişim hesabında gradyan başına 4 bayt kullanılır.
 
-H100 süre tahmini (6ND) FLOP, 989 TFLOP/s tepe ve varsayımsal MFU/pipeline bubble katsayılarına dayanır. Bu dense-model hesabında MoE aktif-parametre FLOP'u ayrıca kullanılmaz; gerçek benchmark değildir. Ring gecikme hesabı DP grubunu kapsar; TP/PP kolektif iletişimi, ağ tıkanıklığı ve eşzamanlı trafik modellenmez. Üretilen PyTorch FSDP2 dosyası bir **başlangıç iskeletidir**; model, optimizer, veri yükleyici ve gerçek `fully_shard` sarmalama adımları tamamlanmış bir eğitim uygulaması değildir.
+H100 süre tahmini `6ND` FLOP, 989 TFLOP/s tepe ve varsayımsal MFU/pipeline bubble katsayılarına dayanır. Bu dense-model hesabında MoE aktif-parametre FLOP'u ayrıca kullanılmaz; gerçek benchmark değildir. Ring gecikme hesabı DP grubunu kapsar; TP/PP kolektif iletişimi, ağ tıkanıklığı ve eşzamanlı trafik modellenmez. Üretilen PyTorch FSDP2 dosyası bir **başlangıç iskeletidir**; model, optimizer, veri yükleyici ve gerçek `fully_shard` sarmalama adımları tamamlanmış bir eğitim uygulaması değildir.
 
 MoE Chinchilla önerisi (20\times\) token/aktif-parametre sezgisel kuralını kullanır. Bu, yoğun modeller için yayımlanan ölçekleme kuralının MoE aktif-parametrelerine uyarlanmış bir tahminidir; bu kod tabanında ampirik olarak optimize edilmiş MoE ölçekleme yasası değildir.
 
