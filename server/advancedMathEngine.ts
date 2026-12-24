@@ -1835,10 +1835,10 @@ export function analyzeClusterAndGenerateScript(params: {
   };
   pytorchFsdp2Script: string;
 } {
-  const numGpus = Math.max(1, Math.min(4096, params.numGpus ?? 64));
-  const gpuVramGb = Math.max(16, Math.min(192, params.gpuVramGb ?? 80));
-  const tp = Math.max(1, Math.min(8, params.tp ?? 4));
-  const pp = Math.max(1, Math.min(16, params.pp ?? 2));
+  const numGpus = Math.floor(Math.max(1, Math.min(4096, params.numGpus ?? 64)));
+  const gpuVramGb = Math.floor(Math.max(16, Math.min(192, params.gpuVramGb ?? 80)));
+  const tp = Math.floor(Math.max(1, Math.min(8, params.tp ?? 4)));
+  const pp = Math.floor(Math.max(1, Math.min(16, params.pp ?? 2)));
   const modelParallelSize = tp * pp;
   if (modelParallelSize > numGpus) {
     throw new RangeError(`TP × PP (${modelParallelSize}) cannot exceed the available GPU count (${numGpus}).`);
@@ -1866,7 +1866,7 @@ export function analyzeClusterAndGenerateScript(params: {
   const bubble = pp > 1 ? Number(((pp - 1) / (pp + microBatches - 1)).toFixed(4)) : 0;
 
   // Analytic assumption: H100 BF16 peak 989 TFLOP/s; MFU is reduced by pipeline bubble and TP overhead.
-  const mfu = Number((0.46 * (1 - bubble) * (tp <= 8 ? 0.96 : 0.85)).toFixed(3));
+  const mfu = Number((0.46 * (1 - bubble) * 0.96).toFixed(3));
   const totalFlops = 6 * P * (targetTokensB * 1e9);
   const effectiveFlopsPerSec = activeGpuCount * 989e12 * mfu;
   const estDays = Number((totalFlops / effectiveFlopsPerSec / 86400).toFixed(2));
