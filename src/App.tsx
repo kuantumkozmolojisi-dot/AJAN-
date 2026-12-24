@@ -392,7 +392,7 @@ export default function App() {
   };
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#F5F6F8] text-[#111827]">
+    <div className="app-shell flex min-h-screen flex-col bg-[#F5F6F8] text-[#111827]">
       {/* Üst Çubuk: Tek satır, 3 bölge */}
       <header className="sticky top-0 z-20 border-b border-[#E2E5EA] bg-white/95 backdrop-blur-xs">
         <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between gap-6 px-4 sm:px-6">
@@ -404,7 +404,11 @@ export default function App() {
             }}
             className="font-display text-lg font-bold tracking-tight text-[#111827] whitespace-nowrap shrink-0"
           >
-            Kod Denetim Ajanı
+            <span className="brand-mark"><SearchCode className="h-5 w-5" /></span>
+            <span className="brand-copy">
+              <span className="brand-title">AJAN LAB</span>
+              <span className="brand-subtitle">MULTI-AGENT CODE STUDIO</span>
+            </span>
           </a>
 
           <nav
@@ -519,6 +523,18 @@ export default function App() {
 
         {activeTab === 'analyze' && (
           <div className="flex flex-col gap-5">
+            <section className="lab-intro" aria-labelledby="lab-heading">
+              <div className="lab-intro-copy">
+                <p className="lab-eyebrow">AUTONOMOUS CODE REVIEW <span>·</span> A1—A7 PIPELINE</p>
+                <h1 id="lab-heading">Kodunuzu analiz edin. <span>Güvenle geliştirin.</span></h1>
+                <p>Yedi uzman ajan, statik analizden doğrulamaya kadar kodunuzu birlikte inceler.</p>
+              </div>
+              <div className="lab-intro-stats" aria-label="Sistem özellikleri">
+                <span><strong>07</strong> uzman ajan</span>
+                <span><strong>AST</strong> tabanlı analiz</span>
+                <span><strong>LOCAL</strong> öncelikli</span>
+              </div>
+            </section>
             <AgentPipelineBar
               agents={agents}
               retryCount={retryCount}
