@@ -785,7 +785,7 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
                 Worker gradyan çalışma belleği: <b>{formatBytes(ringRes.gradientScratchBytesPerWorker)}</b> / worker (iki tam boyutlu Float64 gradyan tamponu; optimizer tasarrufundan ayrı)
               </div>
               <div>
-                Ring / all-to-all gönderim: <b>{formatBytes(ringRes.ringBytesSentTotal)}</b> / {formatBytes(ringRes.naiveAllReduceBytesEquivalent)} (%{ringRes.bandwidthSavingPct} fark; Ring iletişim: {ringRes.ringCommMs} ms)
+                Ring / all-to-all gönderim: <b>{formatBytes(ringRes.ringBytesSentTotal)}</b> / {formatBytes(ringRes.naiveAllReduceBytesEquivalent)} (%{ringRes.bandwidthSavingPct} tasarruf; Ring iletişim: {ringRes.ringCommMs} ms)
               </div>
             </div>
           )}
