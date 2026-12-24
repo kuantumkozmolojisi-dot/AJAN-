@@ -2196,7 +2196,7 @@ export function runGrpoAlignmentStep(params: {
         }
       }
       genIds.push(chosen);
-      oldTokenProbs.push(Math.max(1e-12, probs[chosen]));
+      oldTokenProbs.push(probs[chosen]);
       if (chosen === EOS_ID) break;
       lastLogits = transformerStepWithKvCache(st.cfg, st.weights, kv, chosen, V);
     }
@@ -2244,8 +2244,8 @@ export function runGrpoAlignmentStep(params: {
       const genStep = t - (promptIds.length - 1);
       const pCurDist = maskedPolicyDistribution(cacheCur.logits.subarray(t * V, (t + 1) * V), genStep >= 2);
       const pRefDist = maskedPolicyDistribution(cacheRef.logits.subarray(t * V, (t + 1) * V), genStep >= 2);
-      const pCur = Math.max(1e-12, pCurDist[targetId]);
-      const pOld = Math.max(1e-12, c.oldTokenProbs[genStep] ?? pCur);
+      const pCur = Math.max(1e-300, pCurDist[targetId]);
+      const pOld = Math.max(1e-300, c.oldTokenProbs[genStep] ?? pCur);
       const ratio = pCur / pOld;
       maxInitialRatioError = Math.max(maxInitialRatioError, Math.abs(ratio - 1));
 
@@ -2258,7 +2258,7 @@ export function runGrpoAlignmentStep(params: {
       let kl = 0;
       for (let v = 0; v < V; v++) {
         if (pCurDist[v] > 0) {
-          kl += pCurDist[v] * Math.log(pCurDist[v] / Math.max(1e-12, pRefDist[v]));
+          kl += pCurDist[v] * Math.log(pCurDist[v] / Math.max(1e-300, pRefDist[v]));
         }
       }
       // d KL(pi || pi_ref) / d logits_v = pi_v * (log(pi_v/pi_ref_v) - KL).
@@ -2271,7 +2271,7 @@ export function runGrpoAlignmentStep(params: {
         }
         const y = v === targetId ? 1 : 0;
         const policyGrad = policyLogProbGrad * (p - y);
-        const klGrad = betaKl * p * (Math.log(p / Math.max(1e-12, pRefDist[v])) - kl);
+        const klGrad = betaKl * p * (Math.log(p / Math.max(1e-300, pRefDist[v])) - kl);
         dLogits[t * V + v] = (policyGrad + klGrad) * invWeight;
       }
     }
@@ -2308,7 +2308,7 @@ export function runGrpoAlignmentStep(params: {
       const pPost = maskedPolicyDistribution(postCache.logits.subarray(t * V, (t + 1) * V), genStep >= 2);
       const pRef = maskedPolicyDistribution(refCache.logits.subarray(t * V, (t + 1) * V), genStep >= 2);
       for (let v = 0; v < V; v++) {
-        if (pPost[v] > 0) candidateKl += (pPost[v] * Math.log(pPost[v] / Math.max(1e-12, pRef[v]))) / Math.max(1, c.genIds.length);
+        if (pPost[v] > 0) candidateKl += (pPost[v] * Math.log(pPost[v] / Math.max(1e-300, pRef[v]))) / Math.max(1, c.genIds.length);
       }
     }
     candTraces[g].meanKl = Number(candidateKl.toFixed(5));
