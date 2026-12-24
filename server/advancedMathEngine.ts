@@ -1932,7 +1932,7 @@ if __name__ == "__main__":
   };
 }
 
-// --- 4. GRPO (Group Relative Policy Optimization + Schulman KL) & Bradley-Terry Ödül Modeli ---
+// --- 4. GRPO (Group Relative Policy Optimization + exact categorical forward KL) & Bradley-Terry reward model ---
 
 function loadOrInitRewardHead(db: ReturnType<typeof ensureDb>, D: number): Float64Array {
   const raw = getMeta(db, 'gpt_bt_reward_head_json', '');
