@@ -33,7 +33,7 @@ Katman başına toplam: **17.636.352**
 12 katman: **211.636.224**  
 Embedding, LM head ve final norm: (2VD + D + V) → **91.126**
 
-**Toplam: 211.727.350 parametre.**
+**Toplam: 211.727.350 parametre.** Başlatma sonrasında bu formül, gerçekten ayrılan tüm Float32 ağırlık dizilerinin eleman sayısıyla ayrıca karşılaştırılır; uyuşmazlıkta model başlatması hata verir.
 
 Token başına aktif parametre hesabı tüm 38 uzmanı değil, Top-2 uzmanı sayar:
 
