@@ -220,7 +220,7 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
   app.get(
     '/api/brain/status',
     (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
-    (_req: Request, res: Response) => {
+    (req: Request, res: Response) => {
       sendCachedJson(req, res, 'brain-status', 2_000, getBrainStatus);
     }
   );
@@ -354,7 +354,7 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
   app.get(
     '/api/transformer/status',
     (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
-    (_req: Request, res: Response) => {
+    (req: Request, res: Response) => {
       sendCachedJson(req, res, 'transformer-status', 2_000, getTransformerStatus);
     }
   );
