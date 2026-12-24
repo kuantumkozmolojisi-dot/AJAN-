@@ -1742,9 +1742,9 @@ export async function runRingZero2DistributedTrain(params: {
 
   const paramBytes = flatWeights.byteLength;
   const fullAdamOptBytes = paramBytes * 2; // m + v
-  // Baseline: every worker sends and receives one full parameter vector.
-  // Ring aggregate traffic is 2 * (W - 1) * P bytes across all workers.
-  const naiveEquivBytes = numSteps * workersUsed * 2 * paramBytes;
+  // Naive all-to-all baseline: each worker sends one full gradient vector to each other worker.
+  // Ring aggregate sent traffic is 2 * (W - 1) * P; all-to-all is W * (W - 1) * P.
+  const naiveEquivBytes = numSteps * workersUsed * (workersUsed - 1) * paramBytes;
   const bwSavingPct =
     naiveEquivBytes > 0
       ? Number(Math.max(0, ((naiveEquivBytes - totalRingBytes) / naiveEquivBytes) * 100).toFixed(1))
