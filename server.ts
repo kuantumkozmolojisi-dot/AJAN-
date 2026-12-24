@@ -161,6 +161,7 @@ import {
   recordUnifiedFeedback,
   resetUnifiedSession,
   runUnifiedBenchmark,
+  runUnifiedMathAudit,
   runUnifiedStrengthening,
   unifiedThinkAndLearn,
 } from './server/unifiedMindEngine.ts';
@@ -924,6 +925,18 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
     (req: Request, res: Response) => {
       const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.slice(0, 64) : 'default';
       res.json(resetUnifiedSession(sessionId));
+    }
+  );
+
+  app.get(
+    '/api/unified/math-audit',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (_req: Request, res: Response) => {
+      try {
+        res.json(runUnifiedMathAudit());
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Matematik doğrulaması başarısız.' });
+      }
     }
   );
 

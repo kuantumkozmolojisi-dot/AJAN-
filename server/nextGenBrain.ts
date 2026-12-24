@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { resolveWritableDataPath } from './writableDataPath.ts';
+import { exactLoraFrobeniusNorm, safeSigmoid, safeSoftplus } from './mathCore.ts';
 import {
   askOpenBrain,
   deleteKnowledgeFact,
@@ -307,17 +308,7 @@ function saveLora(db: DatabaseSync, lora: PersistedLora): void {
 }
 
 function loraNorm(lora: PersistedLora): number {
-  let sq = 0;
-  for (let i = 0; i < LORA_DIM; i++) {
-    for (let j = 0; j < LORA_DIM; j++) {
-      let v = 0;
-      for (let r = 0; r < LORA_RANK; r++) {
-        v += LORA_SCALE * lora.B[i * LORA_RANK + r] * lora.A[r * LORA_DIM + j];
-      }
-      sq += v * v;
-    }
-  }
-  return round4(Math.sqrt(sq));
+  return round4(exactLoraFrobeniusNorm(lora.A, lora.B, LORA_DIM, LORA_DIM, LORA_RANK, LORA_SCALE));
 }
 
 function scoreWithLora(lora: PersistedLora, x: Float64Array, y: Float64Array): number {
@@ -355,7 +346,7 @@ function applyOnlineDpoLoraStep(
   const beta = 0.85;
   const computeLoss = () => {
     const margin = beta * (scoreWithLora(lora, x, yW) - scoreWithLora(lora, x, yL));
-    return margin < -20 ? -margin : Math.log1p(Math.exp(-margin));
+    return safeSoftplus(-margin);
   };
 
   const lossBefore = computeLoss();
@@ -364,7 +355,7 @@ function applyOnlineDpoLoraStep(
 
   for (let s = 0; s < steps; s++) {
     const margin = beta * (scoreWithLora(lora, x, yW) - scoreWithLora(lora, x, yL));
-    const sigNeg = 1 / (1 + Math.exp(Math.max(-30, Math.min(30, margin))));
+    const sigNeg = safeSigmoid(-margin);
     const lr = 0.35 * beta * sigNeg;
 
     for (let r = 0; r < LORA_RANK; r++) {

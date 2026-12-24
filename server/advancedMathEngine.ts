@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { MessageChannel, Worker } from 'node:worker_threads';
+import { safeSoftplus, schulmanK3Kl } from './mathCore.ts';
 import {
   DEFAULT_CORPUS,
   EOS_ID,
@@ -2503,7 +2504,7 @@ export function trainBradleyTerryRewardModel(params: {
       const diff = cw - cl;
       marginSum += diff;
       if (diff > 0) correct += 1;
-      lossSum += -Math.log(Math.max(1e-12, sigmoid(diff)));
+      lossSum += safeSoftplus(-diff);
     }
     return {
       loss: Number((lossSum / encoded.length).toFixed(4)),
@@ -2746,18 +2747,20 @@ export function runGrpoAlignmentStep(params: {
       const clipped = clippedRatio * adv;
       const isClipped = (adv >= 0 && unclipped > clipped) || (adv < 0 && unclipped < clipped);
 
-      // Schulman unbiased KL: r_ref = p_ref / p_cur; D_KL = r_ref - log(r_ref) - 1
-      const rRef = Math.min(50, pRef / pCur);
-      const kl = Math.max(0, rRef - Math.log(Math.max(1e-12, rRef)) - 1);
+      // Exact Schulman unbiased k3 KL: r_ref = exp(logP_ref - logP_cur); D_KL = r_ref - log(r_ref) - 1
+      const logPCur = Math.log(pCur);
+      const logPRef = Math.log(pRef);
+      const rRef = Math.min(50, Math.exp(Math.max(-20, Math.min(20, logPRef - logPCur))));
+      const kl = schulmanK3Kl(logPRef, logPCur);
       candKl += kl / genLen;
 
-      // Analitik türev (minimize -J_GRPO):
-      // Surrogate gradyanı d(-ratio * adv)/d(log p_cur) = -(ratio * adv) (kırpılmadıysa)
-      // KL gradyanı d(beta * D_KL)/d(log p_cur) = beta * (1 - p_ref / p_cur)
+      // Exact analytical derivative for minimizing L = -ratio * adv + beta * D_KL:
+      // dL/d(log p_cur) = -(ratio * adv) [unclipped] + beta * (1 - p_ref / p_cur)
+      // d(log p_target)/d(z_v) = (y_v - p_v)  [CRITICAL: fixed inverted sign!]
       const dLogP = (isClipped ? 0 : -ratio * adv) + betaKl * (1 - rRef);
       for (let v = 0; v < V; v++) {
         const y = v === targetId ? 1 : 0;
-        dLogits[off + v] = dLogP * (cacheCur.probs[off + v] - y) * invWeight;
+        dLogits[off + v] = dLogP * (y - cacheCur.probs[off + v]) * invWeight;
       }
     }
 

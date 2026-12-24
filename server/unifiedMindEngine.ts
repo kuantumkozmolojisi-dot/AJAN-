@@ -18,6 +18,16 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { resolveWritableDataPath } from './writableDataPath.ts';
 import {
+  clamp,
+  murphyBrierDecomposition,
+  roundN,
+  runCoreMathAudit,
+  safeLogit,
+  safeSigmoid,
+  wilsonScoreInterval,
+  type MathAuditReport,
+} from './mathCore.ts';
+import {
   getNextGenState,
   processNextGenTurn,
   recordNextGenFeedback,
@@ -42,9 +52,13 @@ import { foldTurkish } from './selfLearningBrain.ts';
 export interface CalibrationSnapshot {
   sampleCount: number;
   brierScore: number;
+  reliability: number;
+  resolution: number;
+  uncertainty: number;
   ece: number;
   temperature: number;
   accuracy: number;
+  accuracyCi: { ciLow: number; ciHigh: number };
   bins: Array<{ range: string; count: number; avgConf: number; avgAcc: number }>;
 }
 
@@ -100,26 +114,16 @@ function resolveUmDbPath(): string {
   return resolveWritableDataPath('BRAIN_DB_PATH', 'self_brain.db');
 }
 
-function clamp(v: number, lo: number, hi: number): number {
-  return Math.max(lo, Math.min(hi, v));
-}
-
 function round4(n: number): number {
-  return Number((Number.isFinite(n) ? n : 0).toFixed(4));
+  return roundN(n, 4);
 }
 
 function logit(p: number): number {
-  const c = clamp(p, 0.01, 0.99);
-  return Math.log(c / (1 - c));
+  return safeLogit(p, 0.01);
 }
 
 function sigmoid(z: number): number {
-  if (z >= 0) {
-    const ez = Math.exp(-z);
-    return 1 / (1 + ez);
-  }
-  const ez = Math.exp(z);
-  return ez / (1 + ez);
+  return safeSigmoid(z);
 }
 
 function ensureUmDb(): DatabaseSync {
@@ -209,19 +213,23 @@ export function computeCalibrationSnapshot(): CalibrationSnapshot {
     return {
       sampleCount: 0,
       brierScore: 0,
+      reliability: 0,
+      resolution: 0,
+      uncertainty: 0,
       ece: 0,
       temperature: round4(temperature),
       accuracy: 0,
+      accuracyCi: { ciLow: 0, ciHigh: 1 },
       bins: bins.map((b) => ({ range: b.range, count: 0, avgConf: 0, avgAcc: 0 })),
     };
   }
 
-  let brierSum = 0;
   let correctSum = 0;
+  const pairs: Array<{ p: number; y: 0 | 1 }> = [];
   for (const r of rows) {
     const p = clamp(r.predicted_p, 0, 1);
-    const y = r.outcome ? 1 : 0;
-    brierSum += (p - y) * (p - y);
+    const y: 0 | 1 = r.outcome ? 1 : 0;
+    pairs.push({ p, y });
     if ((p >= 0.5 ? 1 : 0) === y) correctSum++;
     for (let i = 0; i < 5; i++) {
       if (p >= binEdges[i] && p < binEdges[i + 1]) {
@@ -233,27 +241,25 @@ export function computeCalibrationSnapshot(): CalibrationSnapshot {
     }
   }
 
-  let ece = 0;
-  const formattedBins = bins.map((b) => {
-    const avgConf = b.count > 0 ? b.sumConf / b.count : 0;
-    const avgAcc = b.count > 0 ? b.sumAcc / b.count : 0;
-    if (b.count > 0) {
-      ece += (b.count / n) * Math.abs(avgAcc - avgConf);
-    }
-    return {
-      range: b.range,
-      count: b.count,
-      avgConf: round4(avgConf),
-      avgAcc: round4(avgAcc),
-    };
-  });
+  const murphy = murphyBrierDecomposition(pairs, 5);
+  const wAcc = wilsonScoreInterval(correctSum, n);
+  const formattedBins = bins.map((b) => ({
+    range: b.range,
+    count: b.count,
+    avgConf: round4(b.count > 0 ? b.sumConf / b.count : 0),
+    avgAcc: round4(b.count > 0 ? b.sumAcc / b.count : 0),
+  }));
 
   return {
     sampleCount: n,
-    brierScore: round4(brierSum / n),
-    ece: round4(ece),
+    brierScore: round4(murphy.brierScore),
+    reliability: round4(murphy.reliability),
+    resolution: round4(murphy.resolution),
+    uncertainty: round4(murphy.uncertainty),
+    ece: round4(murphy.ece),
     temperature: round4(temperature),
-    accuracy: round4(correctSum / n),
+    accuracy: wAcc.rate,
+    accuracyCi: { ciLow: wAcc.ciLow, ciHigh: wAcc.ciHigh },
     bins: formattedBins,
   };
 }
@@ -502,4 +508,8 @@ export function runUnifiedBenchmark() {
 export function resetUnifiedSession(sessionId = 'default'): UnifiedMindState {
   resetNextGenSession(sessionId);
   return getUnifiedMindState(sessionId);
+}
+
+export function runUnifiedMathAudit(): MathAuditReport {
+  return runCoreMathAudit();
 }

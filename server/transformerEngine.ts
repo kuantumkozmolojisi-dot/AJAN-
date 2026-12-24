@@ -1733,7 +1733,8 @@ export function applyOptimizerStep(
   clipNorm = 1.0
 ): number {
   const gNorm = computeGradNorm(refs);
-  const clipScale = gNorm > clipNorm ? clipNorm / gNorm : 1.0;
+  const safeNorm = Number.isFinite(gNorm) ? gNorm : 0;
+  const clipScale = safeNorm > clipNorm ? clipNorm / safeNorm : 1.0;
 
   const beta1 = 0.9;
   const beta2 = 0.999;
@@ -1744,7 +1745,12 @@ export function applyOptimizerStep(
   for (const r of refs) {
     const { data, grad, m, v, decay } = r;
     for (let i = 0; i < data.length; i++) {
-      const g = grad[i] * clipScale;
+      const rawG = grad[i];
+      if (!Number.isFinite(rawG)) {
+        grad[i] = 0;
+        continue;
+      }
+      const g = rawG * clipScale;
       if (kind === 'sgd') {
         const effG = decay ? g + weightDecay * data[i] : g;
         data[i] -= lr * effG;
@@ -1766,7 +1772,7 @@ export function applyOptimizerStep(
       grad[i] = 0;
     }
   }
-  return gNorm;
+  return safeNorm;
 }
 
 // --- 6b. Ölçekleme Yardımcıları ---

@@ -3270,8 +3270,131 @@ test('60. Birleşik Zeka Tek Merkez: öğrenme+mantık+kelime bağı tek akışt
   }
 });
 
+test('61. Strengthened math foundation: 10-check invariant audit, GRPO gradient sign, Murphy Brier decomposition, Wilson CI, LoRA trace identity (VERCEL=1)', async () => {
+  const prevBrPath = process.env.BRAIN_DB_PATH;
+  const prevVercel = process.env.VERCEL;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'um-t61-'));
+  const dbPath = path.join(tmpDir, 'brain_t61.db');
+  process.env.BRAIN_DB_PATH = dbPath;
+  process.env.VERCEL = '1';
+  resetBrainDbForTests(dbPath);
+  resetNextGenDbForTests(dbPath);
+  resetAutonomousCenterForTests(dbPath);
+  resetUnifiedMindForTests(dbPath);
 
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
 
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
 
+    // 1. Live 10-check mathematical invariant audit endpoint
+    const auditRes = await fetch(`${baseUrl}/api/unified/math-audit`);
+    assert.equal(auditRes.status, 200);
+    const audit = (await auditRes.json()) as {
+      allPassed: boolean;
+      passedCount: number;
+      totalChecks: number;
+      maxRelativeError: number;
+      vercelCompatible: boolean;
+      checks: Array<{ id: string; passed: boolean; errorValue: number }>;
+    };
+    assert.equal(audit.vercelCompatible, true);
+    assert.equal(audit.totalChecks, 10);
+    assert.equal(
+      audit.allPassed,
+      true,
+      `Math audit failed checks: ${audit.checks.filter((c) => !c.passed).map((c) => `${c.id}(${c.errorValue})`).join(', ')}`
+    );
+    assert.equal(audit.passedCount, 10);
+    assert.ok(audit.checks.some((c) => c.id === 'grpo-grad-sign' && c.passed));
+    assert.ok(audit.checks.some((c) => c.id === 'lora-frobenius-trace' && c.passed));
+    assert.ok(audit.checks.some((c) => c.id === 'murphy-brier' && c.passed));
 
+    // 2. Teach + query + multiple feedback rounds to verify Murphy Brier & Wilson CI
+    const tTeach = await fetch(`${baseUrl}/api/unified/think`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'Solar panels convert sunlight into electricity.', sessionId: 't61' }),
+    });
+    assert.equal(tTeach.status, 200);
 
+    const tQ = await fetch(`${baseUrl}/api/unified/think`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'What do solar panels convert?', sessionId: 't61' }),
+    });
+    assert.equal(tQ.status, 200);
+    const qJson = (await tQ.json()) as { evidence: { turnId: string; calibratedConfidence: number } };
+
+    const verdicts: Array<{ verdict: 'positive' | 'negative'; conf: number }> = [
+      { verdict: 'positive', conf: 0.9 },
+      { verdict: 'positive', conf: 0.8 },
+      { verdict: 'negative', conf: 0.65 },
+      { verdict: 'positive', conf: 0.72 },
+    ];
+    type CalResult = {
+      sampleCount: number;
+      brierScore: number;
+      reliability: number;
+      resolution: number;
+      uncertainty: number;
+      accuracy: number;
+      accuracyCi: { ciLow: number; ciHigh: number };
+    };
+    let lastCal: CalResult | null = null;
+
+    for (const v of verdicts) {
+      const fbRes = await fetch(`${baseUrl}/api/unified/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          turnId: qJson.evidence.turnId,
+          verdict: v.verdict,
+          predictedConfidence: v.conf,
+          sessionId: 't61',
+        }),
+      });
+      assert.equal(fbRes.status, 200);
+      const fbJson = (await fbRes.json()) as { calibration: CalResult };
+      lastCal = fbJson.calibration;
+    }
+
+    assert.ok(lastCal);
+    assert.equal(lastCal.sampleCount, 4);
+    assert.ok(lastCal.reliability >= 0 && lastCal.resolution >= 0 && lastCal.uncertainty >= 0);
+    assert.ok(lastCal.accuracyCi.ciLow >= 0 && lastCal.accuracyCi.ciLow <= lastCal.accuracy);
+    assert.ok(lastCal.accuracy <= lastCal.accuracyCi.ciHigh && lastCal.accuracyCi.ciHigh <= 1);
+    assert.ok(Math.abs(lastCal.accuracy - 0.75) < 1e-3);
+
+    // 3. Verify enriched calibration also surfaces on /api/unified/state
+    const stateRes = await fetch(`${baseUrl}/api/unified/state?sessionId=t61`);
+    assert.equal(stateRes.status, 200);
+    const stateJson = (await stateRes.json()) as {
+      math: {
+        calibration: {
+          sampleCount: number;
+          reliability: number;
+          resolution: number;
+          uncertainty: number;
+          accuracyCi: { ciLow: number; ciHigh: number };
+        };
+      };
+    };
+    assert.equal(stateJson.math.calibration.sampleCount, 4);
+    assert.ok(Number.isFinite(stateJson.math.calibration.reliability));
+    assert.ok(Number.isFinite(stateJson.math.calibration.accuracyCi.ciLow));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
+    else delete process.env.VERCEL;
+    resetUnifiedMindForTests(prevBrPath);
+    resetAutonomousCenterForTests(prevBrPath);
+    resetNextGenDbForTests(prevBrPath);
+    resetBrainDbForTests(prevBrPath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

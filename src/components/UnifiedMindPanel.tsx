@@ -97,9 +97,13 @@ interface UnifiedState {
     calibration: {
       sampleCount: number;
       brierScore: number;
+      reliability?: number;
+      resolution?: number;
+      uncertainty?: number;
       ece: number;
       temperature: number;
       accuracy: number;
+      accuracyCi?: { ciLow: number; ciHigh: number };
     };
     consistencyRatio: number;
     closureGain: number;
@@ -154,6 +158,14 @@ export function UnifiedMindPanel({ onKnowledgeChanged }: { onKnowledgeChanged?: 
   const [bridgeFrom, setBridgeFrom] = useState('');
   const [bridgeTo, setBridgeTo] = useState('');
   const [bridge, setBridge] = useState<WordBridge | null>(null);
+  const [mathAudit, setMathAudit] = useState<{
+    allPassed: boolean;
+    passedCount: number;
+    totalChecks: number;
+    maxRelativeError: number;
+    durationMs: number;
+  } | null>(null);
+  const [auditing, setAuditing] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const loadState = useCallback(async () => {
@@ -359,6 +371,25 @@ export function UnifiedMindPanel({ onKnowledgeChanged }: { onKnowledgeChanged?: 
       setBridge(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Kelime köprüsü hesaplanamadı.');
+    }
+  };
+
+  const handleMathAudit = async () => {
+    setAuditing(true);
+    setError(null);
+    try {
+      const { data } = await fetchJsonSafe<{
+        allPassed: boolean;
+        passedCount: number;
+        totalChecks: number;
+        maxRelativeError: number;
+        durationMs: number;
+      }>('/api/unified/math-audit');
+      setMathAudit(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Matematik doğrulama çalıştırılamadı.');
+    } finally {
+      setAuditing(false);
     }
   };
 
@@ -622,7 +653,17 @@ export function UnifiedMindPanel({ onKnowledgeChanged }: { onKnowledgeChanged?: 
         <aside className="space-y-4 lg:col-span-4">
           {/* Matematiksel Güven & Spektral Sağlık */}
           <section className="space-y-2.5 rounded-xl border border-[#E2E8F0] bg-white p-4">
-            <h3 className="text-[13px] font-semibold text-[#0F172A]">Matematik &amp; Kalibrasyon</h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-[13px] font-semibold text-[#0F172A]">Matematik &amp; Kalibrasyon</h3>
+              <button
+                type="button"
+                disabled={auditing}
+                onClick={() => void handleMathAudit()}
+                className="rounded-md border border-[#CBD5E1] px-2 py-0.5 text-[11px] font-medium text-[#334155] hover:border-[#0F172A] hover:text-[#0F172A] disabled:opacity-45"
+              >
+                {auditing ? 'Denetleniyor…' : 'Doğrula'}
+              </button>
+            </div>
             <div className="grid grid-cols-2 gap-2.5 text-[12px] tabular-nums">
               <div className="rounded-lg border border-[#F1F5F9] bg-[#F8FAFC] p-2.5">
                 <p className="text-[11px] text-[#64748B]">Brier / ECE</p>
@@ -651,6 +692,20 @@ export function UnifiedMindPanel({ onKnowledgeChanged }: { onKnowledgeChanged?: 
                 </p>
               </div>
             </div>
+            {state?.math.calibration.sampleCount ? (
+              <p className="text-[11px] text-[#475569] tabular-nums">
+                Murphy Rel {(state.math.calibration.reliability ?? 0).toFixed(3)} · Res {(state.math.calibration.resolution ?? 0).toFixed(3)} · Wilson %95 [{Math.round((state.math.calibration.accuracyCi?.ciLow ?? 0) * 100)}–{Math.round((state.math.calibration.accuracyCi?.ciHigh ?? 1) * 100)}%]
+              </p>
+            ) : null}
+            {mathAudit && (
+              <p
+                className={`text-[11px] font-medium tabular-nums ${
+                  mathAudit.allPassed ? 'text-[#065F46]' : 'text-[#991B1B]'
+                }`}
+              >
+                İnvaryant testi: {mathAudit.passedCount}/{mathAudit.totalChecks} geçti · maks hata {mathAudit.maxRelativeError.toExponential(1)} · {mathAudit.durationMs.toFixed(1)} ms
+              </p>
+            )}
             <p className="text-[11px] text-[#64748B] tabular-nums">
               SPPMI α=0.75 · Beta({state?.math.betaPriorAlpha ?? 1.5}, {state?.math.betaPriorBeta ?? 1}) · λ₁={(state?.math.leadingEigenvalue ?? 0).toFixed(2)} · LoRA adım: {state?.chat.loraSteps ?? 0}
             </p>
