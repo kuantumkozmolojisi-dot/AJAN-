@@ -493,7 +493,7 @@ export function computeWsdLr(
 
   // En az bir warmup ve iki decay örneği bırak; son örnek minLrFactor'a tam ulaşır.
   const warmupSteps = Math.max(1, Math.min(T - 2, Math.round(T * Math.max(0, Math.min(0.5, warmupRatio)))));
-  const decaySteps = Math.max(2, Math.min(T - warmupSteps, Math.round(T * Math.max(0, Math.min(0.9, decayRatio)))));
+  const decaySteps = Math.max(2, Math.min(T - warmupSteps, Math.ceil(T * Math.max(0, Math.min(0.9, decayRatio)))));
   const stableEnd = T - decaySteps;
 
   if (s < warmupSteps) {
