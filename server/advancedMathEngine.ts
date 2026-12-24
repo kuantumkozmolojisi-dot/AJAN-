@@ -246,13 +246,18 @@ export function adafactorFactoredUpdate(
   if (!Number.isSafeInteger(rows) || rows < 1 || !Number.isSafeInteger(cols) || cols < 1) {
     throw new RangeError('Adafactor matrix dimensions must be positive safe integers.');
   }
-  if (w.length !== rows * cols || g.length !== rows * cols ||
+  if (!Number.isSafeInteger(rows * cols) || w.length !== rows * cols || g.length !== rows * cols ||
       state.rowV.length !== rows || state.colV.length !== cols) {
     throw new RangeError('Adafactor weights, gradients and factored state shapes must match.');
   }
   if (!Number.isFinite(lr) || lr < 0 || !Number.isFinite(beta2) || beta2 < 0 || beta2 >= 1 ||
-      !Number.isFinite(weightDecay) || weightDecay < 0) {
+      !Number.isFinite(weightDecay) || weightDecay < 0 || lr * weightDecay > 1) {
     throw new RangeError('Adafactor hyperparameters must be finite and within valid ranges.');
+  }
+  for (let i = 0; i < g.length; i++) {
+    if (!Number.isFinite(g[i]) || !Number.isFinite(w[i])) {
+      throw new RangeError('Adafactor weights and gradients must be finite.');
+    }
   }
   const decayFactor = 1 - lr * weightDecay;
 
@@ -260,10 +265,7 @@ export function adafactorFactoredUpdate(
   // doğrudan ortogonal kutupsal faktör U V^T doğrultusunda RMS-normalize adım atar.
   if (useMuon && rows >= 8 && cols >= 8 && Math.min(rows, cols) <= 512) {
     let gradSq = 0;
-    for (let i = 0; i < g.length; i++) {
-      if (!Number.isFinite(g[i])) throw new RangeError('Muon gradients must be finite.');
-      gradSq += g[i] * g[i];
-    }
+    for (let i = 0; i < g.length; i++) gradSq += g[i] * g[i];
     if (gradSq <= 1e-24) {
       for (let i = 0; i < w.length; i++) w[i] *= decayFactor;
       return { rmsUpdate: 0, orthoError: null };
