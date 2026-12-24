@@ -163,6 +163,8 @@ Düzeltme:
 - Adaylar sıcaklık 1 olan, PAD/BOS ve ilk iki adımda EOS maskeli politika dağılımından örneklenir.
 - Aynı maskeli dağılımın seçilen token olasılığı (p_{old}) olarak saklanır.
 - Güncelleme başlangıcında `p_cur / p_old ≈ 1` olması `maxInitialRatioError` ile ölçülür.
+- PPO oranı `r = p_cur / p_old); güncelleme öncesinde `r ≈ 1` olmalıdır.
+- Kırpılmış amaç: `L_policy = -min(r×A, clip(r, 1−ε, 1+ε)×A)`.
 - KL cezası tam kategorik ileri KL kullanır: `KL(π || π_ref) = Σ_v π_v log(π_v / π_ref,v)`.
 - Logit türevi `π_v × (log(π_v / π_ref,v) − KL)` biçimindedir.
 - KL ölçümü optimizer adımından sonra yeniden hesaplanır; ödül metriğine keyfi bir olasılık çarpanı uygulanmaz.
