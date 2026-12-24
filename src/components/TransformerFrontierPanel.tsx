@@ -128,6 +128,8 @@ interface ClusterPlanResponse {
   honestLocalNote: string;
   clusterSpec: {
     numGpus: number;
+    activeGpuCount: number;
+    unusedGpuCount: number;
     dpSize: number;
     tpSize: number;
     ppSize: number;
@@ -136,6 +138,10 @@ interface ClusterPlanResponse {
   };
   analytics: {
     memoryPerGpuGb: number;
+    weightMemoryGbPerGpu: number;
+    gradientMemoryGbPerGpu: number;
+    optimizerAndMasterMemoryGbPerGpu: number;
+    activationReserveGbPerGpu: number;
     fitsInVram: boolean;
     pipelineBubbleFraction: number;
     estimatedH100DaysForTargetTokens: number;
@@ -875,9 +881,16 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
               <div className="rounded border border-[#FDE68A] bg-[#FFFBEB] px-2.5 py-1.5 text-[11px] text-[#92400E]">
                 {clusterPlan.honestLocalNote}
               </div>
-              <div className="grid grid-cols-3 gap-2 rounded-md border border-[#E2E5EA] bg-[#FAFBFD] p-2.5 font-mono text-[11px] tabular-nums">
+              <div className="grid grid-cols-2 gap-2 rounded-md border border-[#E2E5EA] bg-[#FAFBFD] p-2.5 font-mono text-[11px] tabular-nums sm:grid-cols-4">
                 <div>
                   GPU Bellek: <b className={clusterPlan.analytics.fitsInVram ? 'text-[#15803D]' : 'text-[#991B1B]'}>{clusterPlan.analytics.memoryPerGpuGb} GB</b>
+                  <div className="mt-1 text-[10px] text-[#64748B]">
+                    W {clusterPlan.analytics.weightMemoryGbPerGpu} · G {clusterPlan.analytics.gradientMemoryGbPerGpu} · Opt {clusterPlan.analytics.optimizerAndMasterMemoryGbPerGpu} · Aktivasyon rezervi {clusterPlan.analytics.activationReserveGbPerGpu} GB
+                  </div>
+                </div>
+                <div>
+                  GPU Kullanımı: <b>{clusterPlan.clusterSpec.activeGpuCount}/{clusterPlan.clusterSpec.numGpus}</b>
+                  <div className="mt-1 text-[10px] text-[#64748B]">DP {clusterPlan.clusterSpec.dpSize} · TP {clusterPlan.clusterSpec.tpSize} · PP {clusterPlan.clusterSpec.ppSize}</div>
                 </div>
                 <div>
                   H100 Gün: <b>{clusterPlan.analytics.estimatedH100DaysForTargetTokens} gün</b>
