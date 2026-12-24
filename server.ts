@@ -9,6 +9,7 @@ import {
   BrainAskOpenSchema,
   BrainEvolveRequestSchema,
   BrainFeedbackRequestSchema,
+  BrainLearnTextSchema,
   BrainQueryRequestSchema,
   BrainSnapshotImportSchema,
   BrainTeachOpenSchema,
@@ -79,10 +80,13 @@ import {
 import {
   askOpenBrain,
   deleteBrainEpisode,
+  deleteKnowledgeFact,
   deleteOpenConcept,
   exportBrainSnapshot,
   getBrainStatus,
   importBrainSnapshot,
+  learnFromParagraph,
+  listKnowledgeFacts,
   listOpenConcepts,
   predictIntentWithBrain,
   queryBrainKnowledge,
@@ -413,7 +417,47 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
         return;
       }
       const deleted = deleteOpenConcept(id);
-      res.json({ deleted, concepts: listOpenConcepts() });
+      res.json({ deleted, concepts: listOpenConcepts(), facts: listKnowledgeFacts() });
+    }
+  );
+
+  app.get(
+    '/api/brain/facts',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (_req: Request, res: Response) => {
+      res.json({ facts: listKnowledgeFacts() });
+    }
+  );
+
+  app.post(
+    '/api/brain/learn-text',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = BrainLearnTextSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz metin öğretme isteği.' });
+        return;
+      }
+      try {
+        const result = learnFromParagraph(parsed.data);
+        res.json({ ...result, status: getBrainStatus() });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Metin öğrenilemedi.' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/brain/facts/:id',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const id = String(req.params.id || '').trim();
+      if (!id || id.length > 80) {
+        res.status(400).json({ error: 'Geçersiz bilgi bağı kimliği.' });
+        return;
+      }
+      const deleted = deleteKnowledgeFact(id);
+      res.json({ deleted, facts: listKnowledgeFacts() });
     }
   );
 

@@ -743,12 +743,19 @@ export const BrainTeachOpenSchema = z.object({
   answer: z.string().min(1, 'Kavram yanıtı boş olamaz.').max(1200),
   category: z.string().max(60).optional(),
   steps: z.number().int().min(2).max(24).optional().default(8),
-  syncTransformer: z.boolean().optional().default(true),
+  syncTransformer: z.boolean().optional().default(false),
+});
+
+export const BrainLearnTextSchema = z.object({
+  text: z.string().min(3, 'Öğretilecek metin en az 3 karakter olmalıdır.').max(4000),
+  category: z.string().max(60).optional(),
+  steps: z.number().int().min(2).max(16).optional().default(6),
+  syncTransformer: z.boolean().optional().default(false),
 });
 
 export const BrainAskOpenSchema = z.object({
   query: z.string().min(1, 'Soru veya kavram boş olamaz.').max(400),
-  includeGpt: z.boolean().optional().default(true),
+  includeGpt: z.boolean().optional().default(false),
 });
 
 export type BuildStreamEvent =

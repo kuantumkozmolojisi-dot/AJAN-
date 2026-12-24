@@ -21,6 +21,8 @@ import {
   deleteOpenConcept,
   getBrainStatus,
   learnFixPattern,
+  learnFromParagraph,
+  listKnowledgeFacts,
   listOpenConcepts,
   predictIntentWithBrain,
   recordUserFeedback,
@@ -2712,6 +2714,102 @@ test('55. Vercel serverless uyumluluğu: api/index.ts işleyicisi, JSON 404 koru
     if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
     else delete process.env.VERCEL;
     resetTransformerDbForTests(prevTrPath);
+    resetBrainDbForTests(prevBrPath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('56. Gerçek anlamsal öğrenme: serbest paragraftan üçlü çıkarımı, çok adımlı çıkarım zinciri, karşılaştırma, tersine arama, hız ve HTTP uç noktaları doğrulanır', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'semantic-graph-'));
+  const brDbPath = path.join(tmpDir, 'brain_graph.db');
+  const prevBrPath = process.env.BRAIN_DB_PATH;
+  const prevVercel = process.env.VERCEL;
+  resetBrainDbForTests(brDbPath);
+  process.env.VERCEL = '1';
+
+  try {
+    // 1. Soru-cevap yazmadan serbest Türkçe paragraftan öğrenme
+    const paragraph =
+      'Elma kırmızı ve tatlı bir meyvedir. Armut yeşil ve tatlı bir meyvedir. Meyveler vitamin içerir. Vitamin bağışıklığı güçlendirir.';
+    const learnRes = learnFromParagraph({ text: paragraph, category: 'besin' });
+    assert.ok(learnRes.factsLearned.length >= 6, `En az 6 bilgi bağı çıkarılmalı, bulunan: ${learnRes.factsLearned.length}`);
+    assert.ok(learnRes.inferredFacts.length >= 2, `Dolaylı çıkarım üretilmeli, bulunan: ${learnRes.inferredFacts.length}`);
+    assert.ok(learnRes.durationMs < 2000, `Paragraf öğrenme hızlı olmalı: ${learnRes.durationMs} ms`);
+
+    // 2. Çok adımlı geçişli çıkarım: elma -> meyve -> vitamin -> bağışıklığı güçlendirir
+    const tAsk0 = performance.now();
+    const multiHop = askOpenBrain({ query: 'elma bağışıklığı güçlendirir mi?' });
+    const askMs = performance.now() - tAsk0;
+    assert.equal(multiHop.known, true);
+    assert.equal(multiHop.reasoningMode, 'inferred');
+    assert.ok(multiHop.answer.toLocaleLowerCase('tr-TR').includes('evet'), `Evet yanıtı bekleniyor: ${multiHop.answer}`);
+    assert.ok(multiHop.reasoningChain.length >= 2, `Akıl yürütme zinciri dönmeli: ${JSON.stringify(multiHop.reasoningChain)}`);
+    assert.ok(askMs < 250, `Hızlı varsayılan yanıt <250ms olmalı: ${askMs.toFixed(1)} ms`);
+
+    // 3. Karşılaştırma sorgusu
+    const cmp = askOpenBrain({ query: 'elma ve armut ortak özelliği nedir?' });
+    assert.equal(cmp.known, true);
+    assert.equal(cmp.reasoningMode, 'composed');
+    assert.ok(cmp.answer.toLocaleLowerCase('tr-TR').includes('meyve'));
+    assert.ok(cmp.answer.toLocaleLowerCase('tr-TR').includes('tatlı'));
+
+    // 4. Tersine arama
+    const rev = askOpenBrain({ query: 'kırmızı meyve hangisi?' });
+    assert.equal(rev.known, true);
+    assert.ok(rev.answer.toLocaleLowerCase('tr-TR').includes('elma'));
+    assert.equal(rev.answer.toLocaleLowerCase('tr-TR').includes('armut'), false);
+
+    // 5. Çelişki kontrolü
+    const contra = askOpenBrain({ query: 'elma mavi mi?' });
+    assert.equal(contra.known, true);
+    assert.ok(contra.answer.toLocaleLowerCase('tr-TR').includes('hayır'));
+    assert.ok(contra.answer.toLocaleLowerCase('tr-TR').includes('kırmızı'));
+
+    // 6. Bilinmeyen konu için dürüst open-set reddi
+    const unk = askOpenBrain({ query: 'mars kolonisi roket motoru?' });
+    assert.equal(unk.known, false);
+    assert.equal(unk.source, 'unknown');
+
+    // 7. HTTP uç noktaları (Vercel uyumlu hızlı JSON)
+    const app = createApp();
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== 'string');
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+      const resLearn = await fetch(`${baseUrl}/api/brain/learn-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'Muz sarı ve tatlı bir meyvedir.' }),
+      });
+      assert.equal(resLearn.status, 200);
+      const learnJson = (await resLearn.json()) as { factsLearned: unknown[]; totalFacts: number };
+      assert.ok(learnJson.factsLearned.length >= 2);
+      assert.ok(listKnowledgeFacts().length >= 8);
+
+      const resFacts = await fetch(`${baseUrl}/api/brain/facts`);
+      assert.equal(resFacts.status, 200);
+      const factsJson = (await resFacts.json()) as { facts: unknown[] };
+      assert.ok(factsJson.facts.length >= 8);
+
+      const resAsk = await fetch(`${baseUrl}/api/brain/ask-open`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: 'muz ne içerir?' }),
+      });
+      assert.equal(resAsk.status, 200);
+      const askJson = (await resAsk.json()) as { known: boolean; reasoningMode: string; answer: string };
+      assert.equal(askJson.known, true);
+      assert.equal(askJson.reasoningMode, 'inferred');
+      assert.ok(askJson.answer.toLocaleLowerCase('tr-TR').includes('vitamin'));
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
+    else delete process.env.VERCEL;
     resetBrainDbForTests(prevBrPath);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

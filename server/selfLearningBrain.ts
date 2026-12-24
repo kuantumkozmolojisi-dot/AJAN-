@@ -504,6 +504,15 @@ let brainDb: DatabaseSync | null = null;
 let brainDbPath: string | null = null;
 let cachedState: NeuralState | null = null;
 let cachedEpisodes: StoredEpisode[] | null = null;
+let cachedSemanticMlp: SemanticMlpState | null = null;
+let cachedConceptEntries: CachedConceptEntry[] | null = null;
+let cachedFacts: KnowledgeFactRecord[] | null = null;
+
+function invalidateOpenLearningCaches(): void {
+  cachedSemanticMlp = null;
+  cachedConceptEntries = null;
+  cachedFacts = null;
+}
 
 function resolveBrainDbPath(): string {
   return resolveWritableDataPath('BRAIN_DB_PATH', 'self_brain.db');
@@ -541,6 +550,7 @@ function ensureBrainDb(): DatabaseSync {
     brainDb = null;
     cachedState = null;
     cachedEpisodes = null;
+    invalidateOpenLearningCaches();
   }
 
   if (target !== ':memory:') {
@@ -654,6 +664,23 @@ function ensureBrainDb(): DatabaseSync {
       train_steps INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS brain_facts (
+      id TEXT PRIMARY KEY,
+      subject TEXT NOT NULL,
+      subject_norm TEXT NOT NULL,
+      relation TEXT NOT NULL,
+      object TEXT NOT NULL,
+      object_norm TEXT NOT NULL,
+      confidence REAL NOT NULL DEFAULT 0.92,
+      evidence_text TEXT NOT NULL,
+      source_concept_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_facts_subj ON brain_facts(subject_norm);
+    CREATE INDEX IF NOT EXISTS idx_facts_rel ON brain_facts(relation);
+    CREATE INDEX IF NOT EXISTS idx_facts_obj ON brain_facts(object_norm);
   `);
 
   brainDb = db;
@@ -674,6 +701,7 @@ export function resetBrainDbForTests(customPath?: string): void {
   brainDbPath = null;
   cachedState = null;
   cachedEpisodes = null;
+  invalidateOpenLearningCaches();
   if (customPath !== undefined) {
     process.env.BRAIN_DB_PATH = customPath;
   }
@@ -1086,93 +1114,106 @@ function ensureBootstrapped(db: DatabaseSync): void {
   const now = new Date().toISOString();
   const state = loadNeuralState(db);
 
-  // Temel onarım kurallarını yükle
-  for (const rule of SEED_FIX_RULES) {
-    const id = `fix-${fnv1aHash(`${rule.language}|${rule.ruleId}|${rule.beforePattern}`).toString(16)}`;
-    db.prepare(`
-      INSERT OR IGNORE INTO brain_fix_rules (
-        id, language, rule_id, before_pattern, after_pattern, description, success_count, fail_count, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 2, 0, ?)
-    `).run(id, rule.language, rule.ruleId, rule.beforePattern, rule.afterPattern, rule.description, now);
-  }
-
-  // Temel müfredatı epizodik hafızaya yaz ve sinir ağını sıfırdan eğit
-  const seedEpisodes: StoredEpisode[] = [];
-  for (let i = 0; i < SEED_CURRICULUM.length; i++) {
-    const item = SEED_CURRICULUM[i];
-    const id = `seed-${String(i + 1).padStart(3, '0')}`;
-    const tokens = tokenizeAndStem(item.prompt);
-    const vec = hashFeatureVector(item.prompt);
-    const ep: StoredEpisode = {
-      id,
-      prompt: item.prompt,
-      title: item.title,
-      archetype: item.archetype,
-      language: item.language,
-      code: '',
-      features: item.features,
-      tokens,
-      vec,
-      a1Findings: 0,
-      verdict: 'verified_clean',
-      userRating: 1,
-      reuseCount: 0,
-      source: 'seed',
-      generation: 1,
-      createdAt: now,
-      updatedAt: now,
-    };
-    upsertEpisodeDb(db, ep);
-    seedEpisodes.push(ep);
-    const cIdx = ensureClassIndex(state, classKey(ep.language, ep.archetype));
-    state.classSamples[cIdx] = (state.classSamples[cIdx] ?? 0) + 1;
-  }
-
-  // İlk 12 epoch sıfırdan gerçek SGD eğitimi
-  const before = evaluateDataset(state, seedEpisodes);
-  let trained = 0;
-  for (let epoch = 0; epoch < 12; epoch++) {
-    const lr = 0.55 * (1 - epoch / 18);
-    for (const ep of seedEpisodes) {
-      trainOneStep(state, ep.vec, classKey(ep.language, ep.archetype), lr, 1.0);
-      trained++;
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    // Temel onarım kurallarını yükle
+    for (const rule of SEED_FIX_RULES) {
+      const id = `fix-${fnv1aHash(`${rule.language}|${rule.ruleId}|${rule.beforePattern}`).toString(16)}`;
+      db.prepare(`
+        INSERT OR IGNORE INTO brain_fix_rules (
+          id, language, rule_id, before_pattern, after_pattern, description, success_count, fail_count, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 2, 0, ?)
+      `).run(id, rule.language, rule.ruleId, rule.beforePattern, rule.afterPattern, rule.description, now);
     }
+
+    // Temel müfredatı epizodik hafızaya yaz ve sinir ağını sıfırdan eğit
+    const seedEpisodes: StoredEpisode[] = [];
+    for (let i = 0; i < SEED_CURRICULUM.length; i++) {
+      const item = SEED_CURRICULUM[i];
+      const id = `seed-${String(i + 1).padStart(3, '0')}`;
+      const tokens = tokenizeAndStem(item.prompt);
+      const vec = hashFeatureVector(item.prompt);
+      const ep: StoredEpisode = {
+        id,
+        prompt: item.prompt,
+        title: item.title,
+        archetype: item.archetype,
+        language: item.language,
+        code: '',
+        features: item.features,
+        tokens,
+        vec,
+        a1Findings: 0,
+        verdict: 'verified_clean',
+        userRating: 1,
+        reuseCount: 0,
+        source: 'seed',
+        generation: 1,
+        createdAt: now,
+        updatedAt: now,
+      };
+      upsertEpisodeDb(db, ep);
+      seedEpisodes.push(ep);
+      const cIdx = ensureClassIndex(state, classKey(ep.language, ep.archetype));
+      state.classSamples[cIdx] = (state.classSamples[cIdx] ?? 0) + 1;
+    }
+
+    // İlk 12 epoch sıfırdan gerçek SGD eğitimi
+    const before = evaluateDataset(state, seedEpisodes);
+    let trained = 0;
+    for (let epoch = 0; epoch < 12; epoch++) {
+      const lr = 0.55 * (1 - epoch / 18);
+      for (const ep of seedEpisodes) {
+        trainOneStep(state, ep.vec, classKey(ep.language, ep.archetype), lr, 1.0);
+        trained++;
+      }
+    }
+    const after = evaluateDataset(state, seedEpisodes);
+
+    state.totalSamplesTrained = trained;
+    state.trainLoss = after.trainLoss;
+    state.valLoss = after.valLoss;
+    state.valAccuracy = after.valAccuracy;
+    state.generation = 1;
+    state.lastEvolvedAt = now;
+    saveNeuralState(db, state);
+
+    db.prepare(`
+      INSERT INTO brain_evolution_runs (
+        generation, created_at, epochs, samples_trained, mutations_tested,
+        train_loss_before, train_loss_after, val_accuracy_before, val_accuracy_after,
+        a1_clean_count, a1_total_count, promoted, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      1,
+      now,
+      12,
+      trained,
+      0,
+      before.trainLoss,
+      after.trainLoss,
+      before.valAccuracy,
+      after.valAccuracy,
+      seedEpisodes.length,
+      seedEpisodes.length,
+      1,
+      'Sıfırdan çekirdek eğitim tamamlandı (API’siz Softmax Sinir Ağı + Epizodik Hafıza).'
+    );
+
+    setMeta(db, 'bootstrapped_v1', 'true');
+    db.exec('COMMIT;');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK;');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
   }
-  const after = evaluateDataset(state, seedEpisodes);
 
-  state.totalSamplesTrained = trained;
-  state.trainLoss = after.trainLoss;
-  state.valLoss = after.valLoss;
-  state.valAccuracy = after.valAccuracy;
-  state.generation = 1;
-  state.lastEvolvedAt = now;
-  saveNeuralState(db, state);
-
-  db.prepare(`
-    INSERT INTO brain_evolution_runs (
-      generation, created_at, epochs, samples_trained, mutations_tested,
-      train_loss_before, train_loss_after, val_accuracy_before, val_accuracy_after,
-      a1_clean_count, a1_total_count, promoted, notes
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    1,
-    now,
-    12,
-    trained,
-    0,
-    before.trainLoss,
-    after.trainLoss,
-    before.valAccuracy,
-    after.valAccuracy,
-    seedEpisodes.length,
-    seedEpisodes.length,
-    1,
-    'Sıfırdan çekirdek eğitim tamamlandı (API’siz Softmax Sinir Ağı + Epizodik Hafıza).'
-  );
-
-  setMeta(db, 'bootstrapped_v1', 'true');
   cachedState = state;
   cachedEpisodes = null;
+  invalidateOpenLearningCaches();
 }
 
 // --- 4. Geri Getirme, Tahmin ve Hafıza İşlevleri ---
@@ -2151,14 +2192,55 @@ export function resetBrainToScratch(): BrainStatusSnapshot {
     DELETE FROM brain_preferences;
     DELETE FROM brain_evolution_runs;
     DELETE FROM brain_concepts;
+    DELETE FROM brain_concept_embeddings;
+    DELETE FROM brain_semantic_mlp;
+    DELETE FROM brain_facts;
   `);
   cachedState = null;
   cachedEpisodes = null;
+  invalidateOpenLearningCaches();
   ensureBootstrapped(db);
   return getBrainStatus();
 }
 
-// --- 6. Açık Uçlu Kavram Öğrenici (Contrastive Online Prototype SGD + Open-Set Kapısı) ---
+// --- 6. Açık Uçlu Kavram Öğrenici + Bilgi Çizgesi + Çok Adımlı Çıkarım ---
+
+export type KnowledgeRelation =
+  | 'IS_A'
+  | 'HAS_PROPERTY'
+  | 'CONTAINS'
+  | 'CAUSES'
+  | 'HAS_PART'
+  | 'USED_FOR'
+  | 'LOCATED_IN'
+  | 'DEPENDS_ON'
+  | 'GENERAL';
+
+export interface KnowledgeFactRecord {
+  id: string;
+  subject: string;
+  subjectNorm: string;
+  relation: KnowledgeRelation;
+  object: string;
+  objectNorm: string;
+  confidence: number;
+  evidenceText: string;
+  sourceConceptId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InferredFact {
+  subject: string;
+  subjectNorm: string;
+  relation: KnowledgeRelation;
+  object: string;
+  objectNorm: string;
+  hops: number;
+  confidence: number;
+  chain: string[];
+  sourceFactIds: string[];
+}
 
 export interface OpenConceptRecord {
   id: string;
@@ -2169,6 +2251,20 @@ export interface OpenConceptRecord {
   lastLoss: number;
   createdAt: string;
   updatedAt: string;
+}
+
+interface CachedConceptEntry {
+  id: string;
+  inputText: string;
+  answerText: string;
+  category: string;
+  trainedCount: number;
+  lastLoss: number;
+  createdAt: string;
+  updatedAt: string;
+  xVec: SparseVector;
+  protoDense: Float64Array;
+  embed: Float64Array | null;
 }
 
 interface StoredConceptRow {
@@ -2308,22 +2404,28 @@ function initSemanticMlp(): SemanticMlpState {
 }
 
 function loadSemanticMlp(db: DatabaseSync): SemanticMlpState {
+  if (cachedSemanticMlp) return cachedSemanticMlp;
   const row = db
     .prepare('SELECT w1, w2, train_steps FROM brain_semantic_mlp WHERE id = ?')
     .get('default') as { w1: Uint8Array; w2: Uint8Array; train_steps: number } | undefined;
-  if (!row) return initSemanticMlp();
+  if (!row) {
+    cachedSemanticMlp = initSemanticMlp();
+    return cachedSemanticMlp;
+  }
   const expected1 = SEMANTIC_HIDDEN_DIM * FEATURE_DIM;
   const expected2 = SEMANTIC_EMBED_DIM * SEMANTIC_HIDDEN_DIM;
   const f1 = new Float32Array(row.w1.buffer, row.w1.byteOffset, row.w1.byteLength / 4);
   const f2 = new Float32Array(row.w2.buffer, row.w2.byteOffset, row.w2.byteLength / 4);
   if (f1.length === expected1 && f2.length === expected2) {
-    return {
+    cachedSemanticMlp = {
       w1: Float64Array.from(f1),
       w2: Float64Array.from(f2),
       trainSteps: row.train_steps ?? 0,
     };
+    return cachedSemanticMlp;
   }
-  return initSemanticMlp();
+  cachedSemanticMlp = initSemanticMlp();
+  return cachedSemanticMlp;
 }
 
 function saveSemanticMlp(db: DatabaseSync, mlp: SemanticMlpState): void {
@@ -2340,6 +2442,49 @@ function saveSemanticMlp(db: DatabaseSync, mlp: SemanticMlpState): void {
        train_steps = excluded.train_steps,
        updated_at = excluded.updated_at`
   ).run('default', b1, b2, mlp.trainSteps, new Date().toISOString());
+  cachedSemanticMlp = mlp;
+}
+
+function loadConceptEntries(db: DatabaseSync): CachedConceptEntry[] {
+  if (cachedConceptEntries) return cachedConceptEntries;
+  const rows = db
+    .prepare(
+      `SELECT c.*, e.embed_json
+       FROM brain_concepts c
+       LEFT JOIN brain_concept_embeddings e ON e.concept_id = c.id
+       ORDER BY c.updated_at DESC`
+    )
+    .all() as unknown as Array<StoredConceptRow & { embed_json: string | null }>;
+
+  cachedConceptEntries = rows.map((r) => ({
+    id: r.id,
+    inputText: r.input_text,
+    answerText: r.answer_text,
+    category: r.category,
+    trainedCount: r.trained_count,
+    lastLoss: r.last_loss,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+    xVec: JSON.parse(r.vec_json) as SparseVector,
+    protoDense: sparseToDense64(JSON.parse(r.proto_weights_json) as SparseVector),
+    embed: r.embed_json ? Float64Array.from(JSON.parse(r.embed_json) as number[]) : null,
+  }));
+  return cachedConceptEntries;
+}
+
+function loadFacts(db: DatabaseSync): KnowledgeFactRecord[] {
+  if (cachedFacts) return cachedFacts;
+  const rows = db
+    .prepare(
+      `SELECT id, subject, subject_norm AS subjectNorm, relation, object, object_norm AS objectNorm,
+              confidence, evidence_text AS evidenceText, source_concept_id AS sourceConceptId,
+              created_at AS createdAt, updated_at AS updatedAt
+       FROM brain_facts
+       ORDER BY updated_at DESC`
+    )
+    .all() as unknown as KnowledgeFactRecord[];
+  cachedFacts = rows;
+  return cachedFacts;
 }
 
 interface SemanticForwardCache {
@@ -2524,25 +2669,1170 @@ function buildConceptParaphraseProbe(input: string, category: string): string {
   return catTok ? `${catTok} icinde ${core[0]} aciklamasi` : `${core[0]} ozet aciklamasi`;
 }
 
+// --- 7c. Türkçe / İngilizce Bilgi Üçlüsü Çıkarımı ve Çok Adımlı Çıkarım Motoru ---
+
+const RELATION_LABELS_TR: Record<KnowledgeRelation, string> = {
+  IS_A: 'tür',
+  HAS_PROPERTY: 'özellik',
+  CONTAINS: 'içerir',
+  CAUSES: 'etki',
+  HAS_PART: 'parça',
+  USED_FOR: 'amaç',
+  LOCATED_IN: 'konum',
+  DEPENDS_ON: 'bağımlılık',
+  GENERAL: 'bilgi',
+};
+
+const COLOR_WORDS = new Set([
+  'kirmizi',
+  'yesil',
+  'mavi',
+  'sari',
+  'mor',
+  'turuncu',
+  'pembe',
+  'beyaz',
+  'siyah',
+  'gri',
+  'kahverengi',
+  'lacivert',
+  'bordo',
+  'red',
+  'green',
+  'blue',
+  'yellow',
+  'purple',
+  'orange',
+  'pink',
+  'white',
+  'black',
+]);
+
+const KNOWN_ADJECTIVE_HINTS = new Set([
+  ...COLOR_WORDS,
+  'tatli',
+  'eksi',
+  'aci',
+  'tuzlu',
+  'sulu',
+  'sert',
+  'yumusak',
+  'buyuk',
+  'kucuk',
+  'uzun',
+  'kisa',
+  'hizli',
+  'yavas',
+  'sicak',
+  'soguk',
+  'canli',
+  'dogal',
+  'saglikli',
+  'faydali',
+  'zararli',
+  'guclu',
+  'zayif',
+  'hafif',
+  'agir',
+  'parlak',
+  'mat',
+  'yuvarlak',
+  'taze',
+  'kuru',
+  'yuksek',
+  'alcak',
+  'akilli',
+  'basit',
+  'karmasik',
+  'sevimli',
+  'evcil',
+  'vahsi',
+  'sweet',
+  'sour',
+  'bitter',
+  'fresh',
+  'healthy',
+  'fast',
+  'slow',
+  'big',
+  'small',
+  'hot',
+  'cold',
+]);
+
+const TR_STOP_QUERY = new Set([
+  'ne',
+  'nedir',
+  'neler',
+  'nelerdir',
+  'nasil',
+  'neden',
+  'kimdir',
+  'kimler',
+  'hangi',
+  'hangisi',
+  'hangileri',
+  'mi',
+  'mu',
+  'var',
+  'yok',
+  'bir',
+  've',
+  'ile',
+  'bu',
+  'su',
+  'o',
+  'icin',
+  'gibi',
+  'kadar',
+  'olan',
+  'ozellik',
+  'ozelligi',
+  'ozellikleri',
+  'ortak',
+  'fark',
+  'farki',
+  'benzer',
+  'arasindaki',
+  'ikisi',
+  'hakkinda',
+  'soyle',
+  'anlat',
+  'acikla',
+  'demek',
+  'what',
+  'is',
+  'are',
+  'does',
+  'do',
+  'can',
+  'which',
+  'the',
+  'a',
+  'an',
+  'common',
+  'between',
+  'and',
+]);
+
+function foldTrClean(s: string): string {
+  return s
+    .trim()
+    .toLocaleLowerCase('tr-TR')
+    .replace(/[çğıöşü]/g, (c) => TR_CHAR_MAP[c] ?? c)
+    .replace(/[’'`"“”]/g, '')
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeTrWord(raw: string): string {
+  let w = foldTrClean(raw);
+  if (!w || w.length <= 3) return w;
+
+  // Ekleri sırayla temizle (kopula -> iyelik/çoğul -> hâl eki -> yumuşama düzeltmesi)
+  const copulas = ['dir', 'tir'];
+  for (const c of copulas) {
+    if (w.length > 5 && w.endsWith(c)) {
+      w = w.slice(0, -c.length);
+      break;
+    }
+  }
+  const plurals = ['lari', 'leri', 'lar', 'ler'];
+  for (const p of plurals) {
+    if (w.length - p.length >= 3 && w.endsWith(p)) {
+      w = w.slice(0, -p.length);
+      break;
+    }
+  }
+  // Belirtme/yönelme/bulunma/ayrılma/ilgi
+  const cases = ['indan', 'inden', 'undan', 'unden', 'inin', 'unun', 'dan', 'den', 'tan', 'ten', 'nin', 'nun', 'yla', 'yle', 'da', 'de', 'ta', 'te', 'ya', 'ye', 'yi', 'yu', 'ni', 'nu'];
+  for (const cs of cases) {
+    if (w.length - cs.length >= 3 && w.endsWith(cs)) {
+      w = w.slice(0, -cs.length);
+      break;
+    }
+  }
+  // Tek ünlü belirtme eki (-i/-u) sadece uzun gövdelerde (ör. vitamini -> vitamin, bagisikligi -> bagisiklik)
+  if (w.length >= 5 && (w.endsWith('i') || w.endsWith('u'))) {
+    const stem = w.slice(0, -1);
+    const keepVowelEnd = new Set(['kirmiz', 'yesil', 'tatl', 'ekş', 'eks', 'sar', 'mav', 'meyv', 'sebz', 'ked', 'bilg', 'enerj', 'teknoloj', 'kavram', 'kalit', 'kapasit', 'yontem']);
+    if (!keepVowelEnd.has(stem) && stem.endsWith('g')) {
+      w = `${stem.slice(0, -1)}k`; // bagisiklig -> bagisiklik, reng -> renk
+    } else if (stem.length >= 6 && !stem.endsWith('l') && !stem.endsWith('t') && !stem.endsWith('m') && !stem.endsWith('s') && !stem.endsWith('d') && !stem.endsWith('z') && !stem.endsWith('v')) {
+      w = stem;
+    } else if (stem === 'vitamin' || stem === 'protein' || stem === 'mineral' || stem === 'oksijen' || stem === 'hidrojen' || stem === 'karbon' || stem === 'elektron' || stem === 'proton' || stem === 'notron' || stem === 'enerji' || stem === 'besin') {
+      w = stem;
+    }
+  }
+  // Ünlü düşmüş/yumuşamış kısa sonlar
+  if (w.endsWith('igi') || w.endsWith('ugu')) w = `${w.slice(0, -2)}k`;
+  if (w === 'bagisiklig') w = 'bagisiklik';
+  if (w === 'reng') w = 'renk';
+  if (w === 'agac') w = 'agac';
+  if (w === 'icerir' || w === 'iceriyor' || w === 'iceren' || w === 'icerme') w = 'icer';
+  if (w === 'guclendirir' || w === 'guclendiriyor' || w === 'guclendiren' || w === 'guclendirme') w = 'guclendir';
+  if (w === 'artirir' || w === 'artiriyor' || w === 'artiran' || w === 'artirma') w = 'artir';
+  if (w === 'destekler' || w === 'destekliyor' || w === 'destekleyen') w = 'destekle';
+  if (w === 'saglar' || w === 'sagliyor' || w === 'saglayan') w = 'sagla';
+  if (w === 'korur' || w === 'koruyor' || w === 'koruyan') w = 'koru';
+  if (w === 'azaltir' || w === 'azaltiyor' || w === 'azaltan') w = 'azalt';
+  if (w === 'engeller' || w === 'engelliyor' || w === 'engelleyen') w = 'engelle';
+  if (w === 'iyilestirir' || w === 'iyilestiriyor' || w === 'iyilestiren') w = 'iyilestir';
+  if (w === 'gelistirir' || w === 'gelistiriyor' || w === 'gelistiren') w = 'gelistir';
+  if (w === 'urettirir' || w === 'uretir' || w === 'uretiyor' || w === 'ureten') w = 'uret';
+  if (w === 'hizlandirir' || w === 'hizlandiriyor' || w === 'hizlandiran') w = 'hizlandir';
+  if (w === 'yavaslatir' || w === 'yavaslatiyor' || w === 'yavaslatan') w = 'yavaslat';
+  if (w === 'dusurur' || w === 'dusuruyor' || w === 'dusuren') w = 'dusur';
+  if (w === 'besler' || w === 'besliyor' || w === 'besleyen') w = 'besle';
+  if (w === 'bulunur' || w === 'bulunuyor') w = 'bulun';
+  if (w === 'yasar' || w === 'yasiyor') w = 'yasa';
+  if (w === 'kullanilir' || w === 'kullaniliyor') w = 'kullanil';
+  if (w === 'contains' || w === 'contain') w = 'icer';
+  if (w === 'boosts' || w === 'strengthens' || w === 'boost' || w === 'strengthen') w = 'guclendir';
+  return w;
+}
+
+function normalizeEntityTerm(raw: string): string {
+  const words = foldTrClean(raw)
+    .split(' ')
+    .filter((w) => w.length > 0 && w !== 'bir' && w !== 'the' && w !== 'a' && w !== 'an');
+  return words.map((w) => normalizeTrWord(w)).join(' ').trim();
+}
+
+function cleanDisplayTerm(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^[.,;:!?\s-]+|[.,;:!?\s-]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripTrCopulaDisplay(raw: string): string {
+  const cleaned = cleanDisplayTerm(raw);
+  const lower = cleaned.toLocaleLowerCase('tr-TR');
+  const copulaSuffixes = ['dır', 'dir', 'dur', 'dür', 'tır', 'tir', 'tur', 'tür', 'ydır', 'ydir', 'ydur', 'ydür'];
+  for (const suf of copulaSuffixes) {
+    if (lower.length - suf.length >= 2 && lower.endsWith(suf)) {
+      return cleaned.slice(0, cleaned.length - suf.length).replace(/['’]$/, '').trim();
+    }
+  }
+  return cleaned;
+}
+
+function stripTrPluralDisplay(raw: string): string {
+  const cleaned = cleanDisplayTerm(raw);
+  const words = cleaned.split(/\s+/);
+  if (words.length !== 1) return cleaned;
+  const w = words[0];
+  const lower = w.toLocaleLowerCase('tr-TR');
+  if (lower.length > 5 && (lower.endsWith('lar') || lower.endsWith('ler'))) {
+    return w.slice(0, -3);
+  }
+  return cleaned;
+}
+
+function splitCoordinatedList(raw: string): string[] {
+  const cleaned = cleanDisplayTerm(raw);
+  if (!cleaned) return [];
+  return cleaned
+    .split(/\s*(?:,|\s+ve\s+|\s+ile\s+|\s+and\s+)\s*/i)
+    .map((p) => cleanDisplayTerm(p))
+    .filter((p) => p.length >= 2 && p.length <= 60);
+}
+
+interface ExtractedTriple {
+  subject: string;
+  subjectNorm: string;
+  relation: KnowledgeRelation;
+  object: string;
+  objectNorm: string;
+  confidence: number;
+  evidenceText: string;
+}
+
+function pushTriple(
+  out: ExtractedTriple[],
+  seen: Set<string>,
+  subjectRaw: string,
+  relation: KnowledgeRelation,
+  objectRaw: string,
+  evidenceText: string,
+  confidence = 0.92
+): void {
+  const subjectDisp = stripTrPluralDisplay(cleanDisplayTerm(subjectRaw)).toLocaleLowerCase('tr-TR');
+  const objectDisp = stripTrCopulaDisplay(cleanDisplayTerm(objectRaw)).toLocaleLowerCase('tr-TR');
+  const subjectNorm = normalizeEntityTerm(subjectDisp);
+  const objectNorm = normalizeEntityTerm(objectDisp);
+  if (
+    !subjectNorm ||
+    !objectNorm ||
+    subjectNorm.length < 2 ||
+    objectNorm.length < 2 ||
+    subjectNorm === objectNorm ||
+    subjectNorm.split(' ').length > 5 ||
+    objectNorm.split(' ').length > 8
+  ) {
+    return;
+  }
+  const key = `${subjectNorm}|${relation}|${objectNorm}`;
+  if (seen.has(key)) return;
+  seen.add(key);
+  out.push({
+    subject: subjectDisp,
+    subjectNorm,
+    relation,
+    object: objectDisp,
+    objectNorm,
+    confidence,
+    evidenceText: evidenceText.trim().slice(0, 220),
+  });
+}
+
+function extractFallbackSubjectFromQuestion(input: string): string | null {
+  const cleaned = cleanDisplayTerm(input).replace(/\?+$/, '').trim();
+  const stripped = cleaned
+    .replace(/\b(nedir|nelerdir|nasil|nasıl|neden|kimdir|ne demek|hakkinda|hakkında|ozellikleri|özellikleri|what is|who is|define|explain)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (stripped.length >= 2 && stripped.split(/\s+/).length <= 4) {
+    return stripped;
+  }
+  return null;
+}
+
+export function extractKnowledgeTriples(text: string, fallbackSubject?: string | null): ExtractedTriple[] {
+  const out: ExtractedTriple[] = [];
+  const seen = new Set<string>();
+  const sentences = text
+    .split(/[.!?;\n]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 3);
+
+  const fallbackDisp = fallbackSubject ? cleanDisplayTerm(fallbackSubject) : null;
+
+  for (const rawSentence of sentences) {
+    const sentence = rawSentence.replace(/\s+/g, ' ').trim();
+    const lower = sentence.toLocaleLowerCase('tr-TR');
+
+    // 1. "<özne>'nin rengi/tadı/özelliği <değer>dır"
+    const genPropMatch = sentence.match(
+      /^(.+?)(?:['’]?(?:nın|nin|nun|nün|ın|in|un|ün))\s+(rengi|tadı|tadi|kokusu|şekli|sekli|türü|turu|sınıfı|sinifi|kaynağı|kaynagi)\s+(.+)$/i
+    );
+    if (genPropMatch) {
+      const subj = genPropMatch[1];
+      const attr = foldTrClean(genPropMatch[2]);
+      const val = stripTrCopulaDisplay(genPropMatch[3]);
+      if (attr === 'turu' || attr === 'sinifi') {
+        pushTriple(out, seen, subj, 'IS_A', val, sentence, 0.94);
+      } else {
+        for (const item of splitCoordinatedList(val)) {
+          pushTriple(out, seen, subj, 'HAS_PROPERTY', item, sentence, 0.94);
+        }
+      }
+      continue;
+    }
+
+    // 2. Türkçe içerir / barındırır / sahiptir / taşır
+    const containsMatch = sentence.match(
+      /^(.+?)\s+(.+?)\s+(içerir|icerir|barındırır|barindirir|taşır|tasir|sahiptir|zengindir|kapsar|ihtiva eder)$/i
+    );
+    if (containsMatch) {
+      const subj = containsMatch[1];
+      const objs = splitCoordinatedList(containsMatch[2].replace(/\b(bol|zengin|yuksek|yüksek|cesitli|çeşitli|birçok|bircok)\b/gi, '').trim());
+      for (const o of objs) {
+        pushTriple(out, seen, subj, 'CONTAINS', o, sentence, 0.95);
+      }
+      continue;
+    }
+
+    // 3. Türkçe neden olur / yol açar
+    const causesPhraseMatch = sentence.match(
+      /^(.+?)\s+(.+?)(?:['’]?(?:ya|ye|a|e))?\s+(neden olur|yol açar|yol acar|sebep olur)$/i
+    );
+    if (causesPhraseMatch) {
+      const subj = causesPhraseMatch[1];
+      const objs = splitCoordinatedList(causesPhraseMatch[2]);
+      for (const o of objs) {
+        pushTriple(out, seen, subj, 'CAUSES', o, sentence, 0.94);
+      }
+      continue;
+    }
+
+    // 4. Türkçe etki fiilleri (güçlendirir, artırır, sağlar, destekler, korur, azaltır, vb.)
+    const effectMatch = sentence.match(
+      /^(.+?)\s+(.+?)\s+(güçlendirir|guclendirir|artırır|artirir|destekler|korur|iyileştirir|iyilestirir|geliştirir|gelistirir|azaltır|azaltir|engeller|düşürür|dusurur|hızlandırır|hizlandirir|yavaşlatır|yavaslatir|sağlar|saglar|besler|üretir|uretir|oluşturur|olusturur|temizler|yeniler|dengeler|önler|onler)$/i
+    );
+    if (effectMatch) {
+      const subj = effectMatch[1];
+      const targetObj = cleanDisplayTerm(effectMatch[2]);
+      const verb = cleanDisplayTerm(effectMatch[3]).toLocaleLowerCase('tr-TR');
+      if (targetObj.length >= 2) {
+        const objPhrase = `${targetObj} ${verb}`;
+        pushTriple(out, seen, subj, 'CAUSES', objPhrase, sentence, 0.93);
+      }
+      continue;
+    }
+
+    // 5. Türkçe kullanılır / işe yarar
+    const usedForMatch = sentence.match(
+      /^(.+?)\s+(.+?)\s+(?:için|icin|amacıyla|amaciyla)\s+(kullanılır|kullanilir|gereklidir|faydalıdır|faydalidir|işe yarar|ise yarar)$/i
+    );
+    if (usedForMatch) {
+      pushTriple(out, seen, usedForMatch[1], 'USED_FOR', usedForMatch[2], sentence, 0.92);
+      continue;
+    }
+
+    // 6. Türkçe konum (bulunur, yaşar, yer alır, yetişir)
+    const locMatch = sentence.match(
+      /^(.+?)\s+(.+?)(?:['’]?(?:da|de|ta|te))\s+(bulunur|yaşar|yasar|yer alır|yer alir|yetişir|yetisir|üretilir|uretilir)$/i
+    );
+    if (locMatch) {
+      pushTriple(out, seen, locMatch[1], 'LOCATED_IN', locMatch[2], sentence, 0.92);
+      continue;
+    }
+
+    // 7. Türkçe bağımlılık (gerektirir, ihtiyaç duyar, bağlıdır)
+    const depMatch = sentence.match(
+      /^(.+?)\s+(.+?)(?:['’]?(?:ya|ye|a|e))?\s+(gerektirir|ihtiyaç duyar|ihtiyac duyar|bağlıdır|baglidir)$/i
+    );
+    if (depMatch) {
+      pushTriple(out, seen, depMatch[1], 'DEPENDS_ON', depMatch[2], sentence, 0.92);
+      continue;
+    }
+
+    // 8. Türkçe parça ilişkisi ("X, Y'nin bir parçasıdır")
+    const partMatch = sentence.match(
+      /^(.+?)\s+(.+?)(?:['’]?(?:nın|nin|nun|nün|ın|in|un|ün))\s+(?:bir\s+)?(parçasıdır|parcasidir|bölümüdür|bolumudur|bileşenidir|bilesenidir)$/i
+    );
+    if (partMatch) {
+      pushTriple(out, seen, partMatch[2], 'HAS_PART', partMatch[1], sentence, 0.92);
+      continue;
+    }
+
+    // 9. Türkçe "<özne> <sıfatlar> bir <tür>dir" (ör. "Elma kırmızı ve tatlı bir meyvedir")
+    const birMatch = sentence.match(/^(.+?)\s+bir\s+(.+)$/i);
+    if (birMatch) {
+      const left = cleanDisplayTerm(birMatch[1]);
+      const right = stripTrCopulaDisplay(birMatch[2]);
+      const leftWords = left.split(/\s+/);
+      const rightWords = right.split(/\s+/);
+
+      // Eğer fallbackSubject varsa ve cümle "kırmızı ve tatlı bir meyvedir" şeklinde öznesiz geldiyse:
+      const isSubjectlessAnswer =
+        fallbackDisp &&
+        leftWords.every((w) => KNOWN_ADJECTIVE_HINTS.has(foldTrClean(w)) || ['ve', 'ile', 'hem', 'cok', 'çok'].includes(foldTrClean(w)));
+
+      if (isSubjectlessAnswer && fallbackDisp) {
+        for (const adj of splitCoordinatedList(left)) {
+          if (adj.length >= 2) pushTriple(out, seen, fallbackDisp, 'HAS_PROPERTY', adj, sentence, 0.93);
+        }
+        pushTriple(out, seen, fallbackDisp, 'IS_A', right, sentence, 0.95);
+        continue;
+      }
+
+      if (leftWords.length >= 1) {
+        const subject = leftWords[0];
+        const middleAdjs = leftWords.slice(1).join(' ');
+        if (middleAdjs) {
+          for (const adj of splitCoordinatedList(middleAdjs)) {
+            if (adj.length >= 2) pushTriple(out, seen, subject, 'HAS_PROPERTY', adj, sentence, 0.94);
+          }
+        }
+        if (rightWords.length >= 2 && KNOWN_ADJECTIVE_HINTS.has(foldTrClean(rightWords[0]))) {
+          const adjTokens = rightWords.slice(0, -1).join(' ');
+          const noun = rightWords[rightWords.length - 1];
+          for (const adj of splitCoordinatedList(adjTokens)) {
+            if (adj.length >= 2) pushTriple(out, seen, subject, 'HAS_PROPERTY', adj, sentence, 0.92);
+          }
+          pushTriple(out, seen, subject, 'IS_A', noun, sentence, 0.95);
+        } else {
+          pushTriple(out, seen, subject, 'IS_A', right, sentence, 0.95);
+        }
+        continue;
+      }
+    }
+
+    // 10. İngilizce kalıplar: "X is a [adjs] Y", "X contains Y", "X causes/boosts/strengthens Y"
+    const enIsA = sentence.match(/^(.+?)\s+(?:is|are)\s+(?:an?\s+)?(.+)$/i);
+    if (enIsA) {
+      const subj = enIsA[1];
+      const rhsWords = cleanDisplayTerm(enIsA[2]).split(/\s+/);
+      if (rhsWords.length >= 2 && rhsWords.slice(0, -1).every((w) => KNOWN_ADJECTIVE_HINTS.has(foldTrClean(w)))) {
+        for (const adj of rhsWords.slice(0, -1)) {
+          pushTriple(out, seen, subj, 'HAS_PROPERTY', adj, sentence, 0.92);
+        }
+        pushTriple(out, seen, subj, 'IS_A', rhsWords[rhsWords.length - 1], sentence, 0.94);
+      } else if (rhsWords.length === 1 && KNOWN_ADJECTIVE_HINTS.has(foldTrClean(rhsWords[0]))) {
+        pushTriple(out, seen, subj, 'HAS_PROPERTY', rhsWords[0], sentence, 0.92);
+      } else {
+        pushTriple(out, seen, subj, 'IS_A', enIsA[2], sentence, 0.92);
+      }
+      continue;
+    }
+
+    const enContains = sentence.match(/^(.+?)\s+(?:contains?|includes?|has)\s+(.+)$/i);
+    if (enContains) {
+      for (const o of splitCoordinatedList(enContains[2])) {
+        pushTriple(out, seen, enContains[1], 'CONTAINS', o, sentence, 0.93);
+      }
+      continue;
+    }
+
+    const enCauses = sentence.match(/^(.+?)\s+(causes?|boosts?|strengthens?|improves?|produces?)\s+(.+)$/i);
+    if (enCauses) {
+      pushTriple(out, seen, enCauses[1], 'CAUSES', `${enCauses[2]} ${enCauses[3]}`, sentence, 0.92);
+      continue;
+    }
+
+    // 11. Basit Türkçe kopula: "Elma kırmızıdır." veya "Elma meyvedir." veya öznesiz "kırmızı ve tatlıdır."
+    const copulaMatch = sentence.match(/^(.+?)(?:['’]?(?:dır|dir|dur|dür|tır|tir|tur|tür))$/i);
+    if (copulaMatch) {
+      const words = cleanDisplayTerm(copulaMatch[1]).split(/\s+/);
+      if (words.length === 1 && fallbackDisp) {
+        const val = words[0];
+        const rel: KnowledgeRelation = KNOWN_ADJECTIVE_HINTS.has(foldTrClean(val)) ? 'HAS_PROPERTY' : 'IS_A';
+        pushTriple(out, seen, fallbackDisp, rel, val, sentence, 0.9);
+      } else if (words.length >= 2) {
+        const subj = words[0];
+        const rest = words.slice(1).join(' ');
+        const items = splitCoordinatedList(rest);
+        if (items.length > 0) {
+          for (const item of items) {
+            const rel: KnowledgeRelation =
+              item.split(/\s+/).length === 1 && KNOWN_ADJECTIVE_HINTS.has(foldTrClean(item))
+                ? 'HAS_PROPERTY'
+                : 'IS_A';
+            pushTriple(out, seen, subj, rel, item, sentence, 0.88);
+          }
+        }
+      }
+      continue;
+    }
+
+    // 12. Fallback soru-cevap durumunda tek satır kısa cevap
+    if (fallbackDisp && sentences.length === 1 && lower.split(/\s+/).length <= 8) {
+      pushTriple(out, seen, fallbackDisp, 'GENERAL', sentence, sentence, 0.78);
+    }
+  }
+
+  return out;
+}
+
+function upsertKnowledgeFacts(
+  db: DatabaseSync,
+  triples: ExtractedTriple[],
+  sourceConceptId: string | null
+): KnowledgeFactRecord[] {
+  if (triples.length === 0) return [];
+  const now = new Date().toISOString();
+  const stmt = db.prepare(`
+    INSERT INTO brain_facts (
+      id, subject, subject_norm, relation, object, object_norm,
+      confidence, evidence_text, source_concept_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      subject = excluded.subject,
+      object = excluded.object,
+      confidence = MAX(brain_facts.confidence, excluded.confidence),
+      evidence_text = excluded.evidence_text,
+      source_concept_id = COALESCE(excluded.source_concept_id, brain_facts.source_concept_id),
+      updated_at = excluded.updated_at
+  `);
+
+  const stored: KnowledgeFactRecord[] = [];
+  for (const t of triples) {
+    const id = `fct-${fnv1aHash(`${t.subjectNorm}|${t.relation}|${t.objectNorm}`).toString(16)}`;
+    stmt.run(
+      id,
+      t.subject,
+      t.subjectNorm,
+      t.relation,
+      t.object,
+      t.objectNorm,
+      t.confidence,
+      t.evidenceText,
+      sourceConceptId,
+      now,
+      now
+    );
+    stored.push({
+      id,
+      subject: t.subject,
+      subjectNorm: t.subjectNorm,
+      relation: t.relation,
+      object: t.object,
+      objectNorm: t.objectNorm,
+      confidence: t.confidence,
+      evidenceText: t.evidenceText,
+      sourceConceptId,
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+  cachedFacts = null;
+  return stored;
+}
+
+export function listKnowledgeFacts(limit = 160): KnowledgeFactRecord[] {
+  const db = ensureBrainDb();
+  return loadFacts(db).slice(0, limit);
+}
+
+export function deleteKnowledgeFact(id: string): boolean {
+  const db = ensureBrainDb();
+  const res = db.prepare('DELETE FROM brain_facts WHERE id = ?').run(id);
+  cachedFacts = null;
+  return Number(res.changes || 0) > 0;
+}
+
+function buildFactAdjacency(facts: KnowledgeFactRecord[]): Map<string, KnowledgeFactRecord[]> {
+  const adj = new Map<string, KnowledgeFactRecord[]>();
+  for (const f of facts) {
+    const list = adj.get(f.subjectNorm);
+    if (list) list.push(f);
+    else adj.set(f.subjectNorm, [f]);
+  }
+  return adj;
+}
+
+function inferFactsForSubject(
+  subjectNorm: string,
+  facts: KnowledgeFactRecord[],
+  adj: Map<string, KnowledgeFactRecord[]>,
+  maxHops = 4
+): InferredFact[] {
+  const directDisplay = facts.find((f) => f.subjectNorm === subjectNorm)?.subject ?? subjectNorm;
+  const results = new Map<string, InferredFact>();
+  const queue: Array<{
+    nodeNorm: string;
+    nodeDisp: string;
+    viaRel: KnowledgeRelation | null;
+    hops: number;
+    conf: number;
+    chain: string[];
+    factIds: string[];
+    visited: Set<string>;
+  }> = [
+    {
+      nodeNorm: subjectNorm,
+      nodeDisp: directDisplay,
+      viaRel: null,
+      hops: 0,
+      conf: 1,
+      chain: [],
+      factIds: [],
+      visited: new Set([subjectNorm]),
+    },
+  ];
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    const outgoing = adj.get(cur.nodeNorm) ?? [];
+    for (const edge of outgoing) {
+      const canPropagate =
+        cur.viaRel === null ||
+        cur.viaRel === 'IS_A' ||
+        (cur.viaRel === 'CONTAINS' && edge.relation === 'CAUSES') ||
+        (cur.viaRel === 'HAS_PART' && (edge.relation === 'CONTAINS' || edge.relation === 'HAS_PROPERTY'));
+      if (!canPropagate) continue;
+
+      const stepLabel = `${edge.subject} → ${edge.object} (${RELATION_LABELS_TR[edge.relation]})`;
+      const nextChain = [...cur.chain, stepLabel];
+      const nextIds = [...cur.factIds, edge.id];
+      const nextConf = Number((cur.conf * edge.confidence * (cur.hops === 0 ? 1 : 0.92)).toFixed(4));
+      const key = `${edge.relation}|${edge.objectNorm}`;
+
+      const existing = results.get(key);
+      if (!existing || cur.hops < existing.hops || (cur.hops === existing.hops && nextConf > existing.confidence)) {
+        results.set(key, {
+          subject: directDisplay,
+          subjectNorm,
+          relation: edge.relation,
+          object: edge.object,
+          objectNorm: edge.objectNorm,
+          hops: cur.hops,
+          confidence: nextConf,
+          chain: nextChain,
+          sourceFactIds: nextIds,
+        });
+      }
+
+      const canFollowNode =
+        cur.hops + 1 < maxHops &&
+        (edge.relation === 'IS_A' || edge.relation === 'CONTAINS' || edge.relation === 'HAS_PART') &&
+        !cur.visited.has(edge.objectNorm);
+
+      if (canFollowNode) {
+        const nextVisited = new Set(cur.visited);
+        nextVisited.add(edge.objectNorm);
+        queue.push({
+          nodeNorm: edge.objectNorm,
+          nodeDisp: edge.object,
+          viaRel: edge.relation,
+          hops: cur.hops + 1,
+          conf: nextConf,
+          chain: nextChain,
+          factIds: nextIds,
+          visited: nextVisited,
+        });
+      }
+    }
+  }
+
+  return Array.from(results.values()).sort((a, b) => a.hops - b.hops || b.confidence - a.confidence);
+}
+
+function computeAllInferredFacts(facts: KnowledgeFactRecord[]): InferredFact[] {
+  const adj = buildFactAdjacency(facts);
+  const subjects = Array.from(adj.keys());
+  const allInferred: InferredFact[] = [];
+  for (const s of subjects) {
+    const inferred = inferFactsForSubject(s, facts, adj, 4).filter((f) => f.hops >= 1);
+    allInferred.push(...inferred);
+  }
+  return allInferred;
+}
+
+function findExactSubjectsInQuery(query: string, facts: KnowledgeFactRecord[]): string[] {
+  const qFold = foldTrClean(query);
+  const qWords = qFold.split(' ').filter(Boolean);
+  const qNormWords = qWords.map((w) => normalizeTrWord(w));
+  const qWordSet = new Set([...qWords, ...qNormWords]);
+
+  const subjectMap = new Map<string, { subjectNorm: string; tokens: string[] }>();
+  for (const f of facts) {
+    if (!subjectMap.has(f.subjectNorm)) {
+      subjectMap.set(f.subjectNorm, {
+        subjectNorm: f.subjectNorm,
+        tokens: f.subjectNorm.split(' ').filter(Boolean),
+      });
+    }
+  }
+
+  const matched: Array<{ subjectNorm: string; len: number }> = [];
+  for (const entry of subjectMap.values()) {
+    const allPresent = entry.tokens.every((tok) => qWordSet.has(tok));
+    if (allPresent) {
+      matched.push({ subjectNorm: entry.subjectNorm, len: entry.tokens.length });
+    }
+  }
+
+  matched.sort((a, b) => b.len - a.len);
+  // Daha uzun bir eşleşme kapsıyorsa tekil alt-özneyi ele
+  const chosen: string[] = [];
+  for (const m of matched) {
+    const coveredByLonger = chosen.some((c) => c !== m.subjectNorm && c.split(' ').includes(m.subjectNorm));
+    if (!coveredByLonger) chosen.push(m.subjectNorm);
+  }
+  return chosen;
+}
+
+function factMatchesTerms(fact: InferredFact, terms: string[]): boolean {
+  const fTokens = new Set([
+    ...foldTrClean(fact.object).split(' '),
+    ...fact.objectNorm.split(' '),
+  ]);
+  return terms.every((t) => {
+    const tn = normalizeTrWord(t);
+    return fTokens.has(t) || fTokens.has(tn);
+  });
+}
+
+function formatFactPhrase(f: InferredFact): string {
+  switch (f.relation) {
+    case 'IS_A':
+      return `${f.object} türündedir`;
+    case 'HAS_PROPERTY':
+      return `${f.object} özelliğine sahiptir`;
+    case 'CONTAINS':
+      return `${f.object} içerir`;
+    case 'CAUSES':
+      return f.object;
+    case 'HAS_PART':
+      return `${f.object} parçasına sahiptir`;
+    case 'USED_FOR':
+      return `${f.object} için kullanılır`;
+    case 'LOCATED_IN':
+      return `${f.object} konumunda bulunur`;
+    case 'DEPENDS_ON':
+      return `${f.object} gerektirir`;
+    default:
+      return f.object;
+  }
+}
+
+interface ReasoningResult {
+  answer: string;
+  confidence: number;
+  reasoningMode: 'inferred' | 'composed' | 'recalled';
+  reasoningChain: string[];
+  matchedFacts: InferredFact[];
+}
+
+function reasonOverKnowledgeGraph(query: string, facts: KnowledgeFactRecord[]): ReasoningResult | null {
+  if (facts.length === 0) return null;
+  const qFold = foldTrClean(query);
+  const qWords = qFold.split(' ').filter(Boolean);
+  if (qWords.length === 0) return null;
+
+  const adj = buildFactAdjacency(facts);
+  const matchedSubjects = findExactSubjectsInQuery(query, facts);
+
+  const isComparison =
+    matchedSubjects.length >= 2 &&
+    /\b(ortak|benzer|fark|farki|farklari|ikisi|arasindaki|common|compare|difference|both)\b/.test(qFold);
+  const isYesNo =
+    /(?:\b(mi|mu)\b|\?$|^(?:is|are|does|do|can)\b)/.test(qFold) &&
+    !/\b(nedir|neler|nelerdir|nasil|neden|hangi|hangisi|hangileri|kimdir|kimler|ne|what|which)\b/.test(qFold);
+  const isReverse =
+    /\b(hangisi|hangileri|hangi|kimler|what is a|which)\b/.test(qFold) &&
+    !(/\b(hangi renk|hangi renkte|hangi tat|hangi tur|hangi sinif)\b/.test(qFold) && matchedSubjects.length >= 1);
+
+  // 1. Karşılaştırma: "elma ve armut ortak özelliği nedir?"
+  if (isComparison) {
+    const sA = matchedSubjects[0];
+    const sB = matchedSubjects[1];
+    const infA = inferFactsForSubject(sA, facts, adj, 4);
+    const infB = inferFactsForSubject(sB, facts, adj, 4);
+    const dispA = infA[0]?.subject ?? sA;
+    const dispB = infB[0]?.subject ?? sB;
+
+    const mapB = new Map(infB.map((f) => [`${f.relation}|${f.objectNorm}`, f]));
+    const common: InferredFact[] = [];
+    const onlyA: InferredFact[] = [];
+    const mapA = new Set(infA.map((f) => `${f.relation}|${f.objectNorm}`));
+    const onlyB = infB.filter((f) => !mapA.has(`${f.relation}|${f.objectNorm}`));
+
+    for (const fa of infA) {
+      if (mapB.has(`${fa.relation}|${fa.objectNorm}`)) {
+        common.push(fa);
+      } else {
+        onlyA.push(fa);
+      }
+    }
+
+    if (common.length === 0 && onlyA.length === 0 && onlyB.length === 0) return null;
+
+    const parts: string[] = [];
+    if (common.length > 0) {
+      const commonList = common.slice(0, 4).map((f) => f.object).join(', ');
+      parts.push(`${dispA} ve ${dispB} ortak özellikleri: ${commonList}.`);
+    } else {
+      parts.push(`${dispA} ve ${dispB} arasında öğretilmiş ortak bir özellik bulunamadı.`);
+    }
+    if (onlyA.length > 0 || onlyB.length > 0) {
+      const diffParts: string[] = [];
+      if (onlyA.length > 0) diffParts.push(`${dispA}: ${onlyA.slice(0, 3).map((f) => f.object).join(', ')}`);
+      if (onlyB.length > 0) diffParts.push(`${dispB}: ${onlyB.slice(0, 3).map((f) => f.object).join(', ')}`);
+      parts.push(`Farkları: ${diffParts.join(' · ')}.`);
+    }
+
+    const usedFacts = [...common.slice(0, 4), ...onlyA.slice(0, 2), ...onlyB.slice(0, 2)];
+    const hasInferred = usedFacts.some((f) => f.hops >= 1);
+    return {
+      answer: parts.join(' '),
+      confidence: Number((hasInferred ? 0.91 : 0.95).toFixed(4)),
+      reasoningMode: 'composed',
+      reasoningChain: usedFacts.flatMap((f) => f.chain).slice(0, 6),
+      matchedFacts: usedFacts,
+    };
+  }
+
+  // 2. Tersine arama: "kırmızı meyve hangisi?", "vitamin içeren şeyler hangileri?"
+  if (isReverse) {
+    const filterTerms = qWords
+      .filter((w) => !TR_STOP_QUERY.has(w) && w.length >= 2 && w !== 'seyler' && w !== 'sey' && w !== 'nesne' && w !== 'icerir' && w !== 'iceren' && w !== 'tasiyan' && w !== 'olan' && w !== 'saglayan')
+      .map((w) => normalizeTrWord(w));
+
+    if (filterTerms.length > 0) {
+      const allSubjects = Array.from(adj.keys());
+      const hits: Array<{ subject: string; subjectNorm: string; evidence: InferredFact[]; hops: number }> = [];
+      for (const sNorm of allSubjects) {
+        const inf = inferFactsForSubject(sNorm, facts, adj, 4);
+        const tokenPool = new Set<string>();
+        const matchedEvidence: InferredFact[] = [];
+        for (const f of inf) {
+          const toks = [...foldTrClean(f.object).split(' '), ...f.objectNorm.split(' ')];
+          let used = false;
+          for (const tk of toks) {
+            tokenPool.add(tk);
+            if (filterTerms.includes(tk)) used = true;
+          }
+          if (used) matchedEvidence.push(f);
+        }
+        if (filterTerms.every((ft) => tokenPool.has(ft))) {
+          const maxHop = matchedEvidence.reduce((acc, f) => Math.max(acc, f.hops), 0);
+          hits.push({
+            subject: inf[0]?.subject ?? sNorm,
+            subjectNorm: sNorm,
+            evidence: matchedEvidence,
+            hops: maxHop,
+          });
+        }
+      }
+
+      if (hits.length > 0) {
+        hits.sort((a, b) => a.hops - b.hops || a.subject.localeCompare(b.subject));
+        const names = hits.map((h) => h.subject).join(', ');
+        const hasInf = hits.some((h) => h.hops >= 1);
+        const topFacts = hits.flatMap((h) => h.evidence.slice(0, 2)).slice(0, 6);
+        return {
+          answer: hasInf
+            ? `Çıkarım yaparak buldum: ${names}.`
+            : `Öğrendiğim bilgilere göre buna uyan: ${names}.`,
+          confidence: Number((hasInf ? 0.9 : 0.94).toFixed(4)),
+          reasoningMode: hasInf ? 'inferred' : 'composed',
+          reasoningChain: topFacts.flatMap((f) => f.chain).slice(0, 6),
+          matchedFacts: topFacts,
+        };
+      }
+    }
+  }
+
+  // 3. Tekil özne yoksa bilgi çizgesi cevap vermesin (dürüst open-set reddi!)
+  if (matchedSubjects.length === 0) return null;
+
+  const subjectNorm = matchedSubjects[0];
+  const subjTokens = new Set(subjectNorm.split(' '));
+  const inferred = inferFactsForSubject(subjectNorm, facts, adj, 4);
+  if (inferred.length === 0) return null;
+  const subjDisp = inferred[0].subject;
+
+  // 4. Evet / Hayır doğrulama (ör. "elma meyve mi?", "elma bağışıklığı güçlendirir mi?", "elma mavi mi?")
+  if (isYesNo) {
+    const claimTerms = qWords
+      .filter((w) => !TR_STOP_QUERY.has(w) && !subjTokens.has(w) && !subjTokens.has(normalizeTrWord(w)) && w.length >= 2)
+      .map((w) => normalizeTrWord(w));
+
+    if (claimTerms.length > 0) {
+      const matched = inferred.find((f) => factMatchesTerms(f, claimTerms));
+      if (matched) {
+        const isInf = matched.hops >= 1;
+        return {
+          answer: isInf
+            ? `Evet, çıkarım yaparak doğruladım: ${subjDisp} ${formatFactPhrase(matched)}.`
+            : `Evet, ${subjDisp} ${formatFactPhrase(matched)}.`,
+          confidence: matched.confidence,
+          reasoningMode: isInf ? 'inferred' : 'recalled',
+          reasoningChain: matched.chain,
+          matchedFacts: [matched],
+        };
+      }
+
+      // Renk çelişkisi kontrolü (ör. "elma mavi mi?" -> elmanın rengi kırmızı)
+      const askedColor = claimTerms.find((t) => COLOR_WORDS.has(t));
+      if (askedColor) {
+        const knownColors = inferred.filter(
+          (f) => f.relation === 'HAS_PROPERTY' && COLOR_WORDS.has(f.objectNorm)
+        );
+        if (knownColors.length > 0) {
+          const colorNames = knownColors.map((c) => c.object).join(', ');
+          return {
+            answer: `Hayır, öğrendiğime göre ${subjDisp} ${colorNames} (${askedColor} değil).`,
+            confidence: 0.9,
+            reasoningMode: 'recalled',
+            reasoningChain: knownColors.flatMap((c) => c.chain),
+            matchedFacts: knownColors,
+          };
+        }
+      }
+
+      // Tür çelişkisi kontrolü yalnızca çok açık farklı bir IS_A öğretilmişse
+      const knownTypes = inferred.filter((f) => f.relation === 'IS_A');
+      if (claimTerms.length === 1 && knownTypes.length > 0) {
+        const askedType = claimTerms[0];
+        const otherSubjectIsType = facts.some((f) => f.relation === 'IS_A' && f.objectNorm === askedType);
+        if (otherSubjectIsType) {
+          return {
+            answer: `Hayır, öğrendiğime göre ${subjDisp} bir ${knownTypes[0].object} (${askedType} değil).`,
+            confidence: 0.86,
+            reasoningMode: 'recalled',
+            reasoningChain: knownTypes[0].chain,
+            matchedFacts: [knownTypes[0]],
+          };
+        }
+      }
+    }
+  }
+
+  // 5. Özellik / nitelik / içerik / etki soruları
+  const asksColor = /\b(renk|rengi|renkte|color)\b/.test(qFold);
+  const asksContains = /\b(icerir|icinde|bulunur|barindirir|contains?)\b/.test(qFold);
+  const asksEffect = /\b(saglar|neye iyi|etki|guclendir|fayda|ne yapar|neden olur|causes?|does)\b/.test(qFold);
+  const asksPurpose = /\b(ise yarar|kullanilir|amaci|used for)\b/.test(qFold);
+  const asksLocation = /\b(nerede|konum|yasar|yetisir|where)\b/.test(qFold);
+  const asksDefinition =
+    /\b(nedir|nelerdir|ozellik|ozellikleri|hakkinda|anlat|acikla|what is|define)\b/.test(qFold) ||
+    qWords.every((w) => subjTokens.has(w) || subjTokens.has(normalizeTrWord(w)));
+
+  if (asksColor) {
+    const colors = inferred.filter((f) => f.relation === 'HAS_PROPERTY' && COLOR_WORDS.has(f.objectNorm));
+    if (colors.length > 0) {
+      const hasInf = colors.some((f) => f.hops >= 1);
+      return {
+        answer: `${subjDisp} ${colors.map((c) => c.object).join(', ')} renktedir.`,
+        confidence: colors[0].confidence,
+        reasoningMode: hasInf ? 'inferred' : 'recalled',
+        reasoningChain: colors.flatMap((c) => c.chain),
+        matchedFacts: colors,
+      };
+    }
+  }
+
+  if (asksContains) {
+    const items = inferred.filter((f) => f.relation === 'CONTAINS');
+    if (items.length > 0) {
+      const hasInf = items.some((f) => f.hops >= 1);
+      return {
+        answer: hasInf
+          ? `Çıkarım sonucu: ${subjDisp} ${items.map((i) => i.object).join(', ')} içerir.`
+          : `${subjDisp} ${items.map((i) => i.object).join(', ')} içerir.`,
+        confidence: items[0].confidence,
+        reasoningMode: hasInf ? 'inferred' : 'recalled',
+        reasoningChain: items.flatMap((i) => i.chain).slice(0, 6),
+        matchedFacts: items,
+      };
+    }
+  }
+
+  if (asksEffect) {
+    const effects = inferred.filter((f) => f.relation === 'CAUSES');
+    if (effects.length > 0) {
+      const hasInf = effects.some((f) => f.hops >= 1);
+      return {
+        answer: hasInf
+          ? `Çok adımlı çıkarım: ${subjDisp} ${effects.map((e) => e.object).join(', ')}.`
+          : `${subjDisp} ${effects.map((e) => e.object).join(', ')}.`,
+        confidence: effects[0].confidence,
+        reasoningMode: hasInf ? 'inferred' : 'recalled',
+        reasoningChain: effects.flatMap((e) => e.chain).slice(0, 6),
+        matchedFacts: effects,
+      };
+    }
+  }
+
+  if (asksPurpose) {
+    const purposes = inferred.filter((f) => f.relation === 'USED_FOR');
+    if (purposes.length > 0) {
+      const hasInf = purposes.some((f) => f.hops >= 1);
+      return {
+        answer: `${subjDisp} ${purposes.map((p) => p.object).join(', ')} için kullanılır.`,
+        confidence: purposes[0].confidence,
+        reasoningMode: hasInf ? 'inferred' : 'recalled',
+        reasoningChain: purposes.flatMap((p) => p.chain).slice(0, 6),
+        matchedFacts: purposes,
+      };
+    }
+  }
+
+  if (asksLocation) {
+    const locs = inferred.filter((f) => f.relation === 'LOCATED_IN');
+    if (locs.length > 0) {
+      const hasInf = locs.some((f) => f.hops >= 1);
+      return {
+        answer: `${subjDisp} ${locs.map((l) => l.object).join(', ')} konumunda bulunur.`,
+        confidence: locs[0].confidence,
+        reasoningMode: hasInf ? 'inferred' : 'recalled',
+        reasoningChain: locs.flatMap((l) => l.chain).slice(0, 6),
+        matchedFacts: locs,
+      };
+    }
+  }
+
+  if (asksDefinition) {
+    const direct = inferred.filter((f) => f.hops === 0);
+    const derived = inferred.filter((f) => f.hops >= 1);
+    const chosen = [...direct, ...derived.slice(0, 3)];
+    const parts: string[] = [];
+    const props = chosen.filter((f) => f.relation === 'HAS_PROPERTY').map((f) => f.object);
+    const types = chosen.filter((f) => f.relation === 'IS_A').map((f) => f.object);
+    const contains = chosen.filter((f) => f.relation === 'CONTAINS').map((f) => f.object);
+    const causes = chosen.filter((f) => f.relation === 'CAUSES').map((f) => f.object);
+    const others = chosen.filter(
+      (f) => f.relation === 'HAS_PART' || f.relation === 'USED_FOR' || f.relation === 'LOCATED_IN' || f.relation === 'DEPENDS_ON' || f.relation === 'GENERAL'
+    );
+
+    if (types.length > 0) {
+      parts.push(`${subjDisp}${props.length > 0 ? ` ${props.join(', ')}` : ''} bir ${types[0]} türüdür.`);
+    } else if (props.length > 0) {
+      parts.push(`${subjDisp} özellikleri: ${props.join(', ')}.`);
+    }
+    if (contains.length > 0) parts.push(`İçerir: ${contains.join(', ')}.`);
+    if (causes.length > 0) parts.push(`Etkisi: ${causes.join(', ')}.`);
+    for (const o of others.slice(0, 2)) parts.push(`${formatFactPhrase(o)}.`);
+
+    if (parts.length > 0) {
+      const hasInf = derived.length > 0;
+      return {
+        answer: parts.join(' '),
+        confidence: hasInf ? 0.93 : 0.96,
+        reasoningMode: hasInf ? 'inferred' : 'recalled',
+        reasoningChain: derived.flatMap((d) => d.chain).slice(0, 6),
+        matchedFacts: chosen,
+      };
+    }
+  }
+
+  return null;
+}
+
+function buildMeaningGroundedTarget(
+  seedKey: string,
+  category: string,
+  triples: ExtractedTriple[]
+): Float64Array {
+  const base = deterministicUnitSeed(`target:${seedKey}`, SEMANTIC_EMBED_DIM);
+  const anchorKeys: string[] = [];
+  const normCat = normalizeEntityTerm(category);
+  if (normCat && normCat !== 'genel') {
+    anchorKeys.push(`cat:${normCat}`);
+  }
+  for (const t of triples) {
+    if (t.relation !== 'GENERAL') {
+      anchorKeys.push(`rel:${t.relation}:${t.objectNorm}`);
+    }
+  }
+  if (anchorKeys.length === 0) return base;
+
+  const centroid = new Float64Array(SEMANTIC_EMBED_DIM);
+  for (const ak of anchorKeys) {
+    const v = deterministicUnitSeed(ak, SEMANTIC_EMBED_DIM);
+    for (let o = 0; o < SEMANTIC_EMBED_DIM; o++) centroid[o] += v[o];
+  }
+  normalizeDenseInPlace(centroid);
+
+  const blended = new Float64Array(SEMANTIC_EMBED_DIM);
+  for (let o = 0; o < SEMANTIC_EMBED_DIM; o++) {
+    blended[o] = 0.62 * base[o] + 0.38 * centroid[o];
+  }
+  normalizeDenseInPlace(blended);
+  return blended;
+}
+
 export function listOpenConcepts(): OpenConceptRecord[] {
   const db = ensureBrainDb();
-  const rows = db
-    .prepare(
-      `SELECT id, input_text AS inputText, answer_text AS answerText, category,
-              trained_count AS trainedCount, last_loss AS lastLoss,
-              created_at AS createdAt, updated_at AS updatedAt
-       FROM brain_concepts
-       ORDER BY updated_at DESC
-       LIMIT 150`
-    )
-    .all() as unknown as OpenConceptRecord[];
-  return rows;
+  return loadConceptEntries(db)
+    .slice(0, 150)
+    .map((c) => ({
+      id: c.id,
+      inputText: c.inputText,
+      answerText: c.answerText,
+      category: c.category,
+      trainedCount: c.trainedCount,
+      lastLoss: c.lastLoss,
+      createdAt: c.createdAt,
+      updatedAt: c.updatedAt,
+    }));
 }
 
 export function deleteOpenConcept(id: string): boolean {
   const db = ensureBrainDb();
   const res = db.prepare('DELETE FROM brain_concepts WHERE id = ?').run(id);
   db.prepare('DELETE FROM brain_concept_embeddings WHERE concept_id = ?').run(id);
+  db.prepare('DELETE FROM brain_facts WHERE source_concept_id = ?').run(id);
+  cachedConceptEntries = null;
+  cachedFacts = null;
   return Number(res.changes || 0) > 0;
 }
 
@@ -2563,6 +3853,9 @@ export function teachOpenConcept(params: {
   neuralWeightDelta: number;
   stepsRun: number;
   totalConcepts: number;
+  factsLearned: KnowledgeFactRecord[];
+  inferredFactsCount: number;
+  durationMs: number;
   transformerSync: {
     stepsRun: number;
     vocabSizeAfter: number;
@@ -2578,6 +3871,7 @@ export function teachOpenConcept(params: {
     generatedPreview: string;
   } | null;
 } {
+  const startedAt = performance.now();
   const db = ensureBrainDb();
   const input = params.input.trim();
   const answer = params.answer.trim();
@@ -2594,6 +3888,10 @@ export function teachOpenConcept(params: {
   const answerBridgeVec = hashFeatureVector(`${input} ${answer.slice(0, 120)}`);
   const paraphraseProbe = buildConceptParaphraseProbe(input, category);
   const paraphraseVec = hashFeatureVector(paraphraseProbe);
+
+  // Anlamlı bilgi üçlülerini çıkar (Q/A sorusundan özneyi ayıkla)
+  const fallbackSubj = extractFallbackSubjectFromQuestion(input);
+  const extractedTriples = extractKnowledgeTriples(answer, fallbackSubj);
 
   const existing = db
     .prepare('SELECT * FROM brain_concepts WHERE id = ?')
@@ -2616,23 +3914,15 @@ export function teachOpenConcept(params: {
     wDense[sIdx] += 0.05;
   }
 
+  // Anlam-temelli hedef gömme (aynı tür/özelliği paylaşan kavramlar uzayda yakınlaşır)
   const targetEmbed = existingEmbedRow
     ? Float64Array.from(JSON.parse(existingEmbedRow.embed_json) as number[])
-    : deterministicUnitSeed(`target:${normKey}:${Date.now()}`, SEMANTIC_EMBED_DIM);
+    : buildMeaningGroundedTarget(normKey, category, extractedTriples);
   normalizeDenseInPlace(targetEmbed);
 
-  const otherConceptRows = db
-    .prepare(
-      `SELECT c.id, c.vec_json, e.embed_json
-       FROM brain_concepts c
-       LEFT JOIN brain_concept_embeddings e ON e.concept_id = c.id
-       WHERE c.id != ?
-       ORDER BY c.updated_at DESC
-       LIMIT 6`
-    )
-    .all(id) as unknown as Array<{ id: string; vec_json: string; embed_json: string | null }>;
-
-  const otherSparseNegs = otherConceptRows.map((r) => JSON.parse(r.vec_json) as SparseVector);
+  const allConcepts = loadConceptEntries(db);
+  const otherConcepts = allConcepts.filter((c) => c.id !== id).slice(0, 6);
+  const otherSparseNegs = otherConcepts.map((c) => c.xVec);
   const episodes = loadEpisodes(db).slice(0, 4);
   const bgNegatives = [
     deterministicSparseBackground(101),
@@ -2642,12 +3932,8 @@ export function teachOpenConcept(params: {
   const negatives = [...otherSparseNegs, ...episodes.map((e) => e.vec), ...bgNegatives];
 
   const negDenseEmbeds: Float64Array[] = [];
-  for (const r of otherConceptRows) {
-    if (r.embed_json) {
-      negDenseEmbeds.push(Float64Array.from(JSON.parse(r.embed_json) as number[]));
-    } else {
-      negDenseEmbeds.push(forwardSemanticMlp(mlp, JSON.parse(r.vec_json) as SparseVector).embed);
-    }
+  for (const c of otherConcepts) {
+    negDenseEmbeds.push(c.embed ? c.embed : forwardSemanticMlp(mlp, c.xVec).embed);
   }
   for (const ep of episodes) {
     negDenseEmbeds.push(forwardSemanticMlp(mlp, ep.vec).embed);
@@ -2738,17 +4024,13 @@ export function teachOpenConcept(params: {
       updateTarget: false,
     });
 
-    if (otherConceptRows.length > 0) {
-      const replayRow = otherConceptRows[s % otherConceptRows.length];
-      const replayX = JSON.parse(replayRow.vec_json) as SparseVector;
-      const replayTarget = replayRow.embed_json
-        ? Float64Array.from(JSON.parse(replayRow.embed_json) as number[])
-        : null;
-      if (replayTarget) {
+    if (otherConcepts.length > 0) {
+      const replayEntry = otherConcepts[s % otherConcepts.length];
+      if (replayEntry.embed) {
         backpropSemanticContrastiveStep({
           mlp,
-          xPos: replayX,
-          targetVec: replayTarget,
+          xPos: replayEntry.xVec,
+          targetVec: replayEntry.embed,
           negSparseVecs: [xVec],
           negTargetVecs: [targetEmbed],
           lr: mlpLr * 0.35,
@@ -2813,6 +4095,13 @@ export function teachOpenConcept(params: {
     now
   );
 
+  // Sadece anlamlı çıkarım üçlülerini kaydet (GENERAL gürültüsü yok; 3+ kelimelik tekil özel terimler güvenli kalır)
+  const structuredTriples = extractedTriples.filter((t) => t.relation !== 'GENERAL');
+  const factsLearned = upsertKnowledgeFacts(db, structuredTriples, id);
+  const allFacts = loadFacts(db);
+  const inferredFactsCount = factsLearned.length > 0 ? computeAllInferredFacts(allFacts).length : 0;
+  cachedConceptEntries = null;
+
   let transformerSync: {
     stepsRun: number;
     vocabSizeAfter: number;
@@ -2828,7 +4117,8 @@ export function teachOpenConcept(params: {
     generatedPreview: string;
   } | null = null;
 
-  if (params.syncTransformer !== false) {
+  // Varsayılan FALSE (hızlı & Vercel uyumlu); kullanıcı/test açıkça isterse senkronize eder
+  if (params.syncTransformer === true) {
     const trRes = teachOpenTextAndTrain({
       text: input,
       response: answer,
@@ -2851,7 +4141,8 @@ export function teachOpenConcept(params: {
     };
   }
 
-  const totalConcepts = (db.prepare('SELECT COUNT(*) AS cnt FROM brain_concepts').get() as { cnt: number }).cnt;
+  const totalConcepts = loadConceptEntries(db).length;
+  const durationMs = Number((performance.now() - startedAt).toFixed(1));
 
   return {
     concept: {
@@ -2873,7 +4164,108 @@ export function teachOpenConcept(params: {
     neuralWeightDelta,
     stepsRun: steps,
     totalConcepts,
+    factsLearned,
+    inferredFactsCount,
+    durationMs,
     transformerSync,
+  };
+}
+
+export function learnFromParagraph(params: {
+  text: string;
+  category?: string;
+  steps?: number;
+  syncTransformer?: boolean;
+}): {
+  factsLearned: KnowledgeFactRecord[];
+  inferredFacts: InferredFact[];
+  conceptsUpdated: number;
+  totalFacts: number;
+  totalConcepts: number;
+  durationMs: number;
+  summary: string;
+} {
+  const startedAt = performance.now();
+  const db = ensureBrainDb();
+  const text = params.text.trim();
+  if (text.length < 3) {
+    throw new Error('Öğretilecek metin en az 3 karakter olmalıdır.');
+  }
+  const category = (params.category?.trim() || 'bilgi').slice(0, 60);
+  const extracted = extractKnowledgeTriples(text, null);
+
+  if (extracted.length === 0) {
+    // Yapısal üçlü çıkmadıysa bile serbest cümle olarak sinir ağına öğret
+    const res = teachOpenConcept({
+      input: text.slice(0, 120),
+      answer: text,
+      category,
+      steps: params.steps ?? 6,
+      syncTransformer: params.syncTransformer === true,
+    });
+    const allFacts = loadFacts(db);
+    return {
+      factsLearned: res.factsLearned,
+      inferredFacts: computeAllInferredFacts(allFacts).slice(0, 24),
+      conceptsUpdated: 1,
+      totalFacts: allFacts.length,
+      totalConcepts: res.totalConcepts,
+      durationMs: Number((performance.now() - startedAt).toFixed(1)),
+      summary: '1 serbest bilgi kavramı sinir ağına öğretildi.',
+    };
+  }
+
+  const factsLearned = upsertKnowledgeFacts(db, extracted, null);
+  const grouped = new Map<string, { subject: string; triples: ExtractedTriple[] }>();
+  for (const t of extracted) {
+    const g = grouped.get(t.subjectNorm);
+    if (g) g.triples.push(t);
+    else grouped.set(t.subjectNorm, { subject: t.subject, triples: [t] });
+  }
+
+  let conceptsUpdated = 0;
+  for (const group of grouped.values()) {
+    const answerSummary = group.triples
+      .map((t) => {
+        if (t.relation === 'IS_A') return `bir ${t.object}`;
+        if (t.relation === 'HAS_PROPERTY') return `${t.object}`;
+        if (t.relation === 'CONTAINS') return `${t.object} içerir`;
+        if (t.relation === 'CAUSES') return t.object;
+        return t.object;
+      })
+      .join(', ');
+    teachOpenConcept({
+      input: group.subject,
+      answer: `${group.subject}: ${answerSummary}.`,
+      category,
+      steps: Math.min(8, Math.max(3, params.steps ?? 5)),
+      syncTransformer: false,
+    });
+    conceptsUpdated++;
+  }
+
+  if (params.syncTransformer === true) {
+    teachOpenTextAndTrain({
+      text: text.slice(0, 320),
+      response: extracted.map((t) => `${t.subject} ${t.object}`).join(', ').slice(0, 320),
+      steps: 4,
+      lr: 0.0055,
+    });
+  }
+
+  const allFacts = loadFacts(db);
+  const inferredFacts = computeAllInferredFacts(allFacts);
+  const totalConcepts = loadConceptEntries(db).length;
+  const durationMs = Number((performance.now() - startedAt).toFixed(1));
+
+  return {
+    factsLearned,
+    inferredFacts: inferredFacts.slice(0, 30),
+    conceptsUpdated,
+    totalFacts: allFacts.length,
+    totalConcepts,
+    durationMs,
+    summary: `${factsLearned.length} bilgi bağı çıkarıldı, ${inferredFacts.length} yeni dolaylı çıkarım üretildi (${conceptsUpdated} kavram güncellendi).`,
   };
 }
 
@@ -2884,8 +4276,13 @@ export function askOpenBrain(params: {
   query: string;
   known: boolean;
   source: 'open-concept' | 'code-intelligence' | 'unknown';
+  reasoningMode: 'inferred' | 'composed' | 'recalled' | 'code' | 'unknown';
+  reasoningChain: string[];
+  matchedFacts: InferredFact[];
+  relatedConcepts: Array<{ inputText: string; category: string; similarity: number }>;
   confidence: number;
   answer: string;
+  durationMs: number;
   matchedConcept: (OpenConceptRecord & { score: number; neuralSimilarity: number; denseNeuralSimilarity: number }) | null;
   conceptCandidates: Array<OpenConceptRecord & { score: number; neuralSimilarity: number; denseNeuralSimilarity: number }>;
   codeFallback: {
@@ -2896,6 +4293,7 @@ export function askOpenBrain(params: {
   } | null;
   gptContinuation: string | null;
 } {
+  const startedAt = performance.now();
   const db = ensureBrainDb();
   const query = params.query.trim();
   const qTokens = tokenizeAndStem(query);
@@ -2903,38 +4301,26 @@ export function askOpenBrain(params: {
   const mlp = loadSemanticMlp(db);
   const qDense = forwardSemanticMlp(mlp, qVec).embed;
 
-  const rows = db
-    .prepare(
-      `SELECT c.*, e.embed_json
-       FROM brain_concepts c
-       LEFT JOIN brain_concept_embeddings e ON e.concept_id = c.id
-       ORDER BY c.updated_at DESC`
-    )
-    .all() as unknown as Array<StoredConceptRow & { embed_json: string | null }>;
-
+  const entries = loadConceptEntries(db);
   const scoredConcepts: Array<
     OpenConceptRecord & { score: number; neuralSimilarity: number; denseNeuralSimilarity: number }
   > = [];
 
-  for (const r of rows) {
-    const protoVec = sparseToDense64(JSON.parse(r.proto_weights_json) as SparseVector);
-    const sparseSim = Math.max(0, cosineSparseDense(qVec, protoVec));
-    const conceptEmbed = r.embed_json
-      ? Float64Array.from(JSON.parse(r.embed_json) as number[])
-      : forwardSemanticMlp(mlp, JSON.parse(r.vec_json) as SparseVector).embed;
+  for (const c of entries) {
+    const sparseSim = Math.max(0, cosineSparseDense(qVec, c.protoDense));
+    const conceptEmbed = c.embed ?? forwardSemanticMlp(mlp, c.xVec).embed;
     const denseSim = Math.max(0, dotDense(qDense, conceptEmbed));
 
-    // Yalnızca öğrenilmiş sinir ağı geometrisi ve prototip kosinüsü (birebir/substring kestirmesi yok)
     const score = Number(Math.min(1, 0.65 * denseSim + 0.35 * sparseSim).toFixed(4));
     scoredConcepts.push({
-      id: r.id,
-      inputText: r.input_text,
-      answerText: r.answer_text,
-      category: r.category,
-      trainedCount: r.trained_count,
-      lastLoss: r.last_loss,
-      createdAt: r.created_at,
-      updatedAt: r.updated_at,
+      id: c.id,
+      inputText: c.inputText,
+      answerText: c.answerText,
+      category: c.category,
+      trainedCount: c.trainedCount,
+      lastLoss: c.lastLoss,
+      createdAt: c.createdAt,
+      updatedAt: c.updatedAt,
       score,
       neuralSimilarity: Number(sparseSim.toFixed(4)),
       denseNeuralSimilarity: Number(denseSim.toFixed(4)),
@@ -2944,8 +4330,18 @@ export function askOpenBrain(params: {
   scoredConcepts.sort((a, b) => b.score - a.score);
   const bestConcept = scoredConcepts[0] ?? null;
 
+  const relatedConcepts = scoredConcepts
+    .filter((c) => c.denseNeuralSimilarity >= 0.25)
+    .slice(0, 4)
+    .map((c) => ({
+      inputText: c.inputText,
+      category: c.category,
+      similarity: c.denseNeuralSimilarity,
+    }));
+
+  // Varsayılan FALSE (milisaniyede yanıt & Vercel uyumlu); açıkça istenirse GPT devamı üretir
   const gptContinuation =
-    params.includeGpt !== false
+    params.includeGpt === true
       ? generateWithTransformer({
           prompt: query,
           maxNewTokens: 12,
@@ -2955,14 +4351,21 @@ export function askOpenBrain(params: {
         }).fullText
       : null;
 
-  // 1. Önce öğrenilmiş 2-katmanlı sinirsel anlamsal uzayda eşiği geçen kavram var mı?
-  if (bestConcept && bestConcept.score >= 0.48) {
+  // 1. Önce bilgi çizgesi üzerinde çok adımlı çıkarım / karşılaştırma / tersine arama / evet-hayır dene
+  const facts = loadFacts(db);
+  const reasoning = reasonOverKnowledgeGraph(query, facts);
+  if (reasoning) {
     return {
       query,
       known: true,
       source: 'open-concept',
-      confidence: bestConcept.score,
-      answer: bestConcept.answerText,
+      reasoningMode: reasoning.reasoningMode,
+      reasoningChain: reasoning.reasoningChain,
+      matchedFacts: reasoning.matchedFacts,
+      relatedConcepts,
+      confidence: reasoning.confidence,
+      answer: reasoning.answer,
+      durationMs: Number((performance.now() - startedAt).toFixed(1)),
       matchedConcept: bestConcept,
       conceptCandidates: scoredConcepts.slice(0, 5),
       codeFallback: null,
@@ -2970,7 +4373,27 @@ export function askOpenBrain(params: {
     };
   }
 
-  // 2. Aksi hâlde kod zekası sınıfı gerçekten anlamlı bir kod girdisi mi yoksa bilinmeyen serbest metin mi?
+  // 2. Öğrenilmiş 2-katmanlı sinirsel anlamsal uzayda eşiği geçen kavram var mı?
+  if (bestConcept && bestConcept.score >= 0.48) {
+    return {
+      query,
+      known: true,
+      source: 'open-concept',
+      reasoningMode: 'recalled',
+      reasoningChain: [],
+      matchedFacts: [],
+      relatedConcepts,
+      confidence: bestConcept.score,
+      answer: bestConcept.answerText,
+      durationMs: Number((performance.now() - startedAt).toFixed(1)),
+      matchedConcept: bestConcept,
+      conceptCandidates: scoredConcepts.slice(0, 5),
+      codeFallback: null,
+      gptContinuation,
+    };
+  }
+
+  // 3. Kod zekası eşleşmesi
   const pred = predictIntentWithBrain(query, 3);
   const topCode = pred.topCandidates[0];
   const topEp = pred.recalled[0];
@@ -2989,8 +4412,13 @@ export function askOpenBrain(params: {
       query,
       known: true,
       source: 'code-intelligence',
+      reasoningMode: 'code',
+      reasoningChain: [],
+      matchedFacts: [],
+      relatedConcepts,
       confidence: Number(topCode.probability.toFixed(4)),
       answer: `[Nesil ${pred.generation}] Kod zekası eşleşmesi: ${topCode.language} / ${topCode.archetype} (olasılık %${Math.round(topCode.probability * 100)}).${topEp ? ` En yakın örnek: "${topEp.title}".` : ''}`,
+      durationMs: Number((performance.now() - startedAt).toFixed(1)),
       matchedConcept: null,
       conceptCandidates: scoredConcepts.slice(0, 5),
       codeFallback: {
@@ -3003,13 +4431,18 @@ export function askOpenBrain(params: {
     };
   }
 
-  // 3. Dürüst Open-Set Reddi: bilmediğini açıkça söyler ve canlı öğretmeye davet eder!
+  // 4. Dürüst Open-Set Reddi
   return {
     query,
     known: false,
     source: 'unknown',
+    reasoningMode: 'unknown',
+    reasoningChain: [],
+    matchedFacts: [],
+    relatedConcepts,
     confidence: bestConcept ? bestConcept.score : 0,
-    answer: `Bu ifade ("${query}") henüz ne 2-katmanlı sinirsel kavram hafızamda ne de kod eğitim kümemde öğretilmiş. Canlı Öğret formundan istediğiniz kavramı yazıp gerçek gradyan inişiyle öğretebilirsiniz.`,
+    answer: `Bu ifade ("${query}") henüz öğretilmemiş. Üstteki kutudan serbest metin olarak yazıp hemen öğretebilirsiniz.`,
+    durationMs: Number((performance.now() - startedAt).toFixed(1)),
     matchedConcept: null,
     conceptCandidates: scoredConcepts.slice(0, 5),
     codeFallback: null,
