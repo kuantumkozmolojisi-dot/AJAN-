@@ -2259,7 +2259,8 @@ test('50. FlashAttention-2 O(T) matematiksel eşdeğerliği, 11.520 token (45× 
     longCtx.flashBytesAllocated,
     11520 * 384 * Float64Array.BYTES_PER_ELEMENT +
       8 * 11520 * Float64Array.BYTES_PER_ELEMENT +
-      2 * 32 * 64 * Float64Array.BYTES_PER_ELEMENT
+      2 * 32 * 64 * Float64Array.BYTES_PER_ELEMENT +
+      2 * 32 * Float64Array.BYTES_PER_ELEMENT
   );
   assert.ok(longCtx.memorySavedPct > 99, `Beklenen >%99 bellek tasarrufu, gelen: ${longCtx.memorySavedPct}`);
   assert.ok(longCtx.flashBytesAllocated < longCtx.denseEquivalentBytes);
