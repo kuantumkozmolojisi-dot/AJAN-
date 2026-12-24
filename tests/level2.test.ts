@@ -2223,7 +2223,7 @@ test('50. FlashAttention-2 O(T) matematiksel eşdeğerliği, 11.520 token (45× 
   const twelveStepLrs = Array.from({ length: 12 }, (_, step) => computeWsdLr(step, 12, 0.01));
   assert.ok(twelveStepLrs.every(Number.isFinite));
   assert.ok(Math.abs(twelveStepLrs[11] - 0.0005) < 1e-12);
-  assert.ok(twelveStepLrs[10] >= twelveStepLrs[11]);
+  assert.ok(twelveStepLrs[9] > twelveStepLrs[10] && twelveStepLrs[10] > twelveStepLrs[11]);
   assert.ok(Math.abs(computeWsdLr(1, 2, 0.01) - 0.0005) < 1e-12);
 
   // 1. FlashAttention-2 Online-Softmax vs O(T^2) Standart Dikkat birebir eşdeğerlik (forward, dQ, dK, dV)
