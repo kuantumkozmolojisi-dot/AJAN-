@@ -29,6 +29,7 @@ interface MoeStatusSnapshot {
   } | null;
   vocabSize: number;
   totalParameters: number;
+  allocatedParameterCount: number;
   activeParametersPerToken: number;
   paramMultiplierVsFrontier256: number;
   contextMultiplierVsFrontier256: number;
