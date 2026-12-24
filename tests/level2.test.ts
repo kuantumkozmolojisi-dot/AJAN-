@@ -2303,7 +2303,7 @@ test('50. FlashAttention-2 O(T) matematiksel eşdeğerliği, 11.520 token (45× 
   assert.equal(restoredBlocks[0].length, 64);
 });
 
-test('51. 45×+ Sparse MoE (211.7M+ param, 11.520 ctx) Float32/Adafactor/Muon eğitimi, gerçek Ring All-Reduce + ZeRO-Stage-2, 3D Küme Planı, Bradley-Terry RM ve GRPO hizalama doğrulanır', async () => {
+test('51. 45×+ Sparse MoE (211.7M+ param, 11.520 ctx) Float32/Adafactor/Muon eğitimi, Ring All-Reduce + ZeRO-2 optimizer-state sharding, 3D Küme Planı, Bradley-Terry RM ve GRPO hizalama doğrulanır', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-frontier45-'));
   const dbPath = path.join(tmpDir, 'transformer_frontier45.db');
   const prevPath = process.env.TRANSFORMER_DB_PATH;
