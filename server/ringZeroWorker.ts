@@ -124,7 +124,7 @@ function ensureWorkerState(cfg: TransformerConfig, vocabSize: number, totalLen: 
   wWeights = initWeights(cfg, vocabSize, 1);
   wGrads = createZeroGrads(wWeights);
   flatGradBuf = new Float64Array(totalLen);
-  // ZeRO-Stage-2: her işçi YALNIZCA toplam optimize edici durumlarının 1/W kadarını tutar!
+  // ZeRO-2-style optimizer state: each worker holds only its 1/W Adam-moment shard; gradient scratch stays full-sized.
   zero2M = new Float64Array(ownerLen);
   zero2V = new Float64Array(ownerLen);
   cachedKey = key;
