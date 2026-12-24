@@ -197,6 +197,8 @@ interface GrpoResponse {
   clipEps: number;
   meanRewardBefore: number;
   meanRewardAfter: number;
+  objectiveLossBefore: number;
+  objectiveLossAfter: number;
   meanKlDiv: number;
   maxInitialRatioError: number;
   gradNorm: number;
@@ -1069,7 +1071,10 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
                 Ortalama Ödül: <b>{grpoRes.meanRewardBefore.toFixed(4)} → {grpoRes.meanRewardAfter.toFixed(4)}</b>
               </div>
               <div>
-                Ortalama Schulman KL: <b>{grpoRes.meanKlDiv.toFixed(5)}</b>
+                Ortalama KL: <b>{grpoRes.meanKlDiv.toFixed(5)}</b>
+              </div>
+              <div>
+                GRPO Objective: <b>{grpoRes.objectiveLossBefore.toFixed(5)} → {grpoRes.objectiveLossAfter.toFixed(5)}</b>
               </div>
               <div>
                 Gradyan Normu: <b>{grpoRes.gradNorm.toFixed(4)}</b>
