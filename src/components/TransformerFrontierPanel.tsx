@@ -617,10 +617,10 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
         {moeStatus && (
           <div className="mt-3 grid grid-cols-2 gap-2.5 rounded-md border border-[#E2E5EA] bg-[#FAFBFD] p-3 font-mono text-[11px] tabular-nums sm:grid-cols-5">
             <div>
-              <div className="text-[10px] text-[#64748B]">Toplam / Aktif Param</div>
+              <div className="text-[10px] text-[#64748B]">Formül / Ayrılan / Token Başına Aktif</div>
               <div className="font-bold text-[#111827]">
                 {moeStatus.initialized
-                  ? `${(moeStatus.totalParameters / 1e6).toFixed(2)}M / ${(moeStatus.activeParametersPerToken / 1e6).toFixed(2)}M`
+                  ? `${(moeStatus.totalParameters / 1e6).toFixed(2)}M / ${(moeStatus.allocatedParameterCount / 1e6).toFixed(2)}M / ${(moeStatus.activeParametersPerToken / 1e6).toFixed(2)}M`
                   : 'Belleğe Yüklenmedi'}
               </div>
             </div>
