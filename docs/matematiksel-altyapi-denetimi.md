@@ -82,7 +82,7 @@ Bu tanımla teorik çalışma alanı farkı yaklaşık **%99,576** olur. Bu, for
 - Tam nedensel dikkat: bellek (O(TD+HT+B_rB_c)), hesaplama (O(T^2H d)).
 - 256-token kayan pencere: bellek yine doğrusal, hesaplama yaklaşık (O(T\times256\times H d)).
 
-Uzun dizi stres testi açıkça `windowSize: 256` kullanır. Ayrı küçük dizi referans testi tam nedensel forward ve backward sonuçlarını yoğun referansla karşılaştırır. Kodda ileri ve geri yayılım farkları için (10^{-10}) eşiğiyle regresyon testleri vardır; bu ortamda test komutu çalıştırılamadığı için bu eşiklerin CI tarafından geçtiği iddia edilmemektedir.
+Uzun dizi stres testi açıkça `windowSize: 256` kullanır. Ayrı küçük dizi referans testi tam nedensel forward ve backward sonuçlarını yoğun referansla karşılaştırır. Bu, CPU üzerinde çalışan Float64 TypeScript referans çekirdeğidir; NVIDIA CUDA fused FlashAttention kernel'i değildir. Kodda ileri ve geri yayılım farkları için (10^{-10}) eşiğiyle regresyon testleri vardır; bu ortamda test komutu çalıştırılamadığı için bu eşiklerin CI tarafından geçtiği iddia edilmemektedir.
 
 Girdi şekilleri, pozitif boyutlar, GQA head bölünebilirliği, ölçek ve tile/window parametreleri artık çalıştırma öncesinde doğrulanır.
 
@@ -151,7 +151,9 @@ Bu, ağ topolojisi/latency benchmark'ı değildir; yalnızca algoritmaların top
 
 Aktivasyon rezervi sabit bir planlama girdisidir; gerçek model, batch, sequence length ve checkpointing'e göre ayrıca ölçülmelidir. Stage 1/2/3 için ağırlık, gradyan ve optimizer dilimleme formülleri ayrıştırıldı. TP×PP mevcut GPU sayısını aşarsa plan reddedilir; bölünmeyen topolojide kullanılmayan GPU sayısı gösterilir. Roofline hesabı artık istenen GPU sayısı yerine gerçekten kullanılan GPU sayısını temel alır. FSDP2 reduce dtype FP32 olduğundan ring iletişim hesabında gradyan başına 4 bayt kullanılır.
 
-H100 süre tahmini (6ND) FLOP, 989 TFLOP/s tepe ve varsayımsal MFU/pipeline bubble katsayılarına dayanır. Gerçek benchmark değildir. Üretilen PyTorch FSDP2 dosyası bir **başlangıç iskeletidir**; model, optimizer, veri yükleyici ve gerçek `fully_shard` sarmalama adımları tamamlanmış bir eğitim uygulaması değildir.
+H100 süre tahmini (6ND) FLOP, 989 TFLOP/s tepe ve varsayımsal MFU/pipeline bubble katsayılarına dayanır. Bu dense-model hesabında MoE aktif-parametre FLOP'u ayrıca kullanılmaz; gerçek benchmark değildir. Ring gecikme hesabı DP grubunu kapsar; TP/PP kolektif iletişimi, ağ tıkanıklığı ve eşzamanlı trafik modellenmez. Üretilen PyTorch FSDP2 dosyası bir **başlangıç iskeletidir**; model, optimizer, veri yükleyici ve gerçek `fully_shard` sarmalama adımları tamamlanmış bir eğitim uygulaması değildir.
+
+MoE Chinchilla önerisi (20\times\) token/aktif-parametre sezgisel kuralını kullanır. Bu, yoğun modeller için yayımlanan ölçekleme kuralının MoE aktif-parametrelerine uyarlanmış bir tahminidir; bu kod tabanında ampirik olarak optimize edilmiş MoE ölçekleme yasası değildir.
 
 ## 5. GRPO oran ve KL doğruluğu
 
