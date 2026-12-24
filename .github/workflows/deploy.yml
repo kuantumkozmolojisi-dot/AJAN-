@@ -2,7 +2,7 @@ name: CI - Quality & Build Check
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "feature/ajan-modern-studio-20261224"]
   pull_request:
     branches: ["main"]
   workflow_dispatch:
