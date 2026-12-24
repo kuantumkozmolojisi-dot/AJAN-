@@ -38,6 +38,7 @@ import {
 import {
   betaCredibleStats,
   computeGraphMathMetrics,
+  enqueueLearningTopic,
   exploreWordConnections,
   getLearningCenterStatus,
   ingestTextIntoLearningCenter,
@@ -443,6 +444,26 @@ export async function unifiedThinkAndLearn(params: {
   }
   if (logicResult?.fallacyCheck.hasFallacyRisk && deep && deep.fallacies.length > 0) {
     unifiedContent = `${unifiedContent}\n\nAkıl yürütme uyarısı (${deep.fallacies[0].label}): ${deep.fallacies[0].note}`;
+  }
+
+  // If assistant doesn't know the topic and deep logic didn't resolve it, automatically enqueue it for autonomous discovery!
+  if (assistant.kind === 'unknown' && message.length >= 3 && !hasHighSignalDeepLogic) {
+    try {
+      enqueueLearningTopic(message, 'Auto Chat Discovery', 16);
+      const cycle = await runAutonomousLearningCycle({ count: 1, trigger: 'manual', respectQuota: false });
+      const learned = cycle.items[0];
+      if (learned) {
+        unifiedContent = `"${message}" için verim yoktu, hemen otomatik keşif kuyruğuna ekledim ve öğrendim:\n\n${learned.summary} (+${learned.factsExtracted} bağ, +${learned.connectionsAdded} SPPMI bağı, +${learned.logicRulesAdded} mantık kuralı).`;
+        unifiedKind = 'discover';
+        newTopicsQueued = learned.newTopicsDiscovered;
+      } else {
+        unifiedContent = `"${message}" hakkında hafızamda yeterli veri bulunamadı. Bu konuyu otomatik keşif kuyruğuna ekledim — arka plandaki otomasyon döngüsü ilk fırsatta bu konuyu tarayıp öğrenecektir.`;
+        unifiedKind = 'unknown';
+        newTopicsQueued = [message];
+      }
+    } catch {
+      // fallback if enqueue fails
+    }
   }
 
   // Merge unified reasoning trace
