@@ -1,0 +1,14 @@
+.git
+.github
+.aistudio
+node_modules
+dist
+data
+*.db
+*.db-wal
+*.db-shm
+coverage
+tests
+public/assets/aistudio
+security_spec.md
+bun.lock

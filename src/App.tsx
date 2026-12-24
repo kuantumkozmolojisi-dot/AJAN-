@@ -158,30 +158,44 @@ export default function App() {
     }
   }, [code]);
 
-  useEffect(() => {
-    fetchJsonSafe<{
-      ok?: boolean;
-      deepAnalysisAvailable?: boolean;
-      model?: string;
-    }>('/api/health')
-      .then(({ data }) => {
-        if (data?.ok) {
-          setBackendAvailable(true);
-          const hasDeep = Boolean(data.deepAnalysisAvailable);
-          setDeepAvailable(hasDeep);
-          setHealthModel(data.model || '');
-          if (hasDeep) {
-            setEngineMode('hybrid');
+  const [healthChecking, setHealthChecking] = useState<boolean>(false);
+
+  const checkBackendHealth = async (maxAttempts = 3) => {
+    setHealthChecking(true);
+    try {
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          const { data } = await fetchJsonSafe<{
+            ok?: boolean;
+            deepAnalysisAvailable?: boolean;
+            model?: string;
+          }>('/api/health');
+          if (data?.ok) {
+            setBackendAvailable(true);
+            const hasDeep = Boolean(data.deepAnalysisAvailable);
+            setDeepAvailable(hasDeep);
+            setHealthModel(data.model || '');
+            if (hasDeep) {
+              setEngineMode('hybrid');
+            }
+            return;
           }
-        } else {
-          setBackendAvailable(false);
-          setDeepAvailable(false);
+        } catch {
+          if (attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 900 * attempt));
+            continue;
+          }
         }
-      })
-      .catch(() => {
-        setBackendAvailable(false);
-        setDeepAvailable(false);
-      });
+      }
+      setBackendAvailable(false);
+      setDeepAvailable(false);
+    } finally {
+      setHealthChecking(false);
+    }
+  };
+
+  useEffect(() => {
+    void checkBackendHealth(3);
   }, []);
 
   useEffect(() => {
@@ -547,10 +561,20 @@ export default function App() {
 
       <main className="mx-auto w-full max-w-[1520px] flex-1 px-4 py-5 sm:px-6">
         {!backendAvailable && (
-          <div className="mb-4 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-xs text-[#991B1B]">
-            <strong>Sunucu Bağlantısı Yok:</strong> <code className="font-mono">/api/health</code> yanıt
-            vermediği için sunucu tabanlı SQLite sinirsel eğitim ve A1–A7 analiz hatları devre dışıdır.
-            Sistem sahte sonuç üretmez.
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-xs text-[#991B1B]">
+            <div>
+              <strong>Sunucu Bağlantısı Yok:</strong> <code className="font-mono">/api/health</code> yanıt
+              vermediği için sunucu tabanlı SQLite sinirsel eğitim ve A1–A7 analiz hatları devre dışıdır.
+              Sistem sahte sonuç üretmez.
+            </div>
+            <button
+              type="button"
+              disabled={healthChecking}
+              onClick={() => void checkBackendHealth(2)}
+              className="whitespace-nowrap rounded-lg border border-[#FCA5A5] bg-white px-3 py-1 font-semibold text-[#991B1B] hover:bg-[#FEF2F2] disabled:opacity-50"
+            >
+              {healthChecking ? 'Bağlanıyor…' : 'Yeniden Bağlan'}
+            </button>
           </div>
         )}
 

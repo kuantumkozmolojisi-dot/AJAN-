@@ -8,7 +8,7 @@ const projectRoot = import.meta.dirname;
 
 export default defineConfig(() => {
   return {
-    base: './',
+    base: '/',
     plugins: [
       react(),
       tailwindcss(),

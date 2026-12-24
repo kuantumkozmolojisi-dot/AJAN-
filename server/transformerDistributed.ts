@@ -7,7 +7,9 @@
  * güncelleme SONRASINDA yeniden ileri yayılım yapılarak dürüstçe ölçülür.
  */
 
+import fs from 'node:fs';
 import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import {
   DEFAULT_CONFIG,
@@ -138,6 +140,15 @@ function buildSafeWorkerExecArgv(): string[] {
   return out;
 }
 
+function isServerlessRuntime(): boolean {
+  return Boolean(
+    process.env.VERCEL ||
+      process.env.VERCEL_ENV ||
+      process.env.NOW_REGION ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME
+  );
+}
+
 class DistributedWorkerPool {
   private readonly workers: Worker[] = [];
   private nextJobId = 1;
@@ -146,9 +157,16 @@ class DistributedWorkerPool {
   constructor(count: number) {
     try {
       const workerUrl = new URL('./distributedWorker.ts', import.meta.url);
+      if (isServerlessRuntime() || !fs.existsSync(fileURLToPath(workerUrl))) {
+        this.workerBroken = true;
+        return;
+      }
       const execArgv = buildSafeWorkerExecArgv();
       for (let i = 0; i < count; i++) {
         const w = new Worker(workerUrl, { execArgv });
+        w.on('error', () => {
+          this.workerBroken = true;
+        });
         this.workers.push(w);
       }
     } catch {

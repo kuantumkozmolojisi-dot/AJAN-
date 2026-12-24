@@ -8,7 +8,9 @@
  *     & Öğrenilebilir Bradley-Terry Ödül Modeli
  */
 
+import fs from 'node:fs';
 import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { MessageChannel, Worker } from 'node:worker_threads';
 import {
   DEFAULT_CORPUS,
@@ -582,17 +584,39 @@ export function initMoeModel(presetId: MoePresetId = 'moe-205m-45x'): MoeStatusS
   // Önce varsa eski ağır MoE modelini serbest bırak
   activeMoe = null;
 
-  const tokenEmb = new Float32Array(V * D);
-  fillRandomNormal32(tokenEmb, 0.02, seedBox);
-  const rmsFGamma = new Float32Array(D);
-  rmsFGamma.fill(1);
-  const lmHeadW = new Float32Array(D * V);
-  fillRandomNormal32(lmHeadW, 1 / Math.sqrt(D), seedBox);
-  const lmHeadB = new Float32Array(V);
+  const isServerless = Boolean(
+    process.env.VERCEL ||
+      process.env.VERCEL_ENV ||
+      process.env.NOW_REGION ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME
+  );
+  if (isServerless && cfg.presetId === 'moe-205m-45x') {
+    const est = estimateMoeParameters(cfg, V);
+    const neededBytes = est.total * 4 * 1.25;
+    const totalBytes = os.totalmem();
+    if (totalBytes > 0 && totalBytes < neededBytes) {
+      throw new Error(
+        `Sunucu belleği (${Math.round(totalBytes / 1048576)} MB) 45× Sparse MoE (211M+ Float32) için yetersiz; lütfen Kompakt Sparse MoE (moe-64m) önayarını kullanın.`
+      );
+    }
+  }
 
+  let tokenEmb: Float32Array;
+  let rmsFGamma: Float32Array;
+  let lmHeadW: Float32Array;
+  let lmHeadB: Float32Array;
   const layers: MoeLayerWeights<Float32Array>[] = [];
   const adafactorLayers: MoeAdafactorLayerState[] = [];
   const qDim = cfg.nHeads * cfg.headDim;
+
+  try {
+    tokenEmb = new Float32Array(V * D);
+    fillRandomNormal32(tokenEmb, 0.02, seedBox);
+    rmsFGamma = new Float32Array(D);
+    rmsFGamma.fill(1);
+    lmHeadW = new Float32Array(D * V);
+    fillRandomNormal32(lmHeadW, 1 / Math.sqrt(D), seedBox);
+    lmHeadB = new Float32Array(V);
 
   for (let l = 0; l < cfg.nLayers; l++) {
     const rms1Gamma = new Float32Array(D);
@@ -692,6 +716,15 @@ export function initMoeModel(presetId: MoePresetId = 'moe-205m-45x'): MoeStatusS
   };
 
   return getMoeStatus();
+  } catch (err) {
+    activeMoe = null;
+    if (err instanceof RangeError) {
+      throw new Error(
+        `Bellek sınırı nedeniyle ${cfg.presetId} MoE ağırlıkları ayrılamadı; lütfen Kompakt Sparse MoE (moe-64m) seçin.`
+      );
+    }
+    throw err;
+  }
 }
 
 export function getMoeStatus(): MoeStatusSnapshot {
@@ -2066,11 +2099,23 @@ export async function runRingZero2DistributedTrain(params: {
   let totalRingCommMs = 0;
   let zero2OptBytesPerWorker = 0;
 
-  let workersOk = true;
-  try {
-    for (let i = 0; i < workersUsed; i++) {
-      workers.push(new Worker(workerUrl, { execArgv }));
-    }
+  const isServerless = Boolean(
+    process.env.VERCEL ||
+      process.env.VERCEL_ENV ||
+      process.env.NOW_REGION ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME
+  );
+  const workerFileExists = !isServerless && fs.existsSync(fileURLToPath(workerUrl));
+  let workersOk = workerFileExists;
+  if (workersOk) {
+    try {
+      for (let i = 0; i < workersUsed; i++) {
+        const w = new Worker(workerUrl, { execArgv });
+        w.on('error', () => {
+          workersOk = false;
+        });
+        workers.push(w);
+      }
     const channels = Array.from({ length: workersUsed }, () => new MessageChannel());
 
     await Promise.all(
@@ -2147,10 +2192,11 @@ export async function runRingZero2DistributedTrain(params: {
         flatWeights = stepRes[0].updatedFlatWeights;
       }
     }
-  } catch {
-    workersOk = false;
-  } finally {
-    await Promise.all(workers.map((w) => w.terminate().catch(() => 0)));
+    } catch {
+      workersOk = false;
+    } finally {
+      await Promise.all(workers.map((w) => w.terminate().catch(() => 0)));
+    }
   }
 
   if (!workersOk) {

@@ -2607,6 +2607,117 @@ test('54. Gerçek öğrenme kanıtı (2-katmanlı SiLU MLP ağırlık değişimi
   }
 });
 
+test('55. Vercel serverless uyumluluğu: api/index.ts işleyicisi, JSON 404 koruması, VERCEL=1 işçi yedeği, TS tip denetimi ve yapılandırma bütünlüğü doğrulanır', async () => {
+  const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')) as {
+    engines?: { node?: string };
+    scripts?: { start?: string; build?: string };
+    dependencies?: Record<string, string>;
+  };
+  assert.equal(pkgJson.engines?.node, '22.x');
+  assert.equal(pkgJson.scripts?.start, 'node server.ts');
+  assert.ok(pkgJson.dependencies?.esbuild, 'esbuild Vercel çalışma zamanı için dependencies içinde olmalı');
+  assert.ok(pkgJson.dependencies?.typescript, 'typescript Vercel çalışma zamanı için dependencies içinde olmalı');
+
+  const vercelJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf8')) as {
+    functions?: Record<string, { maxDuration?: number }>;
+    rewrites?: Array<{ source: string; destination: string }>;
+  };
+  assert.equal(vercelJson.functions?.['api/index.ts']?.maxDuration, 60);
+  assert.ok(vercelJson.rewrites?.some((r) => r.source === '/api/(.*)' && r.destination === '/api/index.ts'));
+
+  const tsconfigJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'tsconfig.json'), 'utf8')) as {
+    compilerOptions?: { allowImportingTsExtensions?: boolean };
+    include?: string[];
+  };
+  assert.notEqual(tsconfigJson.compilerOptions?.allowImportingTsExtensions, true);
+  assert.ok(tsconfigJson.include?.includes('api/**/*.ts'));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vercel-compat-'));
+  const trDbPath = path.join(tmpDir, 'tr_vercel.db');
+  const brDbPath = path.join(tmpDir, 'br_vercel.db');
+  const prevVercel = process.env.VERCEL;
+  const prevTrPath = process.env.TRANSFORMER_DB_PATH;
+  const prevBrPath = process.env.BRAIN_DB_PATH;
+
+  process.env.VERCEL = '1';
+  resetTransformerDbForTests(trDbPath);
+  resetBrainDbForTests(brDbPath);
+
+  try {
+    const apiMod = await import('../api/index.ts');
+    assert.equal(apiMod.maxDuration, 60);
+    assert.equal(typeof apiMod.default, 'function');
+
+    const server = http.createServer((req, res) => {
+      void apiMod.default(req as never, res as never);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== 'string');
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+      const resHealth = await fetch(`${baseUrl}/api/health`);
+      assert.equal(resHealth.status, 200);
+      const healthJson = (await resHealth.json()) as { ok: boolean; sandbox?: { nodePermission?: boolean } };
+      assert.equal(healthJson.ok, true);
+      assert.equal(typeof healthJson.sandbox?.nodePermission, 'boolean');
+
+      const resBrain = await fetch(`${baseUrl}/api/brain/status`);
+      assert.equal(resBrain.status, 200);
+
+      const resTr = await fetch(`${baseUrl}/api/transformer/status`);
+      assert.equal(resTr.status, 200);
+      const trJson = (await resTr.json()) as { totalParameters: number };
+      assert.ok(trJson.totalParameters > 4_000_000);
+
+      const resNotFound = await fetch(`${baseUrl}/api/olmayan-uc-nokta`);
+      assert.equal(resNotFound.status, 404);
+      const notFoundJson = (await resNotFound.json()) as { error: string };
+      assert.ok(notFoundJson.error.includes('bulunamadı'));
+
+      const resAuth = await fetch(`${baseUrl}/api/terminal/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(resAuth.status, 401);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    // VERCEL=1 altında işçi parçacığı olmadan in-process All-Reduce yedek akışı çökmeden çalışmalı
+    const distRes = await runDistributedPretrain({
+      steps: 2,
+      numWorkers: 2,
+      microBatchSize: 1,
+      lr: 0.004,
+      gradientCheckpointing: true,
+    });
+    assert.equal(distRes.stepsRun, 2);
+
+    const zeroRes = await runRingZero2DistributedTrain({
+      steps: 2,
+      numWorkers: 2,
+      microBatchSize: 1,
+      lr: 0.004,
+    });
+    assert.equal(zeroRes.stepsRun, 2);
+
+    // TypeScript tip kontrolü Vercel altında da deterministik hata yakalamalı
+    const tsCheck = await runA1StaticDiscovery('const sayi: number = "metin";\nconsole.log(sayi);', 'TypeScript');
+    assert.ok(tsCheck.findings.some((f) => f.ruleId === 'TS2322'));
+  } finally {
+    if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
+    else delete process.env.VERCEL;
+    resetTransformerDbForTests(prevTrPath);
+    resetBrainDbForTests(prevBrPath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 
 
 

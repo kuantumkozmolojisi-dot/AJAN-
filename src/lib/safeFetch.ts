@@ -3,7 +3,12 @@ export async function fetchJsonSafe<T = unknown>(
   init?: RequestInit
 ): Promise<{ ok: boolean; status: number; data: T }> {
   const res = await fetch(input, init);
-  const rawText = await res.text();
+  let rawText = '';
+  try {
+    rawText = await res.text();
+  } catch {
+    throw new Error(`Sunucu yanıt gövdesi okunamadı (HTTP ${res.status}).`);
+  }
 
   if (!rawText) {
     if (!res.ok) {
@@ -17,8 +22,22 @@ export async function fetchJsonSafe<T = unknown>(
     parsed = JSON.parse(rawText);
   } catch {
     const snippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 140);
+    if (res.status === 504 || /FUNCTION_INVOCATION_TIMEOUT|Task timed out/i.test(rawText)) {
+      throw new Error(
+        `Sunucu yanıt süresi doldu (HTTP ${res.status}). İlk soğuk başlatma sonrası Yenile butonuna basarak tekrar deneyin.`
+      );
+    }
+    if (
+      res.status === 404 ||
+      res.status === 502 ||
+      /The page could not be found|FUNCTION_INVOCATION_FAILED/i.test(rawText)
+    ) {
+      throw new Error(
+        `Vercel API işlevi yanıt veremedi (HTTP ${res.status}): "${snippet}".`
+      );
+    }
     throw new Error(
-      `Sunucudan geçersiz JSON yanıtı alındı (HTTP ${res.status}): "${snippet}". Lütfen sunucu / Vercel API yönlendirmesini kontrol edin.`
+      `Sunucudan geçersiz JSON yanıtı alındı (HTTP ${res.status}): "${snippet}".`
     );
   }
 

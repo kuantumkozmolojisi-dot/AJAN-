@@ -835,11 +835,28 @@ async function runBashInSessionWorkspace(
   const npmCacheDir = path.join(realRoot, '.npm-cache');
   fs.mkdirSync(npmCacheDir, { recursive: true });
 
+  const bashBin = ['/bin/bash', '/usr/bin/bash', '/usr/local/bin/bash'].find((p) => fs.existsSync(p));
+  if (!bashBin) {
+    return {
+      stdout: '',
+      stderr: 'Bu sunucu çalışma zamanında Linux bash kabuğu (/bin/bash) mevcut değil; yerli komutları (ls, cd, cat, analiz, test, node) kullanabilirsiniz.',
+      exitCode: 127,
+      timedOut: false,
+    };
+  }
+
+  const pyBin = ['/usr/bin/python3', '/usr/local/bin/python3', '/bin/python3'].find((p) => fs.existsSync(p)) ?? 'python3';
+  const nodeDir = path.dirname(process.execPath);
+  const localBinDir = path.resolve(process.cwd(), 'node_modules', '.bin');
+  const safePath = [nodeDir, localBinDir, '/usr/local/bin', '/usr/bin', '/bin']
+    .filter((v, idx, arr) => Boolean(v) && arr.indexOf(v) === idx)
+    .join(':');
+
   // Kullanıcı betiğinin bulunduğu konumu korumak için EXIT tuzağı ile son dizini yakala
   const wrappedScript = [
     'set -o pipefail',
     'ulimit -t 10 -f 40960 2>/dev/null || true',
-    'python() { /usr/bin/python3 "$@"; }',
+    `python() { "${pyBin}" "$@"; }`,
     `trap 'pwd -P > "${cwdMarkerPath}" 2>/dev/null || true' EXIT`,
     sec.rewrittenCmd,
   ].join('\n');
@@ -851,7 +868,7 @@ async function runBashInSessionWorkspace(
     const cleanEnv: Record<string, string> = {
       HOME: realRoot,
       PWD: absCwd,
-      PATH: '/usr/local/bin:/usr/bin:/bin',
+      PATH: safePath,
       TERM: 'xterm-256color',
       LANG: 'C.UTF-8',
       npm_config_cache: npmCacheDir,
@@ -865,7 +882,7 @@ async function runBashInSessionWorkspace(
       PYTHONDONTWRITEBYTECODE: '1',
     };
 
-    const child = spawn('/usr/bin/bash', ['--noprofile', '--norc', '-s'], {
+    const child = spawn(bashBin, ['--noprofile', '--norc', '-s'], {
       cwd: absCwd,
       env: cleanEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -1117,16 +1134,18 @@ export async function executeTerminalCommand(params: {
     }
 
     if (cmd === 'pkg' && (args[0] === 'list' || args.length === 0)) {
+      const hasBash = ['/bin/bash', '/usr/bin/bash', '/usr/local/bin/bash'].some((p) => fs.existsSync(p));
+      const hasGit = ['/usr/bin/git', '/usr/local/bin/git', '/bin/git'].some((p) => fs.existsSync(p));
+      const hasPython = ['/usr/bin/python3', '/usr/local/bin/python3', '/bin/python3'].some((p) => fs.existsSync(p));
       return reply({
         exitCode: 0,
         stdout: [
-          'Kurulu gerçek Linux kabuğu, derleyiciler ve ajan motorları:',
-          '  gnu-bash             5.2 (/usr/bin/bash --noprofile --norc, izole geçici kök)',
+          'Sunucuda kurulu gerçek kabuk, derleyiciler ve ajan motorları:',
+          `  gnu-bash             ${hasBash ? 'kurulu (--noprofile --norc, izole geçici kök)' : 'bu konteynerde yok (yerleşik POSIX komutları aktif)'}`,
           `  nodejs               ${process.version} (--permission sandbox + kabuk çalıştırıcısı)`,
-          '  npm                  10.x (--ignore-scripts güvenli kurulum)',
-          '  git                  2.x (yerel sürüm kontrolü)',
-          '  python3              3.11 (-I -B izole çalıştırma + ast.parse)',
-          '  typescript-tsc       7.x (--strict --noEmit)',
+          `  git                  ${hasGit ? 'kurulu (yerel sürüm kontrolü)' : 'bu konteynerde yok'}`,
+          `  python3              ${hasPython ? 'kurulu (-I -B izole çalıştırma + ast.parse)' : 'bu konteynerde yok (serverless)'}`,
+          '  typescript           Compiler API + --strict --noEmit',
           '  acorn-ast            JS/JSX/HTML <script> derin AST analizörü',
           '  esbuild              TS/TSX/JSX dönüştürücü',
           '  ajan-pipeline        A1–A7 yerel denetim + otomatik onarım',

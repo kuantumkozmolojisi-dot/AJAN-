@@ -138,11 +138,15 @@ const askLimiter = new SlidingWindowRateLimiter(20, 60_000);
 const terminalLimiter = new SlidingWindowRateLimiter(60, 60_000);
 
 function clientKey(req: Request): string {
+  const realIp = req.headers['x-real-ip'];
+  if (typeof realIp === 'string' && realIp.trim()) {
+    return realIp.trim();
+  }
   const forwarded = req.headers['x-forwarded-for'];
   if (typeof forwarded === 'string' && forwarded.trim()) {
     return forwarded.split(',')[0].trim();
   }
-  return req.socket.remoteAddress || 'local';
+  return req.ip || req.socket?.remoteAddress || 'local';
 }
 
 function enforceRateLimit(
@@ -197,6 +201,7 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
 
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   app.use('/api/terminal/upload', express.json({ limit: '4mb' }));
   app.use(express.json({ limit: '256kb' }));
 
@@ -1220,13 +1225,27 @@ app.post(
   }
 );
 
-// Express JSON parse hatalarını güvenli biçimde döndür
-app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
-  if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {
-    res.status(400).json({ error: 'Geçersiz JSON istek gövdesi.' });
-    return;
+// Eşleşmeyen API uç noktaları Vercel ve Express ortamında her zaman JSON 404 döndürsün
+app.use('/api', (_req: Request, res: Response) => {
+  res.status(404).json({ error: 'API uç noktası bulunamadı.' });
+});
+
+// Express JSON parse ve beklenmeyen sunucu hatalarını güvenli JSON biçiminde döndür
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  if (res.headersSent) return;
+  if (err && typeof err === 'object' && 'type' in err) {
+    const errType = (err as { type?: string }).type;
+    if (errType === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Geçersiz JSON istek gövdesi.' });
+      return;
+    }
+    if (errType === 'entity.too.large') {
+      res.status(413).json({ error: 'İstek gövdesi izin verilen boyutu aşıyor.' });
+      return;
+    }
   }
-  next(err);
+  const message = err instanceof Error ? err.message : 'Beklenmeyen sunucu hatası.';
+  res.status(500).json({ error: message });
 });
 
   return app;

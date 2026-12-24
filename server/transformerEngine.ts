@@ -805,7 +805,95 @@ function matMulAddBias(
   outDim: number
 ): Float64Array {
   const out = new Float64Array(T * outDim);
-  for (let t = 0; t < T; t++) {
+  let t = 0;
+  for (; t + 7 < T; t += 8) {
+    const x0 = t * inDim;
+    const x1 = x0 + inDim;
+    const x2 = x1 + inDim;
+    const x3 = x2 + inDim;
+    const x4 = x3 + inDim;
+    const x5 = x4 + inDim;
+    const x6 = x5 + inDim;
+    const x7 = x6 + inDim;
+    const o0 = t * outDim;
+    const o1 = o0 + outDim;
+    const o2 = o1 + outDim;
+    const o3 = o2 + outDim;
+    const o4 = o3 + outDim;
+    const o5 = o4 + outDim;
+    const o6 = o5 + outDim;
+    const o7 = o6 + outDim;
+    if (b) {
+      for (let j = 0; j < outDim; j++) {
+        const bv = b[j];
+        out[o0 + j] = bv;
+        out[o1 + j] = bv;
+        out[o2 + j] = bv;
+        out[o3 + j] = bv;
+        out[o4 + j] = bv;
+        out[o5 + j] = bv;
+        out[o6 + j] = bv;
+        out[o7 + j] = bv;
+      }
+    }
+    for (let i = 0; i < inDim; i++) {
+      const a0 = x[x0 + i];
+      const a1 = x[x1 + i];
+      const a2 = x[x2 + i];
+      const a3 = x[x3 + i];
+      const a4 = x[x4 + i];
+      const a5 = x[x5 + i];
+      const a6 = x[x6 + i];
+      const a7 = x[x7 + i];
+      const wOff = i * outDim;
+      for (let j = 0; j < outDim; j++) {
+        const wv = w[wOff + j];
+        out[o0 + j] += a0 * wv;
+        out[o1 + j] += a1 * wv;
+        out[o2 + j] += a2 * wv;
+        out[o3 + j] += a3 * wv;
+        out[o4 + j] += a4 * wv;
+        out[o5 + j] += a5 * wv;
+        out[o6 + j] += a6 * wv;
+        out[o7 + j] += a7 * wv;
+      }
+    }
+  }
+  for (; t + 3 < T; t += 4) {
+    const x0 = t * inDim;
+    const x1 = x0 + inDim;
+    const x2 = x1 + inDim;
+    const x3 = x2 + inDim;
+    const o0 = t * outDim;
+    const o1 = o0 + outDim;
+    const o2 = o1 + outDim;
+    const o3 = o2 + outDim;
+    if (b) {
+      for (let j = 0; j < outDim; j++) {
+        const bv = b[j];
+        out[o0 + j] = bv;
+        out[o1 + j] = bv;
+        out[o2 + j] = bv;
+        out[o3 + j] = bv;
+      }
+    }
+    for (let i = 0; i < inDim; i++) {
+      const a0 = x[x0 + i];
+      const a1 = x[x1 + i];
+      const a2 = x[x2 + i];
+      const a3 = x[x3 + i];
+      const wOff = i * outDim;
+      for (let j = 0; j < outDim; j++) {
+        const wv = w[wOff + j];
+        out[o0 + j] += a0 * wv;
+        out[o1 + j] += a1 * wv;
+        out[o2 + j] += a2 * wv;
+        out[o3 + j] += a3 * wv;
+      }
+    }
+  }
+  const outDim4 = outDim - (outDim & 3);
+  for (; t < T; t++) {
     const xOff = t * inDim;
     const oOff = t * outDim;
     if (b) {
@@ -815,7 +903,14 @@ function matMulAddBias(
       const xi = x[xOff + i];
       if (xi === 0) continue;
       const wOff = i * outDim;
-      for (let j = 0; j < outDim; j++) {
+      let j = 0;
+      for (; j < outDim4; j += 4) {
+        out[oOff + j] += xi * w[wOff + j];
+        out[oOff + j + 1] += xi * w[wOff + j + 1];
+        out[oOff + j + 2] += xi * w[wOff + j + 2];
+        out[oOff + j + 3] += xi * w[wOff + j + 3];
+      }
+      for (; j < outDim; j++) {
         out[oOff + j] += xi * w[wOff + j];
       }
     }
@@ -839,6 +934,7 @@ function matMulBackwardAccum(
   outDim: number,
   dB: Float64Array | null = null
 ): void {
+  const outDim4 = outDim - (outDim & 3);
   for (let t = 0; t < T; t++) {
     const xOff = t * inDim;
     const oOff = t * outDim;
@@ -849,7 +945,19 @@ function matMulBackwardAccum(
       const xi = x[xOff + i];
       const wOff = i * outDim;
       let accDx = 0;
-      for (let j = 0; j < outDim; j++) {
+      let j = 0;
+      for (; j < outDim4; j += 4) {
+        const dy0 = dOut[oOff + j];
+        const dy1 = dOut[oOff + j + 1];
+        const dy2 = dOut[oOff + j + 2];
+        const dy3 = dOut[oOff + j + 3];
+        dW[wOff + j] += xi * dy0;
+        dW[wOff + j + 1] += xi * dy1;
+        dW[wOff + j + 2] += xi * dy2;
+        dW[wOff + j + 3] += xi * dy3;
+        accDx += dy0 * w[wOff + j] + dy1 * w[wOff + j + 1] + dy2 * w[wOff + j + 2] + dy3 * w[wOff + j + 3];
+      }
+      for (; j < outDim; j++) {
         const dy = dOut[oOff + j];
         dW[wOff + j] += xi * dy;
         accDx += dy * w[wOff + j];
@@ -1759,6 +1867,130 @@ export function importFlatWeights(flat: Float64Array, target: ModelWeights): voi
   }
 }
 
+function forwardSequenceLossOnly(
+  cfg: TransformerConfig,
+  weights: ModelWeights,
+  tokenIds: number[],
+  vocabSize: number
+): { seqLossSum: number; activeTokens: number } {
+  const T = Math.min(tokenIds.length, cfg.maxSeqLen);
+  const active = T - 1;
+  if (active <= 0) return { seqLossSum: 0, activeTokens: 0 };
+
+  const D = cfg.dModel;
+  const H = cfg.nHeads;
+  const kvH = cfg.nKvHeads;
+  const dk = cfg.headDim;
+  const kvDim = kvH * dk;
+  const groupSize = Math.max(1, Math.floor(H / kvH));
+  const F = cfg.dFF;
+  const scale = 1 / Math.sqrt(dk);
+
+  let currentX = new Float64Array(T * D);
+  for (let t = 0; t < T; t++) {
+    const id = Math.max(0, Math.min(vocabSize - 1, tokenIds[t]));
+    const eOff = id * D;
+    const tOff = t * D;
+    for (let i = 0; i < D; i++) currentX[tOff + i] = weights.tokenEmb[eOff + i];
+  }
+
+  const scoresRow = new Float64Array(T);
+  const attnConcat = new Float64Array(T * D);
+  const ffAct = new Float64Array(T * F);
+
+  for (let l = 0; l < cfg.nLayers; l++) {
+    const lp = weights.layers[l];
+    const rms1 = rmsNormForward(currentX, lp.rms1Gamma, T, D, cfg.normEps);
+    const qRope = matMulAddBias(rms1.out, lp.wq, null, T, D, D);
+    const kRope = matMulAddBias(rms1.out, lp.wk, null, T, D, kvDim);
+    const vRaw = matMulAddBias(rms1.out, lp.wv, null, T, D, kvDim);
+
+    for (let t = 0; t < T; t++) {
+      for (let h = 0; h < H; h++) {
+        applyRopeInPlace(qRope, t * D + h * dk, t, dk, cfg.ropeBase, false);
+      }
+      for (let kvh = 0; kvh < kvH; kvh++) {
+        applyRopeInPlace(kRope, t * kvDim + kvh * dk, t, dk, cfg.ropeBase, false);
+      }
+    }
+
+    attnConcat.fill(0);
+    for (let h = 0; h < H; h++) {
+      const hOff = h * dk;
+      const kvh = Math.floor(h / groupSize);
+      const kvOff = kvh * dk;
+      for (let i = 0; i < T; i++) {
+        let maxScore = -Infinity;
+        const qiOff = i * D + hOff;
+        for (let j = 0; j <= i; j++) {
+          let dot = 0;
+          const kjOff = j * kvDim + kvOff;
+          for (let d = 0; d < dk; d++) {
+            dot += qRope[qiOff + d] * kRope[kjOff + d];
+          }
+          const s = dot * scale;
+          scoresRow[j] = s;
+          if (s > maxScore) maxScore = s;
+        }
+        let sumExp = 0;
+        for (let j = 0; j <= i; j++) {
+          const e = Math.exp(scoresRow[j] - maxScore);
+          scoresRow[j] = e;
+          sumExp += e;
+        }
+        const inv = sumExp > 0 ? 1 / sumExp : 1;
+        const outBase = i * D + hOff;
+        for (let j = 0; j <= i; j++) {
+          const w = scoresRow[j] * inv;
+          const vBase = j * kvDim + kvOff;
+          for (let d = 0; d < dk; d++) {
+            attnConcat[outBase + d] += w * vRaw[vBase + d];
+          }
+        }
+      }
+    }
+
+    const attnProj = matMulAddBias(attnConcat, lp.wo, null, T, D, D);
+    const xMid = new Float64Array(T * D);
+    for (let idx = 0; idx < xMid.length; idx++) xMid[idx] = currentX[idx] + attnProj[idx];
+
+    const rms2 = rmsNormForward(xMid, lp.rms2Gamma, T, D, cfg.normEps);
+    const ffGatePre = matMulAddBias(rms2.out, lp.wGate, null, T, D, F);
+    const ffUp = matMulAddBias(rms2.out, lp.wUp, null, T, D, F);
+    for (let idx = 0; idx < ffAct.length; idx++) {
+      const g = ffGatePre[idx];
+      const sig = 1 / (1 + Math.exp(-Math.max(-45, Math.min(45, g))));
+      ffAct[idx] = g * sig * ffUp[idx];
+    }
+    const ffOut = matMulAddBias(ffAct, lp.wDown, null, T, F, D);
+
+    for (let idx = 0; idx < xMid.length; idx++) xMid[idx] += ffOut[idx];
+    currentX = xMid;
+  }
+
+  const rmsF = rmsNormForward(currentX, weights.rmsFGamma, active, D, cfg.normEps);
+  const logits = matMulAddBias(rmsF.out, weights.lmHeadW, weights.lmHeadB, active, D, vocabSize);
+
+  let seqLossSum = 0;
+  for (let t = 0; t < active; t++) {
+    const off = t * vocabSize;
+    let maxL = -Infinity;
+    for (let v = 0; v < vocabSize; v++) {
+      if (logits[off + v] > maxL) maxL = logits[off + v];
+    }
+    let sumExp = 0;
+    for (let v = 0; v < vocabSize; v++) {
+      sumExp += Math.exp(Math.max(-45, Math.min(45, logits[off + v] - maxL)));
+    }
+    const targetId = Math.max(0, Math.min(vocabSize - 1, tokenIds[t + 1]));
+    const targetExp = Math.exp(Math.max(-45, Math.min(45, logits[off + targetId] - maxL)));
+    const pTarget = Math.max(1e-12, sumExp > 0 ? targetExp / sumExp : 1 / vocabSize);
+    seqLossSum += -Math.log(pTarget);
+  }
+
+  return { seqLossSum, activeTokens: active };
+}
+
 export function evaluateDatasetLoss(
   cfg: TransformerConfig,
   weights: ModelWeights,
@@ -1770,17 +2002,10 @@ export function evaluateDatasetLoss(
   let totalTokens = 0;
   for (const ids of encodedSeqs) {
     if (ids.length < 2) continue;
-    const cache = transformerForward(cfg, weights, ids, vocabSize);
-    const active = cache.seqLen - 1;
-    if (active <= 0) continue;
-    let seqLossSum = 0;
-    for (let t = 0; t < active; t++) {
-      const targetId = Math.max(0, Math.min(vocabSize - 1, cache.tokenIds[t + 1]));
-      const pTarget = Math.max(1e-12, cache.probs[t * vocabSize + targetId]);
-      seqLossSum += -Math.log(pTarget);
-    }
+    const { seqLossSum, activeTokens } = forwardSequenceLossOnly(cfg, weights, ids, vocabSize);
+    if (activeTokens <= 0) continue;
     totalWeightedLoss += seqLossSum;
-    totalTokens += active;
+    totalTokens += activeTokens;
   }
   const meanLoss = totalTokens > 0 ? totalWeightedLoss / totalTokens : 0;
   return {
@@ -2023,8 +2248,10 @@ export function setMeta(db: DatabaseSync, key: string, value: string): void {
   ).run(key, value);
 }
 
-export function saveCheckpoint(db: DatabaseSync, st: EngineState): void {
+export function saveCheckpoint(db: DatabaseSync, st: EngineState, preSerializedWeights?: Buffer): void {
   const now = new Date().toISOString();
+  const weightsBlob = preSerializedWeights ?? serializeWeights(st.weights);
+  const zeroOptBlob = st.step === 0 ? Buffer.alloc(weightsBlob.byteLength) : null;
   db.prepare(`
     INSERT INTO gpt_checkpoint (id, vocab_json, merges_json, weights_blob, m_blob, v_blob, updated_at)
     VALUES ('primary', ?, ?, ?, ?, ?, ?)
@@ -2038,9 +2265,9 @@ export function saveCheckpoint(db: DatabaseSync, st: EngineState): void {
   `).run(
     JSON.stringify(st.bpe.vocab),
     JSON.stringify(st.bpe.merges),
-    serializeWeights(st.weights),
-    serializeWeights(st.adamM),
-    serializeWeights(st.adamV),
+    weightsBlob,
+    zeroOptBlob ?? serializeWeights(st.adamM),
+    zeroOptBlob ?? serializeWeights(st.adamV),
     now
   );
   setMeta(db, 'config_json', JSON.stringify(st.cfg));
@@ -2056,7 +2283,7 @@ export function saveCheckpoint(db: DatabaseSync, st: EngineState): void {
   setMeta(db, 'last_lr', String(st.lastLr));
 }
 
-export function saveBestCheckpoint(db: DatabaseSync, st: EngineState, valLoss: number): void {
+export function saveBestCheckpoint(db: DatabaseSync, st: EngineState, valLoss: number, preSerializedWeights?: Buffer): void {
   const now = new Date().toISOString();
   db.prepare(`
     INSERT INTO gpt_best_checkpoint (id, step, val_loss, weights_blob, updated_at)
@@ -2066,7 +2293,7 @@ export function saveBestCheckpoint(db: DatabaseSync, st: EngineState, valLoss: n
       val_loss = excluded.val_loss,
       weights_blob = excluded.weights_blob,
       updated_at = excluded.updated_at
-  `).run(st.step, valLoss, serializeWeights(st.weights), now);
+  `).run(st.step, valLoss, preSerializedWeights ?? serializeWeights(st.weights), now);
   st.bestValLoss = Number(valLoss.toFixed(4));
   st.bestStep = st.step;
   setMeta(db, 'best_val_loss', String(st.bestValLoss));
@@ -2192,8 +2419,11 @@ function initializeFreshModelOnSplits(
   const valSeqs = splits.val.flatMap((line) =>
     chunkSequenceSlidingWindow(encodeBpe(bpe, line, true).ids, cfg.maxSeqLen)
   );
-  const initTrain = evaluateDatasetLoss(cfg, weights, trainSeqs, bpe.vocab.length);
-  const initVal = splits.val.length > 0 ? evaluateDatasetLoss(cfg, weights, valSeqs, bpe.vocab.length) : null;
+  const isLargeInit = countParameters(weights) > 1_000_000;
+  const initTrainSeqs = isLargeInit && trainSeqs.length > 6 ? trainSeqs.slice(0, 6) : trainSeqs;
+  const initValSeqs = isLargeInit && valSeqs.length > 3 ? valSeqs.slice(0, 3) : valSeqs;
+  const initTrain = evaluateDatasetLoss(cfg, weights, initTrainSeqs, bpe.vocab.length);
+  const initVal = splits.val.length > 0 ? evaluateDatasetLoss(cfg, weights, initValSeqs, bpe.vocab.length) : null;
 
   const st: EngineState = {
     cfg,
@@ -2212,8 +2442,9 @@ function initializeFreshModelOnSplits(
     lastOptimizer: 'adamw',
     lastLr: 0.004,
   };
-  saveCheckpoint(db, st);
-  if (initVal) saveBestCheckpoint(db, st, initVal.loss);
+  const serializedWeights = serializeWeights(st.weights);
+  saveCheckpoint(db, st, serializedWeights);
+  if (initVal) saveBestCheckpoint(db, st, initVal.loss, serializedWeights);
   db.prepare(`
     INSERT INTO gpt_history (step, stage, optimizer, loss, val_loss, perplexity, grad_norm, lr, tokens_processed, created_at)
     VALUES (0, 'pretrain', 'adamw', ?, ?, ?, 0, 0.004, 0, ?)
@@ -2236,29 +2467,40 @@ function ensureInitialized(db: DatabaseSync): void {
     ? existingSplits
     : { train: [...DEFAULT_CORPUS], val: [...DEFAULT_VAL_CORPUS], test: [...DEFAULT_TEST_CORPUS] };
 
-  if (!hasExistingData) {
-    seedDatasetRows(db, splits, now);
-  }
-  const sftCnt = (db.prepare('SELECT COUNT(*) AS cnt FROM gpt_sft').get() as { cnt: number }).cnt;
-  if (sftCnt === 0) {
-    for (const p of DEFAULT_SFT_PAIRS) {
-      db.prepare('INSERT INTO gpt_sft (prompt, response, created_at) VALUES (?, ?, ?)').run(p.prompt, p.response, now);
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    if (!hasExistingData) {
+      seedDatasetRows(db, splits, now);
     }
-  }
-  const prefCnt = (db.prepare('SELECT COUNT(*) AS cnt FROM gpt_preferences').get() as { cnt: number }).cnt;
-  if (prefCnt === 0) {
-    for (const pref of DEFAULT_PREFERENCE_PAIRS) {
-      db.prepare('INSERT INTO gpt_preferences (prompt, chosen, rejected, created_at) VALUES (?, ?, ?, ?)').run(
-        pref.prompt,
-        pref.chosen,
-        pref.rejected,
-        now
-      );
+    const sftCnt = (db.prepare('SELECT COUNT(*) AS cnt FROM gpt_sft').get() as { cnt: number }).cnt;
+    if (sftCnt === 0) {
+      for (const p of DEFAULT_SFT_PAIRS) {
+        db.prepare('INSERT INTO gpt_sft (prompt, response, created_at) VALUES (?, ?, ?)').run(p.prompt, p.response, now);
+      }
     }
-  }
+    const prefCnt = (db.prepare('SELECT COUNT(*) AS cnt FROM gpt_preferences').get() as { cnt: number }).cnt;
+    if (prefCnt === 0) {
+      for (const pref of DEFAULT_PREFERENCE_PAIRS) {
+        db.prepare('INSERT INTO gpt_preferences (prompt, chosen, rejected, created_at) VALUES (?, ?, ?, ?)').run(
+          pref.prompt,
+          pref.chosen,
+          pref.rejected,
+          now
+        );
+      }
+    }
 
-  initializeFreshModelOnSplits(db, DEFAULT_CONFIG, splits, 64);
-  setMeta(db, 'gpt_boot_v2_gqa_swiglu', 'true');
+    initializeFreshModelOnSplits(db, DEFAULT_CONFIG, splits, 64);
+    setMeta(db, 'gpt_boot_v2_gqa_swiglu', 'true');
+    db.exec('COMMIT;');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK;');
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
 }
 
 // --- 8. Mimari Değiştirme, Veri Kümesi Ayrımı, Eğitim (Pretrain / SFT / DPO) ---

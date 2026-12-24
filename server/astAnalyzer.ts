@@ -18,6 +18,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import ts from 'typescript';
 import type { A1Output, StaticEvidenceItem } from '../shared/contracts.ts';
 
 const execFileAsync = promisify(execFile);
@@ -1577,6 +1578,73 @@ function analyzeJsAst(
   return { functions, branches, maxDepth, parsedOk: true };
 }
 
+function runProgrammaticTypeCheck(
+  code: string,
+  fileName: string,
+  originalLines: string[],
+  isTsx: boolean,
+  findings: StaticEvidenceItem[]
+): { hasTypeError: boolean; ran: boolean } {
+  const compilerOptions: ts.CompilerOptions = {
+    strict: true,
+    noEmit: true,
+    skipLibCheck: true,
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    jsx: isTsx ? ts.JsxEmit.ReactJSX : ts.JsxEmit.None,
+    types: [],
+  };
+
+  const host = ts.createCompilerHost(compilerOptions, true);
+  const origGetSourceFile = host.getSourceFile.bind(host);
+  const origFileExists = host.fileExists.bind(host);
+  const normalizedTarget = path.resolve(fileName);
+
+  host.fileExists = (f) => path.resolve(f) === normalizedTarget || origFileExists(f);
+  host.getSourceFile = (f, languageVersion, onError, shouldCreateNew) => {
+    if (path.resolve(f) === normalizedTarget) {
+      return ts.createSourceFile(f, code, languageVersion, true);
+    }
+    return origGetSourceFile(f, languageVersion, onError, shouldCreateNew);
+  };
+
+  const program = ts.createProgram([fileName], compilerOptions, host);
+  const hasLib = program.getSourceFiles().some((sf) => /lib(\.[^/\\]+)?\.d\.ts$/i.test(sf.fileName));
+  const diagnostics = ts.getPreEmitDiagnostics(program);
+
+  let count = 0;
+  for (const diag of diagnostics) {
+    if (!diag.file || path.resolve(diag.file.fileName) !== normalizedTarget) continue;
+    // Serverless paketlemede lib.*.d.ts yoksa global tip yokluğu (TS2318/TS2584/TS2580) yalancı pozitiflerini atla
+    if (!hasLib && (diag.code === 2318 || diag.code === 2584 || diag.code === 2580)) continue;
+    if (diag.start === undefined) continue;
+    const pos = diag.file.getLineAndCharacterOfPosition(diag.start);
+    const line = pos.line + 1;
+    const column = pos.character + 1;
+    const codeId = `TS${diag.code}`;
+    const msg = ts.flattenDiagnosticMessageText(diag.messageText, ' ');
+    findings.push({
+      id: `a1-tsc-${codeId}-${line}-${count}`,
+      ruleId: codeId,
+      analyzer: 'tsc_typecheck',
+      title: `TypeScript tip hatası (${codeId})`,
+      severity: 'high',
+      category: 'type',
+      line,
+      column,
+      snippet: getLineSnippet(originalLines, line),
+      evidence: msg,
+      confidence: 'high',
+      isDeterministic: true,
+    });
+    count += 1;
+    if (count >= 15) break;
+  }
+
+  return { hasTypeError: count > 0, ran: true };
+}
+
 async function runTypeScriptTypeCheck(
   code: string,
   originalLines: string[],
@@ -1588,10 +1656,21 @@ async function runTypeScriptTypeCheck(
   const tscBin = path.resolve(process.cwd(), 'node_modules', '.bin', 'tsc');
 
   try {
+    let hasTscBin = false;
+    try {
+      await fs.access(tscBin);
+      hasTscBin = true;
+    } catch {
+      hasTscBin = false;
+    }
+
+    if (!hasTscBin) {
+      return runProgrammaticTypeCheck(code, filePath, originalLines, isTsx, findings);
+    }
+
     await fs.writeFile(filePath, code, 'utf8');
     const args = [
       filePath,
-      '--ignoreConfig',
       '--noEmit',
       '--strict',
       '--skipLibCheck',
@@ -1613,8 +1692,11 @@ async function runTypeScriptTypeCheck(
       });
       return { hasTypeError: false, ran: true };
     } catch (err) {
-      const e = err as { stdout?: string; stderr?: string };
+      const e = err as { code?: string | number; stdout?: string; stderr?: string };
       const output = `${e.stdout ?? ''}\n${e.stderr ?? ''}`.trim();
+      if (e.code === 'ENOENT' || !output || /error TS5023:/i.test(output)) {
+        return runProgrammaticTypeCheck(code, filePath, originalLines, isTsx, findings);
+      }
       const diagRegex = /input\.tsx?(?:\((\d+),(\d+)\)|:(\d+):(\d+))[:\s-]+error\s+(TS\d+):\s*(.+)/g;
       let match: RegExpExecArray | null;
       let count = 0;
@@ -1641,10 +1723,18 @@ async function runTypeScriptTypeCheck(
         count += 1;
       }
 
+      if (count === 0) {
+        return runProgrammaticTypeCheck(code, filePath, originalLines, isTsx, findings);
+      }
+
       return { hasTypeError: count > 0, ran: true };
     }
   } catch {
-    return { hasTypeError: false, ran: false };
+    try {
+      return runProgrammaticTypeCheck(code, filePath, originalLines, isTsx, findings);
+    } catch {
+      return { hasTypeError: false, ran: false };
+    }
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }

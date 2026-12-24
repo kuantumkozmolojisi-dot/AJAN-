@@ -10,7 +10,7 @@
  * - Sert zaman aşımı (SIGKILL) ve çıktı boyutu sınırı (16 KB).
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { transform as esbuildTransform } from 'esbuild';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -52,18 +52,36 @@ function supportsNodePermissionFlag(): boolean {
   return Boolean(process.allowedNodeEnvironmentFlags?.has('--permission'));
 }
 
+let cachedPythonAvailable: boolean | null = null;
+
+function hasPython3Binary(): boolean {
+  if (cachedPythonAvailable !== null) return cachedPythonAvailable;
+  try {
+    const res = spawnSync('python3', ['--version'], {
+      env: { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin' },
+      timeout: 1500,
+      stdio: 'ignore',
+    });
+    cachedPythonAvailable = !res.error && res.status === 0;
+  } catch {
+    cachedPythonAvailable = false;
+  }
+  return cachedPythonAvailable;
+}
+
 async function runSubprocess(params: {
   command: string;
   args: string[];
   cwd: string;
   timeoutMs: number;
-}): Promise<{ stdout: string; stderr: string; exitCode: number | null; timedOut: boolean; durationMs: number }> {
+}): Promise<{ stdout: string; stderr: string; exitCode: number | null; timedOut: boolean; durationMs: number; spawnErrorCode?: string }> {
   const start = Date.now();
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
     let timedOut = false;
     let settled = false;
+    let spawnErrorCode: string | undefined;
 
     const child = spawn(params.command, params.args, {
       cwd: params.cwd,
@@ -99,10 +117,12 @@ async function runSubprocess(params: {
         exitCode: code,
         timedOut,
         durationMs: Date.now() - start,
+        spawnErrorCode,
       });
     };
 
     child.on('error', (err) => {
+      spawnErrorCode = (err as NodeJS.ErrnoException).code;
       stderr = `${stderr}\n${err.message}`.trim();
       finish(1);
     });
@@ -215,10 +235,11 @@ export function getSandboxCapabilities(): {
   pythonAvailable: boolean;
   supportedLanguages: string[];
 } {
+  const pyOk = hasPython3Binary();
   return {
     nodePermission: supportsNodePermissionFlag(),
-    pythonAvailable: true,
-    supportedLanguages: ['JavaScript', 'TypeScript', 'Python'],
+    pythonAvailable: pyOk,
+    supportedLanguages: pyOk ? ['JavaScript', 'TypeScript', 'Python'] : ['JavaScript', 'TypeScript'],
   };
 }
 
@@ -323,6 +344,20 @@ export async function executeInIsolatedSandbox(params: {
     }
 
     // Python 3 izole alt süreç
+    if (!hasPython3Binary()) {
+      return {
+        ok: false,
+        timedOut: false,
+        exitCode: null,
+        stdout: '',
+        stderr: '',
+        durationMs: 0,
+        runtimeName: 'python3 (mevcut değil)',
+        isolationDetails: [],
+        notRunReason: 'Bu sunucu ortamında python3 ikilisi kurulu olmadığı için Python kodu çalıştırılamadı.',
+      };
+    }
+
     const pyPath = path.join(tempDir, 'runner.py');
     await fs.writeFile(pyPath, buildPythonHarness(params.code, params.testCode, timeoutMs), 'utf8');
 
@@ -332,6 +367,20 @@ export async function executeInIsolatedSandbox(params: {
       cwd: tempDir,
       timeoutMs,
     });
+
+    if (res.spawnErrorCode === 'ENOENT') {
+      return {
+        ok: false,
+        timedOut: false,
+        exitCode: null,
+        stdout: '',
+        stderr: '',
+        durationMs: res.durationMs,
+        runtimeName: 'python3 (mevcut değil)',
+        isolationDetails: [],
+        notRunReason: 'Bu sunucu ortamında python3 ikilisi kurulu olmadığı için Python kodu çalıştırılamadı.',
+      };
+    }
 
     const isolationDetails = [
       'env: {} (sırlar ve API anahtarları aktarılmadı)',

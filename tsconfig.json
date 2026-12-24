@@ -20,7 +20,6 @@
         "./*"
       ]
     },
-    "allowImportingTsExtensions": true,
     "rewriteRelativeImportExtensions": true,
     "noEmit": true,
     "strict": true
@@ -28,6 +27,7 @@
   "include": [
     "src/main.tsx",
     "server.ts",
+    "api/**/*.ts",
     "tests/**/*.ts"
   ],
   "exclude": ["dist", "node_modules"]
