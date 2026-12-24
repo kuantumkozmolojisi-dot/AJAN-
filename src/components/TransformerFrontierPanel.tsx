@@ -131,6 +131,7 @@ interface ClusterPlanResponse {
     numGpus: number;
     activeGpuCount: number;
     unusedGpuCount: number;
+    activeVramTb: number;
     dpSize: number;
     tpSize: number;
     ppSize: number;
