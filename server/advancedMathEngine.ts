@@ -1902,7 +1902,7 @@ if __name__ == "__main__":
 `;
 
   return {
-    honestLocalNote: `Yerel konteynerde ${os.cpus().length} CPU vardır ve GPU yoktur; bu modül gerçek dış çoklu-GPU kümesi için analitik Roofline hesabı ve FSDP2 kodu üretir.`,
+    honestLocalNote: `Yerel konteynerde ${os.cpus().length} CPU vardır ve GPU yoktur; bu modül gerçek dış çoklu-GPU kümesi için analitik Roofline hesabı ve tamamlanması gereken FSDP2 başlangıç iskeleti üretir.`,
     clusterSpec: {
       numGpus,
       activeGpuCount,
