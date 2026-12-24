@@ -1591,7 +1591,6 @@ async function runTypeScriptTypeCheck(
     await fs.writeFile(filePath, code, 'utf8');
     const args = [
       filePath,
-      '--ignoreConfig',
       '--noEmit',
       '--strict',
       '--skipLibCheck',
