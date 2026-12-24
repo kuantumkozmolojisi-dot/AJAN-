@@ -758,6 +758,73 @@ export const BrainAskOpenSchema = z.object({
   includeGpt: z.boolean().optional().default(false),
 });
 
+export const FrontierLoraSchema = z.object({
+  dim: z.number().int().min(8).max(48).optional(),
+  rank: z.number().int().min(1).max(24).optional(),
+  alpha: z.number().min(1).max(64).optional(),
+  steps: z.number().int().min(5).max(120).optional(),
+  lr: z.number().min(1e-4).max(0.2).optional(),
+  quantizeNf4: z.boolean().optional(),
+});
+
+export const FrontierDistillSchema = z.object({
+  temperature: z.number().min(1).max(8).optional(),
+  alpha: z.number().min(0.1).max(0.95).optional(),
+  steps: z.number().int().min(10).max(100).optional(),
+});
+
+export const FrontierDataPipelineSchema = z.object({
+  lines: z.array(z.string().max(600)).max(200).optional(),
+  maxSeqLen: z.number().int().min(16).max(256).optional(),
+  jaccardThreshold: z.number().min(0.4).max(0.98).optional(),
+});
+
+export const FrontierStepsSchema = z.object({
+  steps: z.number().int().min(4).max(80).optional(),
+  beta: z.number().min(0.05).max(1).optional(),
+  temperature: z.number().min(0.08).max(1).optional(),
+});
+
+export const FrontierPpoSchema = z.object({
+  steps: z.number().int().min(5).max(60).optional(),
+  clipEps: z.number().min(0.05).max(0.4).optional(),
+  betaKl: z.number().min(0.01).max(1).optional(),
+});
+
+export const FrontierSelfConsistencySchema = z.object({
+  prompt: z.string().min(1).max(240).optional(),
+  samples: z.number().int().min(3).max(11).optional(),
+});
+
+export const FrontierTreeSearchSchema = z.object({
+  target: z.number().int().min(5).max(99).optional(),
+  iterations: z.number().int().min(12).max(180).optional(),
+  exploration: z.number().min(0.2).max(3).optional(),
+});
+
+export const FrontierEwcSchema = z.object({
+  lambdaEwc: z.number().min(0.5).max(80).optional(),
+  replayRatio: z.number().min(0).max(1).optional(),
+});
+
+export const FrontierActiveLearningSchema = z.object({
+  topK: z.number().int().min(2).max(8).optional(),
+});
+
+export const FrontierConsolidationSchema = z.object({
+  minConfidence: z.number().min(0.1).max(0.95).optional(),
+  applyPrune: z.boolean().optional(),
+});
+
+export const FrontierRerankSchema = z.object({
+  query: z.string().min(1).max(240).optional(),
+  candidates: z.array(z.string().max(400)).max(20).optional(),
+});
+
+export const FrontierHallucinationSchema = z.object({
+  text: z.string().min(1).max(1200).optional(),
+});
+
 export type BuildStreamEvent =
   | {
       type: 'build_started';

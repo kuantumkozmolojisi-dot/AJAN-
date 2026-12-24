@@ -4,6 +4,7 @@ import {
   Cpu,
   Database,
   Download,
+  Layers,
   RefreshCw,
   RotateCcw,
   Search,
@@ -16,9 +17,10 @@ import type {
   BrainStatusSnapshot,
 } from '../../shared/contracts';
 import { TransformerLab } from './TransformerLab';
+import { FrontierLab } from './FrontierLab';
 import { fetchJsonSafe } from '../lib/safeFetch';
 
-type WorkspaceTab = 'learn' | 'gpt' | 'memory';
+type WorkspaceTab = 'learn' | 'frontier' | 'gpt' | 'memory';
 type TeachMode = 'text' | 'qa';
 type LangOption = 'HTML' | 'JavaScript' | 'TypeScript' | 'Python' | 'SQL';
 
@@ -469,6 +471,18 @@ export function SelfBrainPanel() {
           </button>
           <button
             type="button"
+            onClick={() => setTab('frontier')}
+            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors ${
+              tab === 'frontier'
+                ? 'bg-white text-[#0F172A] shadow-sm'
+                : 'text-[#64748B] hover:text-[#0F172A]'
+            }`}
+          >
+            <Layers className="h-3.5 w-3.5" />
+            İleri Motorlar
+          </button>
+          <button
+            type="button"
             onClick={() => setTab('gpt')}
             className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors ${
               tab === 'gpt'
@@ -885,7 +899,14 @@ export function SelfBrainPanel() {
         </div>
       )}
 
-      {/* TAB 2: GPT & LABORATUVAR */}
+      {/* TAB 2: İLERİ MOTORLAR (16 Algoritma) */}
+      {tab === 'frontier' && (
+        <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 sm:p-5">
+          <FrontierLab />
+        </div>
+      )}
+
+      {/* TAB 3: GPT & LABORATUVAR */}
       {tab === 'gpt' && (
         <div className="rounded-xl border border-[#E2E8F0] bg-white p-2 sm:p-4">
           <TransformerLab />

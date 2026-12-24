@@ -2815,6 +2815,127 @@ test('56. Gerçek anlamsal öğrenme: serbest paragraftan üçlü çıkarımı, 
   }
 });
 
+test('57. İleri öğrenme motorları (LoRA/QLoRA, Distillation, Veri Hattı, Instruction Tuning, PPO/RLHF, RLAIF, Self-Consistency, MCTS, EWC, Active Learning, Memory Consolidation, Reranking, Hallucination Detection, Multimodal InfoNCE, Red Teaming) VERCEL=1 altında doğrulanır', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'frontier-16-'));
+  const brDbPath = path.join(tmpDir, 'brain_frontier.db');
+  const prevBrPath = process.env.BRAIN_DB_PATH;
+  const prevVercel = process.env.VERCEL;
+  resetBrainDbForTests(brDbPath);
+  process.env.VERCEL = '1';
+
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const post = async (route: string, body: Record<string, unknown> = {}) => {
+      const r = await fetch(`${baseUrl}${route}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(r.status, 200, `${route} HTTP 200 dönmeli (aldı: ${r.status})`);
+      return (await r.json()) as Record<string, any>;
+    };
+
+    // Bilgi tabanını tohumla (Self-Consistency, Hallucination, Rerank, Consolidation, Red Team için)
+    learnFromParagraph({
+      text: 'Elma kırmızı ve tatlı bir meyvedir. Armut yeşil ve tatlı bir meyvedir. Meyveler vitamin içerir. Vitamin bağışıklığı güçlendirir.',
+      category: 'besin',
+    });
+
+    // 1. LoRA / QLoRA
+    const lora = await post('/api/frontier/lora', { dim: 24, rank: 4, steps: 45, quantizeNf4: true });
+    assert.ok(lora.lossAfter < lora.lossBefore, `LoRA kaybı düşmeli: ${lora.lossBefore} -> ${lora.lossAfter}`);
+    assert.ok(lora.memorySavingsPct > 50, `QLoRA bellek tasarrufu >%50 olmalı (gerçek: ${lora.memorySavingsPct})`);
+    assert.ok(lora.quantizationRmse > 0);
+
+    // 2. Knowledge Distillation
+    const distill = await post('/api/frontier/distill', { temperature: 3, alpha: 0.65, steps: 40 });
+    assert.ok(distill.klAfter < distill.klBefore, `Damıtma KL düşmeli: ${distill.klBefore} -> ${distill.klAfter}`);
+    assert.ok(distill.sizeReductionPct > 50);
+
+    // 3. Büyük Ölçekli Veri Hattı
+    const pipe = await post('/api/frontier/data-pipeline', { maxSeqLen: 48, jaccardThreshold: 0.72 });
+    assert.ok(pipe.exactDupesRemoved >= 1);
+    assert.ok(pipe.lowQualityRemoved >= 1);
+    assert.ok(pipe.packingEfficiencyPct > 0);
+
+    // 4. Instruction Tuning (maskeli kayıp)
+    const inst = await post('/api/frontier/instruction-tuning', { steps: 28 });
+    assert.ok(inst.maskedLossAfter < inst.maskedLossBefore);
+    assert.ok(inst.maskedPromptTokens > 0 && inst.activeAssistantTokens > 0);
+
+    // 5. PPO + RLHF
+    const ppo = await post('/api/frontier/ppo-rlhf', { steps: 24, clipEps: 0.2, betaKl: 0.08 });
+    assert.ok(ppo.rewardAfter > ppo.rewardBefore, `PPO ödülü artmalı: ${ppo.rewardBefore} -> ${ppo.rewardAfter}`);
+
+    // 6. RLAIF
+    const rlaif = await post('/api/frontier/rlaif', { steps: 16, beta: 0.25 });
+    assert.ok(rlaif.dpoLossAfter < rlaif.dpoLossBefore);
+    assert.ok(rlaif.pairsGenerated >= 3);
+
+    // 7. Self-Consistency
+    const sc = await post('/api/frontier/self-consistency', { prompt: 'elma bağışıklığı güçlendirir mi?', samples: 7 });
+    assert.ok(sc.samplesRun === 7);
+    assert.ok(sc.agreementRate >= 0.4);
+
+    // 8. Tree Search (MCTS)
+    const mcts = await post('/api/frontier/tree-search', { target: 24, iterations: 60 });
+    assert.ok(mcts.nodesExplored > 10);
+    assert.ok(mcts.rootVisits === 60);
+
+    // 9 & 10. EWC & Catastrophic Forgetting Prevention
+    const ewc = await post('/api/frontier/ewc', { lambdaEwc: 28, replayRatio: 0.35 });
+    assert.ok(
+      ewc.taskARetentionEwc >= ewc.taskARetentionNaive,
+      `EWC eski görevi daha iyi korumalı: ewc=${ewc.taskARetentionEwc}, naive=${ewc.taskARetentionNaive}`
+    );
+
+    // 11. Active Learning
+    const al = await post('/api/frontier/active-learning', { topK: 4 });
+    assert.equal(al.selectedToLabel.length, 4);
+    assert.ok(al.meanSelectedEntropy >= al.meanPoolEntropy);
+
+    // 12. Memory Consolidation
+    const mc = await post('/api/frontier/memory-consolidation', { minConfidence: 0.45, applyPrune: false });
+    assert.ok(mc.factsBefore >= 6);
+    assert.ok(mc.centralHubs.length >= 1);
+
+    // 13. Reranking
+    const rr = await post('/api/frontier/rerank', { query: 'elma vitamin bağışıklık' });
+    assert.ok(rr.reranked.length >= 3);
+    assert.ok(rr.reranked[0].rerankScore >= rr.reranked[rr.reranked.length - 1].rerankScore);
+
+    // 14. Hallucination Detection
+    const hd = await post('/api/frontier/hallucination', {
+      text: 'Elma kırmızı bir meyvedir. Elma mavi renktedir. Elma uzayda yakıt üretir.',
+    });
+    assert.equal(hd.totalClaims, 3);
+    assert.ok(hd.contradictedCount >= 1);
+    assert.ok(hd.hallucinationRisk > 0.3);
+
+    // 15. Multimodal Learning (InfoNCE)
+    const mm = await post('/api/frontier/multimodal', { steps: 36, temperature: 0.25 });
+    assert.ok(mm.lossAfter < mm.lossBefore);
+    assert.ok(mm.retrievalTop1After >= mm.retrievalTop1Before);
+
+    // 16. Otomatik Red Teaming
+    const rt = await post('/api/frontier/red-team');
+    assert.ok(rt.totalProbes >= 6);
+    assert.equal(rt.passCount, rt.totalProbes, `Tüm red team probları geçmeli: ${JSON.stringify(rt.results)}`);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
+    else delete process.env.VERCEL;
+    resetBrainDbForTests(prevBrPath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

@@ -16,6 +16,18 @@ import {
   BrainTeachRequestSchema,
   BuildRequestSchema,
   ExecuteRequestSchema,
+  FrontierActiveLearningSchema,
+  FrontierConsolidationSchema,
+  FrontierDataPipelineSchema,
+  FrontierDistillSchema,
+  FrontierEwcSchema,
+  FrontierHallucinationSchema,
+  FrontierLoraSchema,
+  FrontierPpoSchema,
+  FrontierRerankSchema,
+  FrontierSelfConsistencySchema,
+  FrontierStepsSchema,
+  FrontierTreeSearchSchema,
   TransformerArchitectureSchema,
   TransformerBenchmarkSchema,
   TransformerClusterPlanSchema,
@@ -96,6 +108,23 @@ import {
   teachCustomKnowledge,
   teachOpenConcept,
 } from './server/selfLearningBrain.ts';
+import {
+  runActiveLearning,
+  runAutomatedRedTeaming,
+  runDataPipeline,
+  runEwcForgettingLab,
+  runHallucinationDetector,
+  runInstructionTuning,
+  runKnowledgeDistillation,
+  runLoraQloraLab,
+  runMemoryConsolidation,
+  runMultimodalLearning,
+  runPpoRlhf,
+  runReranker,
+  runRlaifAlignment,
+  runSelfConsistency,
+  runTreeSearchMcts,
+} from './server/frontierEngine.ts';
 import {
   GeminiServiceError,
   callGeminiText,
@@ -460,6 +489,50 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
       res.json({ deleted, facts: listKnowledgeFacts() });
     }
   );
+
+  // --- İleri Öğrenme & Hizalama Motorları (/api/frontier/* — API'siz, Vercel Uyumlu) ---
+  const mountFrontier = (
+    routePath: string,
+    schema: { safeParse: (v: unknown) => { success: boolean; data?: unknown; error?: { issues: Array<{ message?: string }> } } } | null,
+    handler: (data: any) => unknown
+  ) => {
+    app.post(
+      routePath,
+      (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+      (req: Request, res: Response) => {
+        let payload: unknown = req.body ?? {};
+        if (schema) {
+          const parsed = schema.safeParse(payload);
+          if (!parsed.success) {
+            res.status(400).json({ error: parsed.error?.issues[0]?.message || 'Geçersiz istek parametreleri.' });
+            return;
+          }
+          payload = parsed.data;
+        }
+        try {
+          res.json(handler(payload));
+        } catch (err) {
+          res.status(500).json({ error: err instanceof Error ? err.message : 'İşlem başarısız oldu.' });
+        }
+      }
+    );
+  };
+
+  mountFrontier('/api/frontier/lora', FrontierLoraSchema, runLoraQloraLab);
+  mountFrontier('/api/frontier/distill', FrontierDistillSchema, runKnowledgeDistillation);
+  mountFrontier('/api/frontier/data-pipeline', FrontierDataPipelineSchema, runDataPipeline);
+  mountFrontier('/api/frontier/instruction-tuning', FrontierStepsSchema, runInstructionTuning);
+  mountFrontier('/api/frontier/ppo-rlhf', FrontierPpoSchema, runPpoRlhf);
+  mountFrontier('/api/frontier/rlaif', FrontierStepsSchema, runRlaifAlignment);
+  mountFrontier('/api/frontier/self-consistency', FrontierSelfConsistencySchema, runSelfConsistency);
+  mountFrontier('/api/frontier/tree-search', FrontierTreeSearchSchema, runTreeSearchMcts);
+  mountFrontier('/api/frontier/ewc', FrontierEwcSchema, runEwcForgettingLab);
+  mountFrontier('/api/frontier/active-learning', FrontierActiveLearningSchema, runActiveLearning);
+  mountFrontier('/api/frontier/memory-consolidation', FrontierConsolidationSchema, runMemoryConsolidation);
+  mountFrontier('/api/frontier/rerank', FrontierRerankSchema, runReranker);
+  mountFrontier('/api/frontier/hallucination', FrontierHallucinationSchema, runHallucinationDetector);
+  mountFrontier('/api/frontier/multimodal', FrontierStepsSchema, runMultimodalLearning);
+  mountFrontier('/api/frontier/red-team', null, () => runAutomatedRedTeaming());
 
   // --- Sıfırdan Decoder-Only GPT Transformer Motoru (/api/transformer/*) ---
   app.get(
