@@ -1591,10 +1591,12 @@ async function runTypeScriptTypeCheck(
     await fs.writeFile(filePath, code, 'utf8');
     const args = [
       filePath,
-      '--ignoreConfig',
       '--noEmit',
       '--strict',
       '--skipLibCheck',
+      '--pretty',
+      'false',
+      '--noErrorTruncation',
       '--target',
       'ES2022',
       '--module',
@@ -1615,20 +1617,24 @@ async function runTypeScriptTypeCheck(
     } catch (err) {
       const e = err as { stdout?: string; stderr?: string };
       const output = `${e.stdout ?? ''}\n${e.stderr ?? ''}`.trim();
-      const diagRegex = /input\.tsx?(?:\((\d+),(\d+)\)|:(\d+):(\d+))[:\s-]+error\s+(TS\d+):\s*(.+)/g;
-      let match: RegExpExecArray | null;
       let count = 0;
+      // tsc 5.x can format locations as input.ts(4,12) or input.ts:4:12.
+      // Parse line-by-line instead of relying on one brittle combined regex.
+      for (const diagnosticLine of output.split(/\r?\n/)) {
+        if (count >= 15) break;
+        const diagnostic = diagnosticLine.match(/\berror\s+(TS\d+):\s*(.*)$/i);
+        const location = diagnosticLine.match(/input\.tsx?(?:\((\d+),(\d+)\)|:(\d+):(\d+))/i);
+        if (!diagnostic || !location) continue;
 
-      while ((match = diagRegex.exec(output)) !== null && count < 15) {
-        const line = Number(match[1] || match[3]);
-        const column = Number(match[2] || match[4]);
-        const codeId = match[5];
-        const msg = match[6].trim();
+        const line = Number(location[1] || location[3] || 1);
+        const column = Number(location[2] || location[4] || 1);
+        const codeId = diagnostic[1];
+        const msg = diagnostic[2].trim();
         findings.push({
-          id: `a1-tsc-${codeId}-${line}-${count}`,
+          id: \`a1-tsc-\${codeId}-\${line}-\${count}\`,
           ruleId: codeId,
           analyzer: 'tsc_typecheck',
-          title: `TypeScript tip hatası (${codeId})`,
+          title: \`TypeScript tip hatası (\${codeId})\`,
           severity: 'high',
           category: 'type',
           line,
@@ -1641,7 +1647,9 @@ async function runTypeScriptTypeCheck(
         count += 1;
       }
 
-      return { hasTypeError: count > 0, ran: true };
+      // If tsc failed but did not report a diagnostic for the isolated input file,
+      // do not report a successful type-check run.
+      return { hasTypeError: count > 0, ran: count > 0 || !/\berror\s+TS\d+:/i.test(output) };
     }
   } catch {
     return { hasTypeError: false, ran: false };

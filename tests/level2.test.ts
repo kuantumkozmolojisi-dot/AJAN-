@@ -1266,6 +1266,13 @@ test('39. Terminal API kimlik doğrulaması (401) ve oturum sahipliği (403) ba�
     const unauthList = await fetch(`${baseUrl}/api/terminal/sessions`);
     assert.equal(unauthList.status, 401);
 
+    const unauthExecute = await fetch(`${baseUrl}/api/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'console.log("blocked")', language: 'JavaScript' }),
+    });
+    assert.equal(unauthExecute.status, 401);
+
     // E-posta doğrulaması olmayan kullanıcı Firestore kurallarıyla paralel olarak 401 almalı
     const unverifiedSession = await fetch(`${baseUrl}/api/terminal/session`, {
       method: 'POST',
@@ -1281,6 +1288,16 @@ test('39. Terminal API kimlik doğrulaması (401) ve oturum sahipliği (403) ba�
       headers: { Authorization: 'Bearer token-unverified' },
     });
     assert.equal(unverifiedList.status, 401);
+
+    const unverifiedExecute = await fetch(`${baseUrl}/api/execute`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-unverified',
+      },
+      body: JSON.stringify({ code: 'console.log("blocked")', language: 'JavaScript' }),
+    });
+    assert.equal(unverifiedExecute.status, 401);
 
     // Alice kendi oturumunu oluşturup özel dosya yazar
     const aliceCreate = await fetch(`${baseUrl}/api/terminal/session`, {

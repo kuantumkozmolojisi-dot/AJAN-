@@ -519,9 +519,16 @@ export function TerminalPanel({
       exitCode: null,
     });
     try {
+      if (!firebaseUser || !firebaseUser.emailVerified) {
+        throw new Error('Canlı kod çalıştırma için doğrulanmış Google hesabınızla giriş yapmalısınız.');
+      }
+      const headers = await getAuthorizedHeaders();
+      if (!headers) {
+        throw new Error('Oturum anahtarı alınamadı. Yeniden giriş yapıp tekrar deneyin.');
+      }
       const resp = await fetch('/api/execute', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ code: codeContent, language: lang, timeoutMs: 3000 }),
       });
       const data = (await resp.json()) as ExecuteApiResponse;

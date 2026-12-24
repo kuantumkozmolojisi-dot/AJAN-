@@ -801,6 +801,7 @@ app.post(
 app.post(
   '/api/execute',
   (req, res, next) => enforceRateLimit(executeLimiter, req, res, next),
+  requireAuthenticatedUser,
   async (req: Request, res: Response) => {
     const parsed = ExecuteRequestSchema.safeParse(req.body);
     if (!parsed.success) {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { Loader2, LogIn, LogOut, SearchCode } from 'lucide-react';
 import {
@@ -28,13 +28,14 @@ import {
 } from './components/AgentPipelineBar';
 import { CodeEditorPanel } from './components/CodeEditorPanel';
 import { FindingsPanel } from './components/FindingsPanel';
-import { TestResultsPanel } from './components/TestResultsPanel';
-import { TracePanel } from './components/TracePanel';
-import { DiffViewer } from './components/DiffViewer';
-import { TerminalPanel, type PendingTerminalFile } from './components/TerminalPanel';
-import { ArchitectureExplorer } from './components/ArchitectureExplorer';
-import { SelfBrainPanel } from './components/SelfBrainPanel';
-import { VoiceBuilderPanel } from './components/VoiceBuilderPanel';
+const TestResultsPanel = lazy(() => import('./components/TestResultsPanel').then((m) => ({ default: m.TestResultsPanel })));
+const TracePanel = lazy(() => import('./components/TracePanel').then((m) => ({ default: m.TracePanel })));
+const DiffViewer = lazy(() => import('./components/DiffViewer').then((m) => ({ default: m.DiffViewer })));
+import type { PendingTerminalFile } from './components/TerminalPanel';
+const TerminalPanel = lazy(() => import('./components/TerminalPanel').then((m) => ({ default: m.TerminalPanel })));
+const ArchitectureExplorer = lazy(() => import('./components/ArchitectureExplorer').then((m) => ({ default: m.ArchitectureExplorer })));
+const SelfBrainPanel = lazy(() => import('./components/SelfBrainPanel').then((m) => ({ default: m.SelfBrainPanel })));
+const VoiceBuilderPanel = lazy(() => import('./components/VoiceBuilderPanel').then((m) => ({ default: m.VoiceBuilderPanel })));
 
 const STORAGE_CODE_KEY = 'kod_denetim_l2_code_v1';
 const STORAGE_HISTORY_KEY = 'kod_denetim_l2_history_v1';
@@ -124,8 +125,13 @@ export default function App() {
   }, [code]);
 
   useEffect(() => {
-    fetch('/api/health')
-      .then((res) => (res.ok ? res.json() : null))
+    fetch('/api/health', { headers: { Accept: 'application/json' }, cache: 'no-cache' })
+      .then(async (res) => {
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok) throw new Error(`API ${res.status}`);
+        if (!contentType.includes('application/json')) throw new Error('API yanıtı JSON değil; Vercel Function yönlendirmesini kontrol edin.');
+        return res.json();
+      })
       .then(
         (
           data: {
@@ -139,9 +145,7 @@ export default function App() {
             const hasDeep = Boolean(data.deepAnalysisAvailable);
             setDeepAvailable(hasDeep);
             setHealthModel(data.model || '');
-            if (hasDeep) {
-              setEngineMode('hybrid');
-            }
+            // Hibrit motor kullanıcı tarafından açıkça seçilmedikçe etkinleştirilmez.
           } else {
             setBackendAvailable(false);
             setDeepAvailable(false);
@@ -392,9 +396,9 @@ export default function App() {
   };
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#F5F6F8] text-[#111827]">
+    <div className="ajan-shell flex min-h-screen flex-col text-[#E6EDF7]">
       {/* Üst Çubuk: Tek satır, 3 bölge */}
-      <header className="sticky top-0 z-20 border-b border-[#E2E5EA] bg-white/95 backdrop-blur-xs">
+      <header className="ajan-header sticky top-0 z-20 border-b border-white/10 backdrop-blur-xl">
         <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between gap-6 px-4 sm:px-6">
           <a
             href="#top"
@@ -402,13 +406,13 @@ export default function App() {
               e.preventDefault();
               setActiveTab('analyze');
             }}
-            className="font-display text-lg font-bold tracking-tight text-[#111827] whitespace-nowrap shrink-0"
+            className="ajan-brand font-display text-lg font-bold tracking-tight whitespace-nowrap shrink-0"
           >
-            Kod Denetim Ajanı
+            <span className="flex items-center gap-2.5"><span className="ajan-brand-mark"><SearchCode className="h-4 w-4" /></span><span>KOD DENETİM <span className="ajan-brand-accent">AJANI</span><span className="ajan-brand-subtitle">LOCAL-FIRST ENGINEERING STUDIO</span></span></span>
           </a>
 
           <nav
-            className="hidden md:flex items-center gap-5 text-sm font-medium"
+            className="ajan-desktop-nav hidden md:flex items-center gap-1.5 text-sm font-medium"
             aria-label="Ana gezinme"
           >
             {NAV_ITEMS.map((item) => {
@@ -421,8 +425,8 @@ export default function App() {
                     if (item.id === 'trace') setFocusedTraceAgent(null);
                     setActiveTab(item.id);
                   }}
-                  className={`relative py-5 whitespace-nowrap shrink-0 transition-colors ${
-                    active ? 'text-[#1D4ED8]' : 'text-[#4B5563] hover:text-[#111827]'
+                  className={`ajan-nav-link relative whitespace-nowrap shrink-0 transition-colors ${
+                    active ? 'ajan-nav-link-active' : ''
                   }`}
                 >
                   {item.label}
@@ -485,7 +489,7 @@ export default function App() {
         </div>
 
         <nav
-          className="flex md:hidden items-center gap-1 overflow-x-auto border-t border-[#E2E5EA] px-4 py-1.5"
+          className="ajan-mobile-nav flex md:hidden items-center gap-1 overflow-x-auto border-t border-white/10 px-4 py-2"
           aria-label="Mobil gezinme"
         >
           {NAV_ITEMS.map((item) => (
@@ -496,10 +500,8 @@ export default function App() {
                 if (item.id === 'trace') setFocusedTraceAgent(null);
                 setActiveTab(item.id);
               }}
-              className={`whitespace-nowrap shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                activeTab === item.id
-                  ? 'bg-[#EFF6FF] text-[#1D4ED8]'
-                  : 'text-[#4B5563] hover:text-[#111827]'
+              className={`ajan-mobile-nav-link whitespace-nowrap shrink-0 rounded-lg px-3 py-2 text-xs font-medium transition-colors ${
+                activeTab === item.id ? 'ajan-mobile-nav-active' : ''
               }`}
             >
               {item.label}
@@ -508,7 +510,17 @@ export default function App() {
         </nav>
       </header>
 
-      <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6">
+      <main className="ajan-main mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6">
+        {activeTab === 'analyze' && (
+          <section className="ajan-hero mb-6 flex flex-col justify-between gap-4 rounded-2xl px-5 py-5 sm:flex-row sm:items-center sm:px-7 sm:py-6">
+            <div>
+              <p className="ajan-eyebrow mb-2">AJAN / LOCAL-FIRST CODE INTELLIGENCE</p>
+              <h1 className="font-display text-2xl font-bold tracking-tight text-white sm:text-3xl">Kodunuzu anlayan <span className="ajan-hero-accent">7 aşamalı</span> denetim hattı.</h1>
+              <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-300">Statik analiz, kök neden, güvenli düzeltme ve bağımsız doğrulama tek bir çalışma alanında.</p>
+            </div>
+            <div className="ajan-hero-status shrink-0"><span className="ajan-status-dot" /><span>{backendAvailable ? 'API bağlantısı hazır' : 'Yerel önizleme modu'}</span></div>
+          </section>
+        )}
         {!backendAvailable && (
           <div className="mb-5 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-xs text-[#991B1B]">
             <strong>Sunucu Bağlantısı Yok:</strong> `/api/health` yanıt vermediği için
@@ -627,6 +639,7 @@ export default function App() {
           </div>
         )}
 
+        <Suspense fallback={<div className="rounded-xl border border-white/10 bg-slate-900/70 px-5 py-8 text-center text-sm text-slate-300">Bölüm hazırlanıyor…</div>}>
         {activeTab === 'builder' && (
           <VoiceBuilderPanel
             backendAvailable={backendAvailable}
@@ -718,9 +731,10 @@ export default function App() {
         {activeTab === 'brain' && <SelfBrainPanel />}
 
         {activeTab === 'architecture' && <ArchitectureExplorer />}
+        </Suspense>
       </main>
 
-      <footer className="border-t border-[#E2E5EA] bg-white">
+      <footer className="ajan-footer border-t border-white/10">
         <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-4 py-4 text-xs text-[#64748B] sm:px-6">
           <span>
             Kod Denetim Ajanı · Seviye 2 (A1–A7) · Gerçek AST, izole sunucu çalıştırma ve
