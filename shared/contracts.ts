@@ -708,6 +708,7 @@ export const TransformerClusterPlanSchema = z.object({
   microBatchesPerStep: z.number().int().min(1).max(128).optional().default(16),
   targetParamsBillion: z.number().min(0.05).max(500).optional().default(7),
   targetTokensBillion: z.number().min(1).max(15000).optional().default(100),
+  activationReserveGb: z.number().min(1).max(128).optional().default(6.5),
 });
 
 export const TransformerRewardTrainSchema = z.object({
