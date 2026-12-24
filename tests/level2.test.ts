@@ -62,7 +62,7 @@ import {
   verifyAnalyticalGradientNumerical,
 } from '../server/transformerEngine.ts';
 import { runDistributedPretrain, runScalingBenchmark } from '../server/transformerDistributed.ts';
-import { verifyFlashAttentionEquivalence } from '../server/flashAttention.ts';
+import { flashAttentionForward, verifyFlashAttentionEquivalence } from '../server/flashAttention.ts';
 import {
   buildPackedTokenShards,
   computeWsdLr,
