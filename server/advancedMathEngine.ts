@@ -2110,6 +2110,8 @@ export interface GrpoResult {
   clipEps: number;
   meanRewardBefore: number;
   meanRewardAfter: number;
+  objectiveLossBefore: number;
+  objectiveLossAfter: number;
   meanKlDiv: number;
   maxInitialRatioError: number;
   gradNorm: number;
@@ -2232,6 +2234,7 @@ export function runGrpoAlignmentStep(params: {
   // 3. Politika + Referans KL + Analitik Logit Gradyanı Birikimi (GRPO Amaç Fonksiyonu)
   const totalGrads = createZeroGradsExportHelper(st.weights);
   const candTraces: GrpoCandidateTrace[] = [];
+  let objectiveLossBefore = 0;
 
   for (let g = 0; g < G; g++) {
     const c = sampled[g];
@@ -2265,6 +2268,7 @@ export function runGrpoAlignmentStep(params: {
           kl += pCurDist[v] * Math.log(pCurDist[v] / Math.max(1e-300, pRefDist[v]));
         }
       }
+      objectiveLossBefore += (-Math.min(unclipped, clipped) + betaKl * kl) * invWeight;
       // d KL(pi || pi_ref) / d logits_v = pi_v * (log(pi_v/pi_ref_v) - KL).
       const policyLogProbGrad = isClipped ? 0 : -ratio * adv;
       for (let v = 0; v < V; v++) {
@@ -2301,36 +2305,58 @@ export function runGrpoAlignmentStep(params: {
   // Güncelleme sonrası gerçek forward-KL ve aynı adaylar üzerindeki ödül ölçümü.
   let rewardAfterSum = 0;
   let totalKlAll = 0;
+  let objectiveLossAfter = 0;
   for (let g = 0; g < G; g++) {
     const c = sampled[g];
     const postCache = transformerForward(st.cfg, st.weights, c.fullIds, V);
     const refCache = transformerForward(st.cfg, refWeights, c.fullIds, V);
     const btPost = sigmoid(scoreWithRewardHead(st.cfg, st.weights, rewardHead, c.fullIds, V).score);
     let candidateKl = 0;
+    let candidateObjective = 0;
+    const adv = advantages[g];
+    const genLen = Math.max(1, c.genIds.length);
     for (let t = promptIds.length - 1; t < c.fullIds.length - 1; t++) {
       const genStep = t - (promptIds.length - 1);
+      const targetId = c.fullIds[t + 1];
       const pPost = maskedPolicyDistribution(postCache.logits.subarray(t * V, (t + 1) * V), genStep >= 2);
       const pRef = maskedPolicyDistribution(refCache.logits.subarray(t * V, (t + 1) * V), genStep >= 2);
+      let tokenKl = 0;
       for (let v = 0; v < V; v++) {
-        if (pPost[v] > 0) candidateKl += (pPost[v] * Math.log(pPost[v] / Math.max(1e-300, pRef[v]))) / Math.max(1, c.genIds.length);
+        if (pPost[v] > 0) tokenKl += pPost[v] * Math.log(pPost[v] / Math.max(1e-300, pRef[v]));
       }
+      const pOld = Math.max(1e-300, c.oldTokenProbs[genStep] ?? pPost[targetId]);
+      const ratio = pPost[targetId] / pOld;
+      const unclipped = ratio * adv;
+      const clippedRatio = Math.max(1 - clipEps, Math.min(1 + clipEps, ratio));
+      const clipped = clippedRatio * adv;
+      candidateKl += tokenKl / genLen;
+      candidateObjective += (-Math.min(unclipped, clipped) + betaKl * tokenKl) / genLen;
     }
     candTraces[g].meanKl = Number(candidateKl.toFixed(5));
     totalKlAll += candidateKl / G;
+    objectiveLossAfter += candidateObjective / G;
     rewardAfterSum += 0.65 * c.verifiableScore + 0.35 * btPost;
   }
   const meanAfter = Number((rewardAfterSum / G).toFixed(4));
 
+  st.totalTokensTrained += sampled.reduce((sum, candidate) => sum + candidate.genIds.length, 0);
   db.prepare(`
-    INSERT INTO gpt_history (step, stage, optimizer, loss, val_loss, perplexity, grad_norm, lr, tokens_processed, created_at)
-    VALUES (?, 'dpo', 'adamw', ?, NULL, ?, ?, ?, ?, ?)
+    INSERT INTO gpt_grpo_history (
+      step, objective_loss_before, objective_loss_after, reward_before, reward_after,
+      kl_after, grad_norm, beta_kl, clip_eps, lr, created_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     st.step,
-    Number(Math.max(0.01, 2.0 - meanAfter).toFixed(4)),
-    Number(Math.exp(Math.min(8, Math.max(0.01, 2.0 - meanAfter))).toFixed(2)),
+    objectiveLossBefore,
+    objectiveLossAfter,
+    meanBefore,
+    meanAfter,
+    totalKlAll,
     gradNorm,
+    betaKl,
+    clipEps,
     lr,
-    st.totalTokensTrained,
     new Date().toISOString()
   );
   saveCheckpoint(db, st);
@@ -2342,6 +2368,8 @@ export function runGrpoAlignmentStep(params: {
     clipEps,
     meanRewardBefore: Number(meanBefore.toFixed(4)),
     meanRewardAfter: meanAfter,
+    objectiveLossBefore: Number(objectiveLossBefore.toFixed(6)),
+    objectiveLossAfter: Number(objectiveLossAfter.toFixed(6)),
     meanKlDiv: Number(totalKlAll.toFixed(5)),
     maxInitialRatioError: Number(maxInitialRatioError.toExponential(3)),
     gradNorm,
