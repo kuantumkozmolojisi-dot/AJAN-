@@ -2444,6 +2444,8 @@ test('51. 45×+ Sparse MoE (211.7M+ param, 11.520 ctx) Float32/Adafactor/Muon e�
     });
     assert.equal(grpoRes.candidates.length, 4);
     assert.ok(Number.isFinite(grpoRes.meanKlDiv) && grpoRes.meanKlDiv >= 0);
+    assert.ok(Number.isFinite(grpoRes.objectiveLossBefore));
+    assert.ok(Number.isFinite(grpoRes.objectiveLossAfter));
     assert.ok(
       grpoRes.maxInitialRatioError < 1e-8,
       `GRPO eski politika olasılıkları aynı dağılımdan gelmeli; ilk PPO oran hatası: ${grpoRes.maxInitialRatioError}`
