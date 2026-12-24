@@ -1624,6 +1624,7 @@ export interface RingZero2Result {
   bandwidthSavingPct: number;
   zero2OptimizerBytesPerWorker: number;
   fullAdamOptimizerBytes: number;
+  gradientScratchBytesPerWorker: number;
   optimizerMemorySavingPct: number;
   lossBefore: number;
   lossAfter: number;
@@ -1787,6 +1788,7 @@ export async function runRingZero2DistributedTrain(params: {
     bandwidthSavingPct: bwSavingPct,
     zero2OptimizerBytesPerWorker: zero2OptBytesPerWorker,
     fullAdamOptimizerBytes: fullAdamOptBytes,
+    gradientScratchBytesPerWorker: paramBytes * 2, // full structured grads + flat ring buffer per worker
     optimizerMemorySavingPct: optSavingPct,
     lossBefore,
     lossAfter: postTrain.loss,
