@@ -194,6 +194,7 @@ interface GrpoResponse {
   meanRewardBefore: number;
   meanRewardAfter: number;
   meanKlDiv: number;
+  maxInitialRatioError: number;
   gradNorm: number;
   candidates: Array<{
     candidateIndex: number;
@@ -1065,6 +1066,9 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
               </div>
               <div>
                 Gradyan Normu: <b>{grpoRes.gradNorm.toFixed(4)}</b>
+              </div>
+              <div>
+                Başlangıç PPO Oran Hatası: <b>{grpoRes.maxInitialRatioError.toExponential(1)}</b>
               </div>
               <div>
                 Süre: <b>{grpoRes.durationMs} ms</b>
