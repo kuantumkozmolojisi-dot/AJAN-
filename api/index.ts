@@ -1,12 +1,22 @@
+import type { Request, Response } from 'express';
 import { createApp } from '../server.ts';
 
-// Vercel'de yalnızca /tmp yazılabilir; yollar ilk istekte okunur.
-if (process.env.VERCEL) {
-  process.env.WORKSPACE_DB_PATH ??= '/tmp/workspaces.db';
-  process.env.BRAIN_DB_PATH ??= '/tmp/self_brain.db';
-  process.env.TRANSFORMER_DB_PATH ??= '/tmp/transformer_gpt.db';
+let cachedApp: ReturnType<typeof createApp> | null = null;
+
+function getApp() {
+  if (!cachedApp) {
+    cachedApp = createApp();
+  }
+  return cachedApp;
 }
 
-const app = createApp();
-
-export default app;
+export default function handler(req: Request, res: Response) {
+  try {
+    const app = getApp();
+    return app(req, res);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Sunucu başlatma hatası.',
+    });
+  }
+}

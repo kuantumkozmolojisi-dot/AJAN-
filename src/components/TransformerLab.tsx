@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
@@ -18,6 +18,7 @@ import {
   type ScalingBenchmarkRecord,
 } from './TransformerBenchmarkPanel';
 import { TransformerFrontierPanel } from './TransformerFrontierPanel';
+import { fetchJsonSafe } from '../lib/safeFetch';
 
 type LabTab = 'train' | 'frontier' | 'inspect' | 'posttrain' | 'benchmark' | 'micro' | 'guide';
 type SplitTab = 'train' | 'val' | 'test';
@@ -192,8 +193,38 @@ interface InspectionReport {
 }
 
 interface GradCheckResult {
-  checks: Array<{ name: string; analytical: number; numerical: number; absError: number }>;
+  checks: Array<{ name: string; analytical: number; numerical: number; absError: number; relError?: number }>;
   maxAbsError: number;
+  maxRelError?: number;
+  cosineSimilarity?: number;
+}
+
+interface TeachLiveResult {
+  taughtText: string;
+  responseText: string | null;
+  vocabSizeBefore: number;
+  vocabSizeAfter: number;
+  newTokensAdded: number;
+  unkCount: number;
+  stepsRun: number;
+  targetLossBefore: number;
+  targetLossAfter: number;
+  heldOutLossBefore?: number;
+  heldOutLossAfter?: number;
+  retentionLossBefore: number;
+  retentionLossAfter: number;
+  tokenAccuracyBefore?: number;
+  tokenAccuracyAfter?: number;
+  weightDeltaNorm?: number;
+  generatedPreview: string;
+  status: TransformerStatus;
+}
+
+export type TransformerLabSection = LabTab;
+
+export interface TransformerLabProps {
+  externalTab?: LabTab;
+  hideInternalTabs?: boolean;
 }
 
 interface GenerateResult {
@@ -354,8 +385,10 @@ function LossCurveSvg({ history }: { history: HistoryPoint[] }) {
   );
 }
 
-export function TransformerLab() {
-  const [tab, setTab] = useState<LabTab>('train');
+export function TransformerLab({ externalTab, hideInternalTabs = false }: TransformerLabProps = {}) {
+  const [internalTab, setInternalTab] = useState<LabTab>(externalTab ?? 'train');
+  const tab = externalTab ?? internalTab;
+  const setTab = (next: LabTab) => setInternalTab(next);
   const [status, setStatus] = useState<TransformerStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -417,6 +450,13 @@ export function TransformerLab() {
   const [dpoBeta, setDpoBeta] = useState(0.5);
   const [lastDpo, setLastDpo] = useState<DpoResult | null>(null);
 
+  // Serbest Metin / Soru-Cevap Canlı Eğit (0 <UNK> + Replay)
+  const [liveTeachText, setLiveTeachText] = useState('');
+  const [liveTeachResponse, setLiveTeachResponse] = useState('');
+  const [liveTeachSteps, setLiveTeachSteps] = useState(8);
+  const [liveTeachResult, setLiveTeachResult] = useState<TeachLiveResult | null>(null);
+  const splitsDirtyRef = useRef(false);
+
   const syncArchInputs = useCallback((cfg: TransformerConfigUi) => {
     setCustomDModel(cfg.dModel);
     setCustomNLayers(cfg.nLayers);
@@ -427,20 +467,18 @@ export function TransformerLab() {
   }, []);
 
   const syncDraftsFromStatus = useCallback((st: TransformerStatus, force = false) => {
-    if (force || !splitsDirty) {
+    if (force || !splitsDirtyRef.current) {
       setTrainDraft(st.datasetSplits.train.join('\n'));
       setValDraft(st.datasetSplits.val.join('\n'));
       setTestDraft(st.datasetSplits.test.join('\n'));
+      splitsDirtyRef.current = false;
       setSplitsDirty(false);
     }
-  }, [splitsDirty]);
+  }, []);
 
   const loadStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/transformer/status');
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Transformer durumu alınamadı.');
-      const st = data as TransformerStatus;
+      const { data: st } = await fetchJsonSafe<TransformerStatus>('/api/transformer/status');
       setStatus(st);
       syncArchInputs(st.config);
       setNumWorkers((prev) => Math.min(Math.max(1, prev), st.hardware.maxRecommendedWorkers));
@@ -454,14 +492,12 @@ export function TransformerLab() {
     const target = (text ?? inspectText).trim() || "Türkiye'nin başkenti Ankara'dır.";
     setBusy(true);
     try {
-      const res = await fetch('/api/transformer/inspect', {
+      const { data } = await fetchJsonSafe<InspectionReport>('/api/transformer/inspect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: target, probeLr: lr }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'İnceleme başarısız.');
-      setInspection(data as InspectionReport);
+      setInspection(data);
     } catch (err) {
       setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
     } finally {
@@ -471,14 +507,67 @@ export function TransformerLab() {
 
   useEffect(() => {
     void loadStatus();
-    void runInspect("Türkiye'nin başkenti Ankara'dır.");
   }, [loadStatus]);
+
+  useEffect(() => {
+    if (tab === 'inspect' && !inspection) {
+      void runInspect("Türkiye'nin başkenti Ankara'dır.");
+    }
+  }, [tab, inspection, runInspect]);
+
+  const handleTeachLive = async () => {
+    if (!liveTeachText.trim()) {
+      setNotice({ kind: 'err', text: 'Öğretilecek serbest metin boş olamaz.' });
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const { data } = await fetchJsonSafe<TeachLiveResult>('/api/transformer/teach-live', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: liveTeachText.trim(),
+          response: liveTeachResponse.trim() || undefined,
+          steps: liveTeachSteps,
+          lr: Math.min(0.05, Math.max(0.0005, lr)),
+        }),
+      });
+      setLiveTeachResult(data);
+      setStatus(data.status);
+      syncDraftsFromStatus(data.status, false);
+      setNotice({
+        kind: 'ok',
+        text: `Canlı öğrenildi (0 <UNK>=${data.unkCount === 0 ? 'evet' : data.unkCount}): Hedef kayıp ${data.targetLossBefore.toFixed(4)} → ${data.targetLossAfter.toFixed(4)} · Önceki bilgi kaybı ${data.retentionLossBefore.toFixed(4)} → ${data.retentionLossAfter.toFixed(4)}.`,
+      });
+    } catch (err) {
+      setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Canlı öğretme başarısız.' });
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleTrain = async () => {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/transformer/train', {
+      const { data } = await fetchJsonSafe<{
+        status: TransformerStatus;
+        stepsRun: number;
+        effectiveBatchSize: number;
+        lossBefore: number;
+        lossAfter: number;
+        lastBatchPreUpdateLoss: number;
+        valLossBefore: number | null;
+        valLossAfter: number | null;
+        valPerplexityAfter: number | null;
+        overfitGap: number | null;
+        bestCheckpointUpdated: boolean;
+        paddingWastePct: number;
+        tokensPerSec: number;
+        durationMs: number;
+        usedGradientCheckpointing: boolean;
+      }>('/api/transformer/train', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -494,9 +583,7 @@ export function TransformerLab() {
           cosineSchedule,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Eğitim başarısız.');
-      setStatus(data.status as TransformerStatus);
+      setStatus(data.status);
       setLastTrainSummary({
         mode: 'single',
         stepsRun: data.stepsRun,
@@ -529,7 +616,27 @@ export function TransformerLab() {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/transformer/train-distributed', {
+      const { data } = await fetchJsonSafe<{
+        status: TransformerStatus;
+        stepsRun: number;
+        workersUsed: number;
+        effectiveBatchSize: number;
+        lossBefore: number;
+        lossAfter: number;
+        lastBatchPreUpdateLoss: number;
+        valLossBefore: number | null;
+        valLossAfter: number | null;
+        valPerplexityAfter: number | null;
+        overfitGap: number | null;
+        bestCheckpointUpdated: boolean;
+        paddingWastePct: number;
+        tokensPerSec: number;
+        durationMs: number;
+        usedGradientCheckpointing: boolean;
+        totalComputeMs: number;
+        totalAllReduceMs: number;
+        allReduceOverheadPct: number;
+      }>('/api/transformer/train-distributed', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -546,9 +653,7 @@ export function TransformerLab() {
           cosineSchedule,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Dağıtık eğitim başarısız.');
-      setStatus(data.status as TransformerStatus);
+      setStatus(data.status);
       setLastTrainSummary({
         mode: 'distributed',
         stepsRun: data.stepsRun,
@@ -597,22 +702,19 @@ export function TransformerLab() {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/transformer/splits', {
+      const { data: st } = await fetchJsonSafe<TransformerStatus>('/api/transformer/splits', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ train, val, test, targetMerges }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Veri kümesi güncellenemedi.');
-      const st = data as TransformerStatus;
       setStatus(st);
+      splitsDirtyRef.current = false;
       setSplitsDirty(false);
       setLastTrainSummary(null);
       setNotice({
         kind: 'ok',
         text: `Train/Val/Test (${st.datasetCounts.train}/${st.datasetCounts.val}/${st.datasetCounts.test}) kaydedildi. BPE yalnızca train üzerinde sıfır sızıntıyla kuruldu (${st.vocabSize} token).`,
       });
-      void runInspect(train[0]);
     } catch (err) {
       setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
     } finally {
@@ -624,10 +726,13 @@ export function TransformerLab() {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/transformer/evaluate-test', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Test değerlendirmesi başarısız.');
-      setStatus(data.status as TransformerStatus);
+      const { data } = await fetchJsonSafe<{
+        status: TransformerStatus;
+        testLoss: number;
+        testPerplexity: number;
+        testTokens: number;
+      }>('/api/transformer/evaluate-test', { method: 'POST' });
+      setStatus(data.status);
       setNotice({
         kind: 'ok',
         text: `Bağımsız Test Seti: Loss ${data.testLoss.toFixed(4)} · PPL ${data.testPerplexity.toFixed(2)} (${data.testTokens} token, yalnızca ileri yayılım).`,
@@ -643,10 +748,9 @@ export function TransformerLab() {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/transformer/restore-best', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'En iyi checkpoint geri yüklenemedi.');
-      const st = data as TransformerStatus;
+      const { data: st } = await fetchJsonSafe<TransformerStatus>('/api/transformer/restore-best', {
+        method: 'POST',
+      });
       setStatus(st);
       setNotice({
         kind: 'ok',
@@ -663,14 +767,15 @@ export function TransformerLab() {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/transformer/benchmark', {
+      const { data } = await fetchJsonSafe<{
+        status: TransformerStatus;
+        record: ScalingBenchmarkRecord;
+      }>('/api/transformer/benchmark', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ includeLargeScale }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Ölçekleme benchmarkı başarısız.');
-      setStatus(data.status as TransformerStatus);
+      setStatus(data.status);
       setNotice({
         kind: 'ok',
         text: `Ölçekleme benchmarkı tamamlandı: α=${data.record.corpusScalingExponent.toFixed(3)}, sıkıştırma kazancı %${data.record.tokenizerCompressionGainPct.toFixed(1)}.`,
@@ -687,7 +792,7 @@ export function TransformerLab() {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/transformer/generate', {
+      const { data } = await fetchJsonSafe<GenerateResult>('/api/transformer/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -698,9 +803,7 @@ export function TransformerLab() {
           useKvCache,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Üretim başarısız.');
-      setGenResult(data as GenerateResult);
+      setGenResult(data);
     } catch (err) {
       setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
     } finally {
@@ -712,18 +815,15 @@ export function TransformerLab() {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/transformer/verify-gradients', {
+      const { data: gc } = await fetchJsonSafe<GradCheckResult>('/api/transformer/verify-gradients', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ epsilon: 1e-5 }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Gradyan testi başarısız.');
-      const gc = data as GradCheckResult;
       setGradCheck(gc);
       setNotice({
         kind: gc.maxAbsError < 1e-3 ? 'ok' : 'err',
-        text: `Analitik vs sayısal gradyan kontrolü tamamlandı (maks mutlak hata: ${gc.maxAbsError.toExponential(2)}).`,
+        text: `Analitik vs sayısal gradyan kontrolü tamamlandı (maks mutlak hata: ${gc.maxAbsError.toExponential(2)}${typeof gc.cosineSimilarity === 'number' ? ` · kosinüs: ${gc.cosineSimilarity}` : ''}).`,
       });
     } catch (err) {
       setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
@@ -736,14 +836,17 @@ export function TransformerLab() {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/transformer/sft', {
+      const { data } = await fetchJsonSafe<{
+        status: TransformerStatus;
+        stepsRun: number;
+        lossBefore: number;
+        lossAfter: number;
+      }>('/api/transformer/sft', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt: sftPrompt, response: sftResponse, steps: sftSteps, lr: 0.003 }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'SFT başarısız.');
-      setStatus(data.status as TransformerStatus);
+      setStatus(data.status);
       setNotice({
         kind: 'ok',
         text: `${data.stepsRun} SFT adımı tamamlandı: Kayıp ${data.lossBefore.toFixed(4)} → ${data.lossAfter.toFixed(4)}.`,
@@ -759,7 +862,7 @@ export function TransformerLab() {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/transformer/dpo', {
+      const { data: resDpo } = await fetchJsonSafe<DpoResult>('/api/transformer/dpo', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -770,9 +873,6 @@ export function TransformerLab() {
           lr: 0.01,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'DPO başarısız.');
-      const resDpo = data as DpoResult;
       setLastDpo(resDpo);
       setStatus(resDpo.status);
       setNotice({
@@ -802,23 +902,20 @@ export function TransformerLab() {
               dFF: customDFF,
               maxSeqLen: customMaxSeqLen,
             };
-      const res = await fetch('/api/transformer/architecture', {
+      const { data: st } = await fetchJsonSafe<TransformerStatus>('/api/transformer/architecture', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Mimari güncellenemedi.');
-      const st = data as TransformerStatus;
       setStatus(st);
       syncArchInputs(st.config);
       setGenResult(null);
       setLastTrainSummary(null);
+      setInspection(null);
       setNotice({
         kind: 'ok',
         text: `Mimari güncellendi: ${st.config.nLayers}L · d=${st.config.dModel} · ${st.config.nHeads}Q/${st.config.nKvHeads}KV GQA · ${st.totalParameters.toLocaleString('tr-TR')} parametre (~${Math.round(st.capacityVsBaseline.paramMultiplier)}× kapasite).`,
       });
-      void runInspect(inspectText);
     } catch (err) {
       setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
     } finally {
@@ -830,21 +927,21 @@ export function TransformerLab() {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/transformer/reset', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Sıfırlama başarısız.');
-      const st = data as TransformerStatus;
+      const { data: st } = await fetchJsonSafe<TransformerStatus>('/api/transformer/reset', {
+        method: 'POST',
+      });
       setStatus(st);
       syncArchInputs(st.config);
       syncDraftsFromStatus(st, true);
       setGenResult(null);
       setLastDpo(null);
       setLastTrainSummary(null);
+      setLiveTeachResult(null);
+      setInspection(null);
       setNotice({
         kind: 'ok',
         text: `Transformer sıfırdan ${st.config.dModel}d · ${st.config.nLayers} katman · ${st.config.nHeads}Q/${st.config.nKvHeads}KV GQA (${st.totalParameters.toLocaleString('tr-TR')} param) olarak yeniden kuruldu.`,
       });
-      void runInspect("Türkiye'nin başkenti Ankara'dır.");
     } catch (err) {
       setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
     } finally {
@@ -912,45 +1009,47 @@ export function TransformerLab() {
         </div>
       </div>
 
-      {/* Alt Sekmeler */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E5EA]">
-        <div className="flex flex-wrap items-center gap-1">
-          {(
-            [
-              { id: 'train', label: 'Canlı Eğitim & Üretim' },
-              { id: 'frontier', label: 'İleri Matematik (45× MoE · Flash · Ring · GRPO)' },
-              { id: 'benchmark', label: 'Ölçekleme Benchmarkı' },
-              { id: 'inspect', label: 'Adım Adım Matris İnceleme' },
-              { id: 'posttrain', label: 'SFT & Tercih (RLHF/DPO)' },
-              { id: 'micro', label: 'Sayısal Mikro Laboratuvar' },
-              { id: 'guide', label: 'Tam Teknik Rehber (1–9)' },
-            ] as Array<{ id: LabTab; label: string }>
-          ).map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setTab(t.id)}
-              className={`border-b-2 px-3 py-2 text-xs font-semibold transition-colors ${
-                tab === t.id
-                  ? 'border-[#1D4ED8] text-[#1D4ED8]'
-                  : 'border-transparent text-[#475569] hover:text-[#111827]'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
+      {/* Alt Sekmeler (yalnızca bağımsız modda veya gizlenmediğinde) */}
+      {!hideInternalTabs && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0]">
+          <div className="no-scrollbar flex items-center gap-1 overflow-x-auto">
+            {(
+              [
+                { id: 'train', label: 'Canlı Eğitim & Üretim' },
+                { id: 'frontier', label: 'İleri Matematik & MoE' },
+                { id: 'benchmark', label: 'Ölçekleme Benchmarkı' },
+                { id: 'inspect', label: 'Matris İnceleme' },
+                { id: 'posttrain', label: 'SFT & DPO' },
+                { id: 'micro', label: 'Mikro Laboratuvar' },
+                { id: 'guide', label: 'Teknik Rehber' },
+              ] as Array<{ id: LabTab; label: string }>
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setTab(t.id)}
+                className={`whitespace-nowrap shrink-0 border-b-2 px-3 py-2 text-xs font-semibold transition-colors ${
+                  tab === t.id
+                    ? 'border-[#2563EB] text-[#2563EB]'
+                    : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
 
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void handleReset()}
-          className="mb-1 inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-medium text-[#475569] hover:bg-[#F8FAFC] disabled:opacity-50"
-        >
-          <RotateCcw className="h-3 w-3" />
-          <span>Modeli Sıfırla</span>
-        </button>
-      </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleReset()}
+            className="mb-1 inline-flex items-center gap-1 rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-medium text-[#475569] hover:bg-[#F8FAFC] disabled:opacity-50"
+          >
+            <RotateCcw className="h-3 w-3" />
+            <span>Modeli Sıfırla</span>
+          </button>
+        </div>
+      )}
 
       {notice && (
         <div
@@ -1347,6 +1446,100 @@ export function TransformerLab() {
               )}
             </div>
 
+            {/* Serbest Metin / Soru-Cevap Canlı Eğit (0 <UNK> + Replay) */}
+            <div className="rounded-lg border border-[#E2E5EA] bg-white p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2 text-sm font-semibold text-[#111827]">
+                    <Sparkles className="h-4 w-4 text-[#15803D]" />
+                    <span>Serbest Metin / Soru-Cevap Canlı Eğit (0 &lt;UNK&gt; + Replay)</span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[#64748B]">
+                    Modelin hiç görmediği herhangi bir kelime veya diyaloğu yazın; eksik Unicode/alt-kelime tokenları
+                    mevcut ağırlıklar bozulmadan eklenir (0 &lt;UNK&gt;) ve geçmiş örneklerle tekrar düzenlileştirmesi
+                    (replay) uygulanarak unutma önlenir.
+                  </p>
+                </div>
+              </div>
+              <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-6">
+                <input
+                  type="text"
+                  value={liveTeachText}
+                  onChange={(e) => setLiveTeachText(e.target.value)}
+                  placeholder="Öğretilecek cümle / soru (ör: merhaba nasılsın)"
+                  className="sm:col-span-3 rounded-md border border-[#CBD5E1] px-3 py-1.5 text-xs focus:border-[#1D4ED8] focus:outline-none"
+                />
+                <input
+                  type="text"
+                  value={liveTeachResponse}
+                  onChange={(e) => setLiveTeachResponse(e.target.value)}
+                  placeholder="İsteğe bağlı hedef yanıt (ör: İyiyim, teşekkürler!)"
+                  className="sm:col-span-2 rounded-md border border-[#CBD5E1] px-3 py-1.5 text-xs focus:border-[#1D4ED8] focus:outline-none"
+                />
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    min={1}
+                    max={32}
+                    value={liveTeachSteps}
+                    onChange={(e) => setLiveTeachSteps(Math.max(1, Math.min(32, Number(e.target.value) || 8)))}
+                    className="w-14 rounded border border-[#CBD5E1] px-1.5 py-1.5 font-mono text-xs tabular-nums"
+                    title="Canlı eğitim adım sayısı"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || !liveTeachText.trim()}
+                    onClick={() => void handleTeachLive()}
+                    className="flex-1 rounded-md bg-[#15803D] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#166534] disabled:opacity-50"
+                  >
+                    Canlı Eğit
+                  </button>
+                </div>
+              </div>
+              {liveTeachResult && (
+                <div className="mt-2.5 grid grid-cols-2 gap-3 rounded-lg border border-[#BBF7D0] bg-[#F0FDF4] p-3 font-mono text-[11px] tabular-nums sm:grid-cols-3 lg:grid-cols-6">
+                  <div>
+                    <div className="font-sans text-[10px] font-medium text-[#166534]">Sözlük &amp; UNK</div>
+                    <div className="font-bold text-[#15803D]">
+                      {liveTeachResult.vocabSizeBefore}→{liveTeachResult.vocabSizeAfter} · UNK:{liveTeachResult.unkCount}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-sans text-[10px] font-medium text-[#166534]">Hedef Kaybı</div>
+                    <div className="font-bold text-[#2563EB]">
+                      {liveTeachResult.targetLossBefore.toFixed(3)} → {liveTeachResult.targetLossAfter.toFixed(3)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-sans text-[10px] font-medium text-[#166534]">Parafraz (Görülmemiş)</div>
+                    <div className="font-bold text-[#0F172A]">
+                      {liveTeachResult.heldOutLossBefore !== undefined && liveTeachResult.heldOutLossAfter !== undefined
+                        ? `${liveTeachResult.heldOutLossBefore.toFixed(3)} → ${liveTeachResult.heldOutLossAfter.toFixed(3)}`
+                        : '—'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-sans text-[10px] font-medium text-[#166534]">Token Doğruluğu</div>
+                    <div className="font-bold text-[#15803D]">
+                      {liveTeachResult.tokenAccuracyBefore !== undefined && liveTeachResult.tokenAccuracyAfter !== undefined
+                        ? `%${(liveTeachResult.tokenAccuracyBefore * 100).toFixed(1)} → %${(liveTeachResult.tokenAccuracyAfter * 100).toFixed(1)}`
+                        : '—'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-sans text-[10px] font-medium text-[#166534]">Ağırlık ||Δθ||₂</div>
+                    <div className="font-bold text-[#0F172A]">
+                      {liveTeachResult.weightDeltaNorm !== undefined ? liveTeachResult.weightDeltaNorm.toFixed(3) : '—'}
+                    </div>
+                  </div>
+                  <div className="truncate">
+                    <div className="font-sans text-[10px] font-medium text-[#166534]">GPT Devamı</div>
+                    <div className="truncate text-[#0F172A]">{liveTeachResult.generatedPreview}</div>
+                  </div>
+                </div>
+              )}
+            </div>
+
             {/* Autoregressive Çıkarım (KV-Cache) */}
             <div className="rounded-lg border border-[#E2E5EA] bg-white p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1520,6 +1713,7 @@ export function TransformerLab() {
                 rows={9}
                 value={splitTab === 'train' ? trainDraft : splitTab === 'val' ? valDraft : testDraft}
                 onChange={(e) => {
+                  splitsDirtyRef.current = true;
                   setSplitsDirty(true);
                   if (splitTab === 'train') setTrainDraft(e.target.value);
                   else if (splitTab === 'val') setValDraft(e.target.value);
@@ -1656,11 +1850,17 @@ export function TransformerLab() {
 
             {gradCheck && (
               <div className="mt-3 rounded-md border border-[#E2E5EA] bg-[#FAFBFD] p-3">
-                <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-[#111827]">
+                <div className="mb-2 flex flex-wrap items-center gap-2 text-xs font-semibold text-[#111827]">
                   <CheckCircle2 className="h-4 w-4 text-[#15803D]" />
                   <span>
                     Merkezi Sonlu Fark Doğrulaması (ε = 1e-5) — Maks Mutlak Hata:{' '}
                     <code className="text-[#15803D]">{gradCheck.maxAbsError.toExponential(3)}</code>
+                    {typeof gradCheck.maxRelError === 'number' && (
+                      <> · Maks Bağıl: <code className="text-[#1D4ED8]">{gradCheck.maxRelError.toExponential(2)}</code></>
+                    )}
+                    {typeof gradCheck.cosineSimilarity === 'number' && (
+                      <> · Kosinüs: <code className="text-[#15803D]">{gradCheck.cosineSimilarity}</code></>
+                    )}
                   </span>
                 </div>
                 <div className="max-h-48 overflow-y-auto">
@@ -1671,6 +1871,7 @@ export function TransformerLab() {
                         <th className="py-1 text-right">Analitik (Backprop)</th>
                         <th className="py-1 text-right">Sayısal</th>
                         <th className="py-1 text-right">|Hata|</th>
+                        <th className="py-1 text-right">Bağıl</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#E2E5EA]">
@@ -1680,6 +1881,7 @@ export function TransformerLab() {
                           <td className="py-1 text-right">{c.analytical.toFixed(8)}</td>
                           <td className="py-1 text-right">{c.numerical.toFixed(8)}</td>
                           <td className="py-1 text-right text-[#15803D]">{c.absError.toExponential(2)}</td>
+                          <td className="py-1 text-right text-[#1D4ED8]">{typeof c.relError === 'number' ? c.relError.toExponential(2) : '—'}</td>
                         </tr>
                       ))}
                     </tbody>

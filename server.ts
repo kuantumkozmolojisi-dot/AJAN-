@@ -6,10 +6,12 @@ import { fileURLToPath } from 'node:url';
 import {
   AnalyzeRequestSchema,
   AskAgentRequestSchema,
+  BrainAskOpenSchema,
   BrainEvolveRequestSchema,
   BrainFeedbackRequestSchema,
   BrainQueryRequestSchema,
   BrainSnapshotImportSchema,
+  BrainTeachOpenSchema,
   BrainTeachRequestSchema,
   BuildRequestSchema,
   ExecuteRequestSchema,
@@ -31,6 +33,7 @@ import {
   TransformerRingZero2Schema,
   TransformerSftSchema,
   TransformerSplitsSchema,
+  TransformerTeachLiveSchema,
   TransformerTrainSchema,
   TransformerVerifyGradSchema,
   TerminalExecRequestSchema,
@@ -52,6 +55,7 @@ import {
   runDpoPreferenceStep,
   runPretrainSteps,
   runSftSteps,
+  teachOpenTextAndTrain,
   updateCorpusAndRebuildVocab,
   updateDatasetSplits,
   updateModelArchitecture,
@@ -70,18 +74,23 @@ import {
   runRingZero2DistributedTrain,
   testMoeLongContextFlashPass,
   trainBradleyTerryRewardModel,
+  verifyMoeAnalyticalGradientNumerical,
 } from './server/advancedMathEngine.ts';
 import {
+  askOpenBrain,
   deleteBrainEpisode,
+  deleteOpenConcept,
   exportBrainSnapshot,
   getBrainStatus,
   importBrainSnapshot,
+  listOpenConcepts,
   predictIntentWithBrain,
   queryBrainKnowledge,
   recordUserFeedback,
   resetBrainToScratch,
   runSelfEvolutionCycle,
   teachCustomKnowledge,
+  teachOpenConcept,
 } from './server/selfLearningBrain.ts';
 import {
   GeminiServiceError,
@@ -346,6 +355,63 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
     }
   );
 
+  app.get(
+    '/api/brain/concepts',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (_req: Request, res: Response) => {
+      res.json({ concepts: listOpenConcepts() });
+    }
+  );
+
+  app.post(
+    '/api/brain/teach-open',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = BrainTeachOpenSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz açık kavram öğretme isteği.' });
+        return;
+      }
+      try {
+        const result = teachOpenConcept(parsed.data);
+        res.json({ ...result, status: getBrainStatus() });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Açık kavram öğretilemedi.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/brain/ask-open',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = BrainAskOpenSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz açık zeka sorgusu.' });
+        return;
+      }
+      try {
+        res.json(askOpenBrain(parsed.data));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Açık zeka sorgusu başarısız.' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/brain/concepts/:id',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const id = String(req.params.id || '').trim();
+      if (!id || id.length > 80) {
+        res.status(400).json({ error: 'Geçersiz kavram kimliği.' });
+        return;
+      }
+      const deleted = deleteOpenConcept(id);
+      res.json({ deleted, concepts: listOpenConcepts() });
+    }
+  );
+
   // --- Sıfırdan Decoder-Only GPT Transformer Motoru (/api/transformer/*) ---
   app.get(
     '/api/transformer/status',
@@ -459,6 +525,23 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
         return;
       }
       res.json(verifyAnalyticalGradientNumerical(parsed.data.epsilon));
+    }
+  );
+
+  app.post(
+    '/api/transformer/teach-live',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = TransformerTeachLiveSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz canlı öğretme isteği.' });
+        return;
+      }
+      try {
+        res.json(teachOpenTextAndTrain(parsed.data));
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Serbest metin eğitimi başarısız.' });
+      }
     }
   );
 
@@ -634,6 +717,23 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
         res.json(runMoeTrainSteps(parsed.data));
       } catch (err) {
         res.status(500).json({ error: err instanceof Error ? err.message : 'MoE eğitimi başarısız.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/transformer/moe/verify-gradients',
+    (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = TransformerVerifyGradSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Geçersiz epsilon değeri.' });
+        return;
+      }
+      try {
+        res.json(verifyMoeAnalyticalGradientNumerical(parsed.data.epsilon));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'MoE gradyan doğrulaması başarısız.' });
       }
     }
   );

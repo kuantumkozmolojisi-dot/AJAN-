@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { WorkspaceFile } from '../shared/contracts.ts';
+import { resolveWritableDataPath } from './writableDataPath.ts';
 
 export interface DbWorkspaceSessionRow {
   id: string;
@@ -27,9 +28,7 @@ let dbInstance: DatabaseSync | null = null;
 let dbLocation: string | null = null;
 
 function resolveDbPath(): string {
-  const envPath = process.env.WORKSPACE_DB_PATH?.trim();
-  if (envPath) return envPath;
-  return path.resolve(process.cwd(), 'data', 'workspaces.db');
+  return resolveWritableDataPath('WORKSPACE_DB_PATH', 'workspaces.db');
 }
 
 function ensureInitialized(): DatabaseSync {

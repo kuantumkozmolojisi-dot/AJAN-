@@ -17,14 +17,18 @@ import { runLevel2Pipeline } from '../server/orchestrator.ts';
 import { runUniversalStreamingBuild, stripCodeFences } from '../server/universalBuilder.ts';
 import {
   applyLearnedFixRules,
+  askOpenBrain,
+  deleteOpenConcept,
   getBrainStatus,
   learnFixPattern,
+  listOpenConcepts,
   predictIntentWithBrain,
   recordUserFeedback,
   resetBrainDbForTests,
   runSelfEvolutionCycle,
   stemTurkishWord,
   teachCustomKnowledge,
+  teachOpenConcept,
 } from '../server/selfLearningBrain.ts';
 import {
   DEFAULT_CONFIG,
@@ -52,6 +56,7 @@ import {
   runDpoPreferenceStep,
   runPretrainSteps,
   runSftSteps,
+  teachOpenTextAndTrain,
   trainBpeTokenizer,
   transformerBackwardFromLogitGrad,
   transformerForward,
@@ -65,12 +70,15 @@ import { runDistributedPretrain, runScalingBenchmark } from '../server/transform
 import { verifyFlashAttentionEquivalence } from '../server/flashAttention.ts';
 import {
   buildPackedTokenShards,
+  computeWsdLr,
   deduplicateCorpusMinHash,
   generateDiverseMultiDomainCorpus,
   readPackedShardBlock,
 } from '../server/corpusCurator.ts';
 import {
+  MOE_PRESETS,
   analyzeClusterAndGenerateScript,
+  estimateMoeParameters,
   getMoeStatus,
   initMoeModel,
   newtonSchulzOrthogonalize,
@@ -80,6 +88,7 @@ import {
   runRingZero2DistributedTrain,
   testMoeLongContextFlashPass,
   trainBradleyTerryRewardModel,
+  verifyMoeAnalyticalGradientNumerical,
 } from '../server/advancedMathEngine.ts';
 import { computeLineDiff } from '../src/engine/diffEngine.ts';
 import { CODE_SAMPLES } from '../src/engine/codeSamples.ts';
@@ -2322,6 +2331,282 @@ test('51. 45×+ Sparse MoE (211.7M+ param, 11.520 ctx) Float32/Adafactor/Muon e�
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('52. Matematiksel düzeltmeler (WSD/Cosine LR son adım, MoE birebir param & Float64 gradyan, ayrıştırılmış FlashAttention & Ring All-Reduce bant genişliği, ZeRO-1/2/3 küme sıralaması) doğrulanır', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-math-audit-'));
+  const dbPath = path.join(tmpDir, 'transformer_math.db');
+  const prevPath = process.env.TRANSFORMER_DB_PATH;
+  resetTransformerDbForTests(dbPath);
+
+  try {
+    // 1. Kısa ve uzun eğitimlerde WSD & Cosine LR tam son adımda minimuma ulaşmalı
+    for (const totalSteps of [2, 3, 4, 20]) {
+      const peak = 0.01;
+      const minFactor = 0.1;
+      const finalWsd = computeWsdLr(totalSteps - 1, totalSteps, peak, 0.1, 0.7, minFactor);
+      assert.ok(
+        Math.abs(finalWsd - peak * minFactor) < 1e-6,
+        `WSD T=${totalSteps} son adımda ${peak * minFactor} olmalı, gelen: ${finalWsd}`
+      );
+      if (totalSteps >= 3) {
+        const midWsd = computeWsdLr(1, totalSteps, peak, 0.1, 0.7, minFactor);
+        assert.ok(midWsd > finalWsd, `WSD T=${totalSteps} orta adım > son adım olmalı: ${midWsd} <= ${finalWsd}`);
+      }
+      const finalCos = computeScheduledLr(totalSteps - 1, totalSteps, peak, 0.1, minFactor);
+      assert.ok(
+        Math.abs(finalCos - peak * minFactor) < 1e-6,
+        `Cosine T=${totalSteps} son adımda ${peak * minFactor} olmalı, gelen: ${finalCos}`
+      );
+    }
+
+    // 2. Yoğun GPT & Sparse MoE (FlashAttention-2 + inverse RoPE + Switch Aux + Router) Float64 gradyan doğrulaması
+    const denseCheck = verifyAnalyticalGradientNumerical(1e-5);
+    assert.ok(denseCheck.maxAbsError < 1e-4, `Yoğun model maks |hata| yüksek: ${denseCheck.maxAbsError}`);
+    assert.ok(denseCheck.maxRelError < 1e-3, `Yoğun model maks bağıl hata yüksek: ${denseCheck.maxRelError}`);
+    assert.ok(denseCheck.cosineSimilarity > 0.9999, `Yoğun model kosinüs benzerliği düşük: ${denseCheck.cosineSimilarity}`);
+
+    const moeCheck = verifyMoeAnalyticalGradientNumerical(1e-5);
+    assert.ok(moeCheck.checks.length >= 15);
+    assert.ok(moeCheck.maxAbsError < 1e-4, `MoE maks |hata| yüksek: ${moeCheck.maxAbsError}`);
+    assert.ok(moeCheck.maxRelError < 1e-3, `MoE maks bağıl hata yüksek: ${moeCheck.maxRelError}`);
+    assert.ok(moeCheck.cosineSimilarity > 0.9999, `MoE kosinüs benzerliği düşük: ${moeCheck.cosineSimilarity}`);
+    for (const prefix of ['lmHeadW', 'wRouter', 'shared', 'expert', 'L0.wq', 'L0.wk', 'L0.wv', 'L0.wo', 'tokenEmb']) {
+      assert.ok(moeCheck.checks.some((c) => c.name.includes(prefix)), `MoE check eksik: ${prefix}`);
+    }
+
+    // 3. MoE tahmini parametre sayısı == gerçek ayrılan Float32Array eleman sayısı
+    const moeSnap = initMoeModel('moe-64m');
+    assert.equal(moeSnap.parameterCountExactMatch, true);
+    assert.ok(moeSnap.breakdown !== null);
+    const estCompact = estimateMoeParameters(MOE_PRESETS['moe-64m'], moeSnap.vocabSize);
+    assert.equal(moeSnap.totalParameters, estCompact.total);
+    assert.equal(moeSnap.activeParametersPerToken, estCompact.activePerToken);
+    assert.equal(releaseActiveMoeModel(), true);
+
+    // 4. FlashAttention-2 çalışma alanı vs çıktı ayrımı + Ring All-Reduce dürüst bant genişliği karşılaştırması
+    const flashLong = testMoeLongContextFlashPass(11520);
+    assert.ok(flashLong.outputBytes > 0 && flashLong.flashWorkspaceBytes > 0);
+    assert.equal(flashLong.flashBytesAllocated, flashLong.outputBytes + flashLong.flashWorkspaceBytes);
+    assert.ok(flashLong.denseMatrixBytes > flashLong.flashWorkspaceBytes * 100);
+    assert.ok(flashLong.workspaceSavingPct > 99, `Flash çalışma alanı kazancı >%99 olmalı: ${flashLong.workspaceSavingPct}`);
+
+    updateModelArchitecture({ presetId: 'compact-128' });
+    const ring = await runRingZero2DistributedTrain({ steps: 2, lr: 0.002, numWorkers: 3, microBatchSize: 1 });
+    assert.equal(ring.workersUsed, 3);
+    assert.ok(ring.ringBytesPerWorker < ring.paramServerRootBottleneckBytes);
+    assert.ok(ring.bottleneckBandwidthSavingPct > 30);
+    assert.ok(ring.totalClusterSavingVsAllToAllPct >= 0);
+
+    // 5. 3D GPU Kümesi ZeRO-1 > ZeRO-2 > ZeRO-3 GPU bellek sıralaması ve used/idle GPU muhasebesi
+    const z1 = analyzeClusterAndGenerateScript({ numGpus: 66, tp: 4, pp: 2, zeroStage: 1, targetParamsBillion: 7, targetTokensBillion: 100 });
+    const z2 = analyzeClusterAndGenerateScript({ numGpus: 66, tp: 4, pp: 2, zeroStage: 2, targetParamsBillion: 7, targetTokensBillion: 100 });
+    const z3 = analyzeClusterAndGenerateScript({ numGpus: 66, tp: 4, pp: 2, zeroStage: 3, targetParamsBillion: 7, targetTokensBillion: 100 });
+    assert.equal(z1.clusterSpec.usedGpus + z1.clusterSpec.idleGpus, 66);
+    assert.equal(z1.clusterSpec.usedGpus, 64);
+    assert.equal(z1.clusterSpec.idleGpus, 2);
+    assert.ok(z1.analytics.memoryPerGpuGb > z2.analytics.memoryPerGpuGb);
+    assert.ok(z2.analytics.memoryPerGpuGb > z3.analytics.memoryPerGpuGb);
+    assert.ok(z1.analytics.achievedTflopsPerGpu > 0);
+  } finally {
+    releaseActiveMoeModel();
+    resetTransformerDbForTests(prevPath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('53. Açık uçlu sürekli öğrenme (0 <UNK> dinamik BPE, replay düzenli GPT canlı eğitim, karşıt örnekli öz-zeka kavram hafızası, open-set reddi ve HTTP API rotaları) doğrulanır', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'open-learn-'));
+  const trDbPath = path.join(tmpDir, 'transformer_open.db');
+  const brDbPath = path.join(tmpDir, 'brain_open.db');
+  const prevTrPath = process.env.TRANSFORMER_DB_PATH;
+  const prevBrPath = process.env.BRAIN_DB_PATH;
+  resetTransformerDbForTests(trDbPath);
+  resetBrainDbForTests(brDbPath);
+
+  try {
+    // 1. Henüz öğretilmemiş kavramda dürüst open-set reddi (zorla kod sınıfına atamama)
+    const unknownQuery = 'kuantum dolanıklık elması';
+    const beforeAsk = askOpenBrain({ query: unknownQuery, includeGpt: true });
+    assert.equal(beforeAsk.known, false);
+    assert.equal(beforeAsk.source, 'unknown');
+
+    // 2. Doğrudan Transformer üzerinde yeni kelimelerle sıfır-<UNK> canlı eğitim + replay unutma kontrolü
+    const liveTr = teachOpenTextAndTrain({
+      text: 'nöronal plastiklik nedir?',
+      response: 'Deneyimle sinaptik bağların güçlenme kapasitesidir.',
+      steps: 8,
+      lr: 0.006,
+    });
+    assert.equal(liveTr.unkCount, 0, 'Dinamik sözlük genişletme sonrası <UNK> kalmamalı');
+    assert.ok(liveTr.vocabSizeAfter >= liveTr.vocabSizeBefore);
+    assert.ok(
+      liveTr.targetLossAfter < liveTr.targetLossBefore,
+      `Canlı GPT eğitimi hedef kaybı düşürmeli: ${liveTr.targetLossBefore} -> ${liveTr.targetLossAfter}`
+    );
+
+    // 3. Öz-Zeka açık kavram öğretimi + GPT senkronizasyonu + gerçek geri çağırma
+    const taughtConcept = teachOpenConcept({
+      input: unknownQuery,
+      answer: 'Dolanan parçacıkların ölçüm anında gösterdiği anlık kuantum korelasyonudur.',
+      category: 'kuantum fizik',
+      steps: 10,
+      syncTransformer: true,
+    });
+    assert.ok(taughtConcept.lossAfter < taughtConcept.lossBefore, `Karşıt kavram kaybı düşmeli: ${taughtConcept.lossBefore} -> ${taughtConcept.lossAfter}`);
+    assert.ok(taughtConcept.similarityAfter > taughtConcept.similarityBefore);
+    assert.ok(taughtConcept.transformerSync !== null);
+    assert.equal(taughtConcept.transformerSync.unkCount, 0);
+    assert.ok(taughtConcept.transformerSync.targetLossAfter < taughtConcept.transformerSync.targetLossBefore);
+
+    const afterAsk = askOpenBrain({ query: unknownQuery, includeGpt: true });
+    assert.equal(afterAsk.known, true);
+    assert.equal(afterAsk.source, 'open-concept');
+    assert.ok(afterAsk.answer.includes('kuantum korelasyonudur'));
+    assert.ok(afterAsk.confidence >= 0.8);
+
+    // Kalıcılık: listeleme + yeniden açma + silme
+    assert.ok(listOpenConcepts().some((c) => c.inputText === unknownQuery));
+    resetBrainDbForTests(brDbPath);
+    const afterReloadAsk = askOpenBrain({ query: unknownQuery, includeGpt: false });
+    assert.equal(afterReloadAsk.known, true);
+    assert.equal(afterReloadAsk.source, 'open-concept');
+
+    // 4. Express HTTP uç noktaları JSON olarak 200 dönmeli
+    const app = createApp();
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== 'string');
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+      const resAsk = await fetch(`${baseUrl}/api/brain/ask-open`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: 'bilinmeyen xyz terimi 987', includeGpt: false }),
+      });
+      assert.equal(resAsk.status, 200);
+      const askJson = (await resAsk.json()) as { known: boolean; source: string };
+      assert.equal(askJson.known, false);
+      assert.equal(askJson.source, 'unknown');
+
+      const resTeach = await fetch(`${baseUrl}/api/brain/teach-open`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          input: 'hiperbolik geometri',
+          answer: 'Sabit negatif eğrilikli Öklid-dışı geometridir.',
+          category: 'matematik',
+          steps: 6,
+          syncTransformer: false,
+        }),
+      });
+      assert.equal(resTeach.status, 200);
+      const teachJson = (await resTeach.json()) as { lossBefore: number; lossAfter: number };
+      assert.ok(teachJson.lossAfter < teachJson.lossBefore);
+
+      const resTrLive = await fetch(`${baseUrl}/api/transformer/teach-live`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: 'otomat teorisi nedir?',
+          response: 'Soyut makineleri ve biçimsel dilleri inceleyen kuramdır.',
+          steps: 4,
+          lr: 0.005,
+        }),
+      });
+      assert.equal(resTrLive.status, 200);
+      const trLiveJson = (await resTrLive.json()) as { unkCount: number; targetLossBefore: number; targetLossAfter: number };
+      assert.equal(trLiveJson.unkCount, 0);
+      assert.ok(trLiveJson.targetLossAfter < trLiveJson.targetLossBefore);
+
+      const resMoeGrad = await fetch(`${baseUrl}/api/transformer/moe/verify-gradients`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ epsilon: 1e-5 }),
+      });
+      assert.equal(resMoeGrad.status, 200);
+      const moeGradJson = (await resMoeGrad.json()) as { maxAbsError: number; cosineSimilarity: number };
+      assert.ok(moeGradJson.maxAbsError < 1e-4);
+      assert.ok(moeGradJson.cosineSimilarity > 0.9999);
+
+      const resList = await fetch(`${baseUrl}/api/brain/concepts`);
+      assert.equal(resList.status, 200);
+      const listJson = (await resList.json()) as { concepts: Array<{ id: string }> };
+      assert.ok(listJson.concepts.length >= 2);
+
+      assert.equal(deleteOpenConcept(taughtConcept.concept.id), true);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    resetTransformerDbForTests(prevTrPath);
+    resetBrainDbForTests(prevBrPath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('54. Gerçek öğrenme kanıtı (2-katmanlı SiLU MLP ağırlık değişimi, görülmemiş parafraz genellemesi, GPT held-out kayıp düşüşü, token doğruluğu artışı ve substring kestirmesi olmadan open-set reddi) doğrulanır', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'real-learning-'));
+  const trDbPath = path.join(tmpDir, 'transformer_real.db');
+  const brDbPath = path.join(tmpDir, 'brain_real.db');
+  const prevTrPath = process.env.TRANSFORMER_DB_PATH;
+  const prevBrPath = process.env.BRAIN_DB_PATH;
+  resetTransformerDbForTests(trDbPath);
+  resetBrainDbForTests(brDbPath);
+
+  try {
+    const tr = teachOpenTextAndTrain({
+      text: 'entropi artışı nedir?',
+      response: 'Kapalı sistemlerde düzensizliğin zamanla yükselmesidir.',
+      steps: 8,
+      lr: 0.006,
+    });
+    assert.equal(tr.unkCount, 0);
+    assert.ok(tr.weightDeltaNorm > 0, `Ağırlık değişim normu pozitif olmalı: ${tr.weightDeltaNorm}`);
+    assert.ok(tr.targetLossAfter < tr.targetLossBefore, `Hedef kaybı düşmeli: ${tr.targetLossBefore} -> ${tr.targetLossAfter}`);
+    assert.ok(
+      tr.heldOutLossAfter < tr.heldOutLossBefore,
+      `Görülmemiş parafraz kaybı düşmeli: ${tr.heldOutLossBefore} -> ${tr.heldOutLossAfter}`
+    );
+    assert.ok(
+      tr.tokenAccuracyAfter >= tr.tokenAccuracyBefore,
+      `Top-1 token doğruluğu gerilememeli: ${tr.tokenAccuracyBefore} -> ${tr.tokenAccuracyAfter}`
+    );
+
+    const taught = teachOpenConcept({
+      input: 'kuantum dolanıklık elması',
+      answer: 'İki parçacığın durumlarının mesafeden bağımsız eşzamanlı korelasyonudur.',
+      category: 'kuantum fizik',
+      steps: 10,
+      syncTransformer: false,
+    });
+    assert.ok(taught.neuralWeightDelta > 0, `MLP ağırlık hareketi pozitif olmalı: ${taught.neuralWeightDelta}`);
+    assert.ok(taught.lossAfter < taught.lossBefore, `Ortak kontrast kaybı düşmeli: ${taught.lossBefore} -> ${taught.lossAfter}`);
+    assert.ok(
+      taught.paraphraseSimAfter > taught.paraphraseSimBefore,
+      `Görülmemiş parafraz benzerliği artmalı: ${taught.paraphraseSimBefore} -> ${taught.paraphraseSimAfter}`
+    );
+
+    const unseenParaphrase = 'dolanıklık kuantum elması özeti';
+    assert.equal(unseenParaphrase.includes('kuantum dolanıklık elması'), false);
+    const paraAsk = askOpenBrain({ query: unseenParaphrase, includeGpt: false });
+    assert.equal(paraAsk.known, true, `Parafraz sorgusu sinirsel olarak hatırlanmalı (skor: ${paraAsk.confidence})`);
+    assert.equal(paraAsk.source, 'open-concept');
+    assert.ok(paraAsk.matchedConcept && paraAsk.matchedConcept.denseNeuralSimilarity > 0.5);
+
+    for (const unrelated of ['kırmızı elma bahçesi tarifi', 'bilinmeyen xyz terimi 987']) {
+      const unkAsk = askOpenBrain({ query: unrelated, includeGpt: false });
+      assert.equal(unkAsk.known, false, `İlişkisiz sorgu reddedilmeli: "${unrelated}" (skor: ${unkAsk.confidence})`);
+      assert.equal(unkAsk.source, 'unknown');
+    }
+  } finally {
+    resetTransformerDbForTests(prevTrPath);
+    resetBrainDbForTests(prevBrPath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

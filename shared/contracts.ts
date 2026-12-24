@@ -731,6 +731,26 @@ export const TransformerCurateCorpusSchema = z.object({
   jaccardThreshold: z.number().min(0.3).max(0.99).optional().default(0.72),
 });
 
+export const TransformerTeachLiveSchema = z.object({
+  text: z.string().min(1, 'Öğretilecek metin boş olamaz.').max(800),
+  response: z.string().max(800).optional(),
+  steps: z.number().int().min(1).max(32).optional().default(8),
+  lr: z.number().min(1e-4).max(0.05).optional().default(0.005),
+});
+
+export const BrainTeachOpenSchema = z.object({
+  input: z.string().min(1, 'Kavram girdisi boş olamaz.').max(400),
+  answer: z.string().min(1, 'Kavram yanıtı boş olamaz.').max(1200),
+  category: z.string().max(60).optional(),
+  steps: z.number().int().min(2).max(24).optional().default(8),
+  syncTransformer: z.boolean().optional().default(true),
+});
+
+export const BrainAskOpenSchema = z.object({
+  query: z.string().min(1, 'Soru veya kavram boş olamaz.').max(400),
+  includeGpt: z.boolean().optional().default(true),
+});
+
 export type BuildStreamEvent =
   | {
       type: 'build_started';

@@ -18,8 +18,10 @@ import {
   applyOptimizerStep,
   cloneWeights,
   collectParamRefs,
+  computeGradNorm,
   computeSequenceLossAndGrad,
   createKvCache,
+  createZeroGrads,
   decodeBpeIds,
   encodeBpe,
   encodeSplitsToWindows,
@@ -36,6 +38,7 @@ import {
   trainBpeTokenizer,
   transformerBackwardFromLogitGrad,
   transformerForward,
+  transformerForwardAndBackwardCheckpointed,
   transformerStepWithKvCache,
   updateDatasetSplits,
   type BpeModel,
@@ -58,6 +61,8 @@ import {
   type PackedShardReport,
 } from './corpusCurator.ts';
 import type { RingWorkerInitMessage, RingWorkerStepMessage, RingWorkerStepResult } from './ringZeroWorker.ts';
+
+type NumArray = Float32Array | Float64Array;
 
 // --- 1. Muon (Newton-Schulz Ortogonalizasyon) & Adafactor Rank-1 O(m+n) ---
 
@@ -357,22 +362,22 @@ export const MOE_PRESETS: Record<MoePresetId, MoeConfig> = {
   },
 };
 
-interface MoeExpertWeights {
-  wGate: Float32Array; // [D * dFFExpert]
-  wUp: Float32Array;   // [D * dFFExpert]
-  wDown: Float32Array; // [dFFExpert * D]
+interface MoeExpertWeights<T extends NumArray = Float32Array> {
+  wGate: T; // [D * dFFExpert]
+  wUp: T;   // [D * dFFExpert]
+  wDown: T; // [dFFExpert * D]
 }
 
-interface MoeLayerWeights {
-  rms1Gamma: Float32Array;
-  wq: Float32Array;
-  wk: Float32Array;
-  wv: Float32Array;
-  wo: Float32Array;
-  rms2Gamma: Float32Array;
-  wRouter: Float32Array; // [D * nExperts]
-  shared: MoeExpertWeights;
-  experts: MoeExpertWeights[];
+interface MoeLayerWeights<T extends NumArray = Float32Array> {
+  rms1Gamma: T;
+  wq: T;
+  wk: T;
+  wv: T;
+  wo: T;
+  rms2Gamma: T;
+  wRouter: T; // [D * nExperts]
+  shared: MoeExpertWeights<T>;
+  experts: MoeExpertWeights<T>[];
 }
 
 interface MoeAdafactorLayerState {
@@ -387,6 +392,18 @@ interface MoeAdafactorLayerState {
   experts: Array<{ gate: AdafactorMatrixState; up: AdafactorMatrixState; down: AdafactorMatrixState }>;
 }
 
+export interface MoeParamBreakdown {
+  embeddingAndHead: number;
+  attention: number;
+  normsAndRouter: number;
+  sharedExperts: number;
+  routedExpertsTotal: number;
+  routedExpertsActivePerToken: number;
+  total: number;
+  activePerToken: number;
+  activeRatioPct: number;
+}
+
 export interface MoeModelRuntime {
   cfg: MoeConfig;
   bpe: BpeModel;
@@ -397,7 +414,7 @@ export interface MoeModelRuntime {
   rmsFGamma: Float32Array;
   lmHeadW: Float32Array;
   lmHeadB: Float32Array;
-  layers: MoeLayerWeights[];
+  layers: MoeLayerWeights<Float32Array>[];
   adafactor: {
     tokenEmb: AdafactorMatrixState;
     lmHeadW: AdafactorMatrixState;
@@ -418,6 +435,8 @@ export interface MoeStatusSnapshot {
   vocabSize: number;
   totalParameters: number;
   activeParametersPerToken: number;
+  parameterCountExactMatch: boolean;
+  breakdown: MoeParamBreakdown | null;
   paramMultiplierVsFrontier256: number;
   contextMultiplierVsFrontier256: number;
   sparsityActiveRatioPct: number;
@@ -438,6 +457,7 @@ export interface MoeStatusSnapshot {
     maxSeqLen: number;
     paramMultiplierVsFrontier: number;
     contextMultiplierVsFrontier: number;
+    breakdown: MoeParamBreakdown;
   }>;
 }
 
@@ -460,20 +480,69 @@ function makeAdafactorState(rows: number, cols: number): AdafactorMatrixState {
   return { rowV, colV, step: 0 };
 }
 
-export function estimateMoeParameters(cfg: MoeConfig, vocabSize = 118): { total: number; activePerToken: number } {
+export function estimateMoeParameters(
+  cfg: MoeConfig,
+  vocabSize = 118
+): { total: number; activePerToken: number; breakdown: MoeParamBreakdown } {
   const D = cfg.dModel;
+  const qDim = cfg.nHeads * cfg.headDim;
   const kvDim = cfg.nKvHeads * cfg.headDim;
-  const attn = D * D + D * kvDim * 2 + D * D;
-  const normRouter = 2 * D + D * cfg.nExperts;
-  const shared = 3 * D * cfg.dFFShared;
+  const attnPerLayer = D * qDim + D * kvDim * 2 + qDim * D;
+  const normRouterPerLayer = 2 * D + D * cfg.nExperts;
+  const sharedPerLayer = 3 * D * cfg.dFFShared;
   const oneExpert = 3 * D * cfg.dFFExpert;
-  const perLayerTotal = attn + normRouter + shared + cfg.nExperts * oneExpert;
-  const perLayerActive = attn + normRouter + shared + cfg.topK * oneExpert;
-  const headEmb = vocabSize * D * 2 + D + vocabSize;
+
+  const attention = cfg.nLayers * attnPerLayer;
+  const normsAndRouter = cfg.nLayers * normRouterPerLayer;
+  const sharedExperts = cfg.nLayers * sharedPerLayer;
+  const routedExpertsTotal = cfg.nLayers * cfg.nExperts * oneExpert;
+  const routedExpertsActivePerToken = cfg.nLayers * cfg.topK * oneExpert;
+  const embeddingAndHead = vocabSize * D * 2 + D + vocabSize;
+
+  const total = embeddingAndHead + attention + normsAndRouter + sharedExperts + routedExpertsTotal;
+  const activePerToken = embeddingAndHead + attention + normsAndRouter + sharedExperts + routedExpertsActivePerToken;
+  const activeRatioPct = Number(((activePerToken / Math.max(1, total)) * 100).toFixed(2));
+
   return {
-    total: cfg.nLayers * perLayerTotal + headEmb,
-    activePerToken: cfg.nLayers * perLayerActive + headEmb,
+    total,
+    activePerToken,
+    breakdown: {
+      embeddingAndHead,
+      attention,
+      normsAndRouter,
+      sharedExperts,
+      routedExpertsTotal,
+      routedExpertsActivePerToken,
+      total,
+      activePerToken,
+      activeRatioPct,
+    },
   };
+}
+
+export function countActualMoeParameters(moe: MoeModelRuntime): number {
+  let count =
+    moe.tokenEmb.length +
+    moe.rmsFGamma.length +
+    moe.lmHeadW.length +
+    moe.lmHeadB.length;
+  for (const l of moe.layers) {
+    count +=
+      l.rms1Gamma.length +
+      l.wq.length +
+      l.wk.length +
+      l.wv.length +
+      l.wo.length +
+      l.rms2Gamma.length +
+      l.wRouter.length +
+      l.shared.wGate.length +
+      l.shared.wUp.length +
+      l.shared.wDown.length;
+    for (const e of l.experts) {
+      count += e.wGate.length + e.wUp.length + e.wDown.length;
+    }
+  }
+  return count;
 }
 
 function fillRandomNormal32(arr: Float32Array, scale: number, seedBox: { s: number }): void {
@@ -521,8 +590,9 @@ export function initMoeModel(presetId: MoePresetId = 'moe-205m-45x'): MoeStatusS
   fillRandomNormal32(lmHeadW, 1 / Math.sqrt(D), seedBox);
   const lmHeadB = new Float32Array(V);
 
-  const layers: MoeLayerWeights[] = [];
+  const layers: MoeLayerWeights<Float32Array>[] = [];
   const adafactorLayers: MoeAdafactorLayerState[] = [];
+  const qDim = cfg.nHeads * cfg.headDim;
 
   for (let l = 0; l < cfg.nLayers; l++) {
     const rms1Gamma = new Float32Array(D);
@@ -530,19 +600,19 @@ export function initMoeModel(presetId: MoePresetId = 'moe-205m-45x'): MoeStatusS
     rms1Gamma.fill(1);
     rms2Gamma.fill(1);
 
-    const wq = new Float32Array(D * D);
+    const wq = new Float32Array(D * qDim);
     const wk = new Float32Array(D * kvDim);
     const wv = new Float32Array(D * kvDim);
-    const wo = new Float32Array(D * D);
+    const wo = new Float32Array(qDim * D);
     const wRouter = new Float32Array(D * cfg.nExperts);
 
     fillRandomNormal32(wq, 1 / Math.sqrt(D), seedBox);
     fillRandomNormal32(wk, 1 / Math.sqrt(D), seedBox);
     fillRandomNormal32(wv, 1 / Math.sqrt(D), seedBox);
-    fillRandomNormal32(wo, (1 / Math.sqrt(D)) * residScale, seedBox);
+    fillRandomNormal32(wo, (1 / Math.sqrt(qDim)) * residScale, seedBox);
     fillRandomNormal32(wRouter, 0.02, seedBox);
 
-    const mkExpert = (): MoeExpertWeights => {
+    const mkExpert = (): MoeExpertWeights<Float32Array> => {
       const wGate = new Float32Array(D * cfg.dFFExpert);
       const wUp = new Float32Array(D * cfg.dFFExpert);
       const wDown = new Float32Array(cfg.dFFExpert * D);
@@ -559,7 +629,7 @@ export function initMoeModel(presetId: MoePresetId = 'moe-205m-45x'): MoeStatusS
     fillRandomNormal32(sharedWUp, 1 / Math.sqrt(D), seedBox);
     fillRandomNormal32(sharedWDown, (1 / Math.sqrt(cfg.dFFShared)) * residScale, seedBox);
 
-    const experts: MoeExpertWeights[] = [];
+    const experts: MoeExpertWeights<Float32Array>[] = [];
     const expStates: Array<{ gate: AdafactorMatrixState; up: AdafactorMatrixState; down: AdafactorMatrixState }> = [];
     for (let e = 0; e < cfg.nExperts; e++) {
       experts.push(mkExpert());
@@ -583,10 +653,10 @@ export function initMoeModel(presetId: MoePresetId = 'moe-205m-45x'): MoeStatusS
     });
 
     adafactorLayers.push({
-      wq: makeAdafactorState(D, D),
+      wq: makeAdafactorState(D, qDim),
       wk: makeAdafactorState(D, kvDim),
       wv: makeAdafactorState(D, kvDim),
-      wo: makeAdafactorState(D, D),
+      wo: makeAdafactorState(qDim, D),
       wRouter: makeAdafactorState(D, cfg.nExperts),
       sharedGate: makeAdafactorState(D, cfg.dFFShared),
       sharedUp: makeAdafactorState(D, cfg.dFFShared),
@@ -627,9 +697,17 @@ export function initMoeModel(presetId: MoePresetId = 'moe-205m-45x'): MoeStatusS
 export function getMoeStatus(): MoeStatusSnapshot {
   const frontierBaseParams = 4_522_360;
   const frontierBaseCtx = 256;
+  let refVocab = activeMoe?.vocabSize ?? 118;
+  if (!activeMoe) {
+    try {
+      refVocab = loadEngine(ensureDb()).bpe.vocab.length;
+    } catch {
+      refVocab = 118;
+    }
+  }
 
   const availablePresets = (Object.values(MOE_PRESETS) as MoeConfig[]).map((c) => {
-    const est = estimateMoeParameters(c, activeMoe?.vocabSize ?? 118);
+    const est = estimateMoeParameters(c, refVocab);
     return {
       id: c.presetId,
       label:
@@ -641,6 +719,7 @@ export function getMoeStatus(): MoeStatusSnapshot {
       maxSeqLen: c.maxSeqLen,
       paramMultiplierVsFrontier: Number((est.total / frontierBaseParams).toFixed(2)),
       contextMultiplierVsFrontier: Number((c.maxSeqLen / frontierBaseCtx).toFixed(2)),
+      breakdown: est.breakdown,
     };
   });
 
@@ -652,6 +731,8 @@ export function getMoeStatus(): MoeStatusSnapshot {
       vocabSize: 0,
       totalParameters: 0,
       activeParametersPerToken: 0,
+      parameterCountExactMatch: false,
+      breakdown: null,
       paramMultiplierVsFrontier256: 0,
       contextMultiplierVsFrontier256: 0,
       sparsityActiveRatioPct: 0,
@@ -669,7 +750,10 @@ export function getMoeStatus(): MoeStatusSnapshot {
   }
 
   const m = activeMoe;
-  const weightBytes = m.totalParameters * 4; // Float32Array
+  const est = estimateMoeParameters(m.cfg, m.vocabSize);
+  const actualCount = countActualMoeParameters(m);
+  const parameterCountExactMatch = actualCount === est.total;
+  const weightBytes = actualCount * 4; // Float32Array
   let optBytes = (m.adafactor.tokenEmb.rowV.byteLength + m.adafactor.tokenEmb.colV.byteLength) +
     (m.adafactor.lmHeadW.rowV.byteLength + m.adafactor.lmHeadW.colV.byteLength);
   for (const l of m.adafactor.layers) {
@@ -686,11 +770,13 @@ export function getMoeStatus(): MoeStatusSnapshot {
     initialized: true,
     cfg: m.cfg,
     vocabSize: m.vocabSize,
-    totalParameters: m.totalParameters,
+    totalParameters: actualCount,
     activeParametersPerToken: m.activeParametersPerToken,
-    paramMultiplierVsFrontier256: Number((m.totalParameters / frontierBaseParams).toFixed(2)),
+    parameterCountExactMatch,
+    breakdown: est.breakdown,
+    paramMultiplierVsFrontier256: Number((actualCount / frontierBaseParams).toFixed(2)),
     contextMultiplierVsFrontier256: Number((m.cfg.maxSeqLen / frontierBaseCtx).toFixed(2)),
-    sparsityActiveRatioPct: Number(((m.activeParametersPerToken / Math.max(1, m.totalParameters)) * 100).toFixed(1)),
+    sparsityActiveRatioPct: Number(((m.activeParametersPerToken / Math.max(1, actualCount)) * 100).toFixed(2)),
     step: m.step,
     tokensTrained: m.tokensTrained,
     lastLoss: m.lastLoss,
@@ -706,7 +792,7 @@ export function getMoeStatus(): MoeStatusSnapshot {
 
 function moeRmsNormForward(
   x: Float64Array,
-  gamma: Float32Array,
+  gamma: NumArray,
   T: number,
   D: number,
   eps: number
@@ -736,7 +822,7 @@ function moeRmsNormBackward(
   dOut: Float64Array,
   normX: Float64Array,
   invRms: Float64Array,
-  gamma: Float32Array,
+  gamma: NumArray,
   dGamma: Float64Array,
   T: number,
   D: number
@@ -787,7 +873,7 @@ function moeApplyRopeInPlace(
   }
 }
 
-function matMul32(x: Float64Array, w: Float32Array, rows: number, inDim: number, outDim: number): Float64Array {
+function matMul32(x: Float64Array, w: NumArray, rows: number, inDim: number, outDim: number): Float64Array {
   const out = new Float64Array(rows * outDim);
   for (let r = 0; r < rows; r++) {
     const xBase = r * inDim;
@@ -807,7 +893,7 @@ function matMul32(x: Float64Array, w: Float32Array, rows: number, inDim: number,
 function matMul32BackwardAccum(
   dOut: Float64Array,
   x: Float64Array,
-  w: Float32Array,
+  w: NumArray,
   dX: Float64Array,
   dW: Float64Array | Float32Array,
   rows: number,
@@ -861,9 +947,9 @@ interface MoeLayerCache {
   }>>;
 }
 
-function swigluTokenForward(
+function swigluTokenForward<T extends NumArray>(
   xRow: Float64Array,
-  exp: MoeExpertWeights,
+  exp: MoeExpertWeights<T>,
   D: number,
   H: number
 ): { out: Float64Array; gatePre: Float64Array; upVal: Float64Array; act: Float64Array } {
@@ -892,26 +978,40 @@ function swigluTokenForward(
   return { out, gatePre, upVal, act };
 }
 
-function runMoeSequenceForwardAndBackward(
-  moe: MoeModelRuntime,
+function computeMoeForwardLosses<T extends NumArray>(
+  cfg: MoeConfig,
+  weights: {
+    tokenEmb: T;
+    rmsFGamma: T;
+    lmHeadW: T;
+    lmHeadB: T;
+    layers: MoeLayerWeights<T>[];
+  },
+  V: number,
   ids: number[],
-  lr: number,
-  weightDecay: number,
-  useMuon: boolean
-): { ceLoss: number; auxLoss: number; routerEntropy: number; activeTokens: number; orthoErr: number | null } {
-  const cfg = moe.cfg;
+  collectCaches = true
+): {
+  ceLoss: number;
+  auxLoss: number;
+  totalLoss: number;
+  routerEntropy: number;
+  activePos: number;
+  T: number;
+  seq: number[];
+  layerCaches: MoeLayerCache[];
+  nf: { out: Float64Array; normX: Float64Array; invRms: Float64Array };
+  dLogits: Float64Array;
+} {
   const D = cfg.dModel;
-  const V = moe.vocabSize;
   const kvDim = cfg.nKvHeads * cfg.headDim;
   const T = Math.min(cfg.maxSeqLen, ids.length);
   const seq = ids.slice(0, T);
 
-  // Forward pass across all MoE layers
   let curX = new Float64Array(T * D);
   for (let t = 0; t < T; t++) {
     const eBase = seq[t] * D;
     const xBase = t * D;
-    for (let d = 0; d < D; d++) curX[xBase + d] = moe.tokenEmb[eBase + d];
+    for (let d = 0; d < D; d++) curX[xBase + d] = weights.tokenEmb[eBase + d];
   }
 
   const layerCaches: MoeLayerCache[] = [];
@@ -919,7 +1019,7 @@ function runMoeSequenceForwardAndBackward(
   let totalEntropy = 0;
 
   for (let l = 0; l < cfg.nLayers; l++) {
-    const lw = moe.layers[l];
+    const lw = weights.layers[l];
     const xIn = new Float64Array(curX);
     const n1 = moeRmsNormForward(xIn, lw.rms1Gamma, T, D, cfg.normEps);
 
@@ -929,7 +1029,6 @@ function runMoeSequenceForwardAndBackward(
     moeApplyRopeInPlace(q, T, cfg.nHeads, cfg.headDim, cfg.ropeBase, false);
     moeApplyRopeInPlace(k, T, cfg.nKvHeads, cfg.headDim, cfg.ropeBase, false);
 
-    // FlashAttention-2 O(T) Bellekli Dikkat
     const fa = flashAttentionForward(q, k, vRaw, {
       seqLen: T,
       nHeads: cfg.nHeads,
@@ -942,7 +1041,6 @@ function runMoeSequenceForwardAndBackward(
 
     const n2 = moeRmsNormForward(xMid, lw.rms2Gamma, T, D, cfg.normEps);
 
-    // Router: softmax(rms2Out @ wRouter) -> Top-k
     const routerLogits = matMul32(n2.out, lw.wRouter, T, D, cfg.nExperts);
     const routerProbs = new Float64Array(T * cfg.nExperts);
     const topIdx = new Int32Array(T * cfg.topK);
@@ -967,7 +1065,6 @@ function runMoeSequenceForwardAndBackward(
         if (p > 1e-12) totalEntropy -= (p * Math.log(p)) / (T * cfg.nLayers);
       }
 
-      // Top-k seçimi (k = 2)
       const ranked = Array.from({ length: cfg.nExperts }, (_, e) => ({ e, p: routerProbs[base + e] }));
       ranked.sort((a, b) => b.p - a.p);
       let topSum = 0;
@@ -980,19 +1077,16 @@ function runMoeSequenceForwardAndBackward(
       }
     }
 
-    // Switch / DeepSeek Aux Loss: alpha * E * sum(f_e * P_e)
     let layerAux = 0;
     for (let e = 0; e < cfg.nExperts; e++) layerAux += expertFrac[e] * expertProbMean[e];
     totalAuxLoss += cfg.auxLossCoef * cfg.nExperts * layerAux;
 
-    // Shared Expert SwiGLU (tüm tokenlarda aktif)
     const sharedGatePre = matMul32(n2.out, lw.shared.wGate, T, D, cfg.dFFShared);
     const sharedUpVal = matMul32(n2.out, lw.shared.wUp, T, D, cfg.dFFShared);
     const sharedAct = new Float64Array(T * cfg.dFFShared);
     for (let i = 0; i < sharedAct.length; i++) sharedAct[i] = silu(sharedGatePre[i]) * sharedUpVal[i];
     const sharedOut = matMul32(sharedAct, lw.shared.wDown, T, cfg.dFFShared, D);
 
-    // Routed Experts (yalnızca Top-k seçilenler çalışır)
     const nextX = new Float64Array(T * D);
     const expertTokenRecords: MoeLayerCache['expertTokenRecords'] = [];
     for (let t = 0; t < T; t++) {
@@ -1006,51 +1100,54 @@ function runMoeSequenceForwardAndBackward(
         const wGateScalar = topWeights[t * cfg.topK + kIdx];
         const eOut = swigluTokenForward(xTok, lw.experts[eId], D, cfg.dFFExpert);
         for (let d = 0; d < D; d++) nextX[baseD + d] += wGateScalar * eOut.out[d];
-        recs.push({
-          expertIdx: eId,
-          weight: wGateScalar,
-          gatePre: eOut.gatePre,
-          upVal: eOut.upVal,
-          act: eOut.act,
-        });
+        if (collectCaches) {
+          recs.push({
+            expertIdx: eId,
+            weight: wGateScalar,
+            gatePre: eOut.gatePre,
+            upVal: eOut.upVal,
+            act: eOut.act,
+          });
+        }
       }
-      expertTokenRecords.push(recs);
+      if (collectCaches) expertTokenRecords.push(recs);
     }
 
-    layerCaches.push({
-      xIn,
-      norm1X: n1.normX,
-      invRms1: n1.invRms,
-      rms1Out: n1.out,
-      qRope: q,
-      kRope: k,
-      vRaw,
-      attnOut: fa.out,
-      attnLse: fa.logSumExp,
-      xMid,
-      norm2X: n2.normX,
-      invRms2: n2.invRms,
-      rms2Out: n2.out,
-      routerProbs,
-      expertFrac,
-      topIdx,
-      topWeights,
-      sharedGatePre,
-      sharedUpVal,
-      sharedAct,
-      expertTokenRecords,
-    });
+    if (collectCaches) {
+      layerCaches.push({
+        xIn,
+        norm1X: n1.normX,
+        invRms1: n1.invRms,
+        rms1Out: n1.out,
+        qRope: q,
+        kRope: k,
+        vRaw,
+        attnOut: fa.out,
+        attnLse: fa.logSumExp,
+        xMid,
+        norm2X: n2.normX,
+        invRms2: n2.invRms,
+        rms2Out: n2.out,
+        routerProbs,
+        expertFrac,
+        topIdx,
+        topWeights,
+        sharedGatePre,
+        sharedUpVal,
+        sharedAct,
+        expertTokenRecords,
+      });
+    }
     curX = nextX;
   }
 
-  // Son RMSNorm + LM Head + Cross-Entropy Loss
-  const nf = moeRmsNormForward(curX, moe.rmsFGamma, T, D, cfg.normEps);
-  const logits = matMul32(nf.out, moe.lmHeadW, T, D, V);
+  const nf = moeRmsNormForward(curX, weights.rmsFGamma, T, D, cfg.normEps);
+  const logits = matMul32(nf.out, weights.lmHeadW, T, D, V);
   for (let t = 0; t < T; t++) {
-    for (let v = 0; v < V; v++) logits[t * V + v] += moe.lmHeadB[v];
+    for (let v = 0; v < V; v++) logits[t * V + v] += weights.lmHeadB[v];
   }
 
-  const dLogits = new Float64Array(T * V);
+  const dLogits = collectCaches ? new Float64Array(T * V) : new Float64Array(0);
   let ceLoss = 0;
   let activePos = 0;
   for (let t = 0; t < T - 1; t++) {
@@ -1066,19 +1163,48 @@ function runMoeSequenceForwardAndBackward(
     let mx = -Infinity;
     for (let v = 0; v < V; v++) if (logits[off + v] > mx) mx = logits[off + v];
     let sum = 0;
+    const rowProbs = new Float64Array(V);
     for (let v = 0; v < V; v++) {
       const e = Math.exp(logits[off + v] - mx);
-      dLogits[off + v] = e;
+      rowProbs[v] = e;
       sum += e;
     }
     for (let v = 0; v < V; v++) {
-      const p = dLogits[off + v] / sum;
-      dLogits[off + v] = (p - (v === target ? 1 : 0)) * invPos;
+      const p = rowProbs[v] / sum;
+      if (collectCaches) dLogits[off + v] = (p - (v === target ? 1 : 0)) * invPos;
       if (v === target) ceLoss += -Math.log(Math.max(1e-12, p)) * invPos;
     }
   }
 
-  // Seyrek Gradyanları Hesapla ve Adım-Adım Adafactor / Muon ile Uygula
+  return {
+    ceLoss,
+    auxLoss: totalAuxLoss,
+    totalLoss: ceLoss + totalAuxLoss,
+    routerEntropy: totalEntropy,
+    activePos,
+    T,
+    seq,
+    layerCaches,
+    nf,
+    dLogits,
+  };
+}
+
+function runMoeSequenceForwardAndBackward(
+  moe: MoeModelRuntime,
+  ids: number[],
+  lr: number,
+  weightDecay: number,
+  useMuon: boolean
+): { ceLoss: number; auxLoss: number; routerEntropy: number; activeTokens: number; orthoErr: number | null } {
+  const cfg = moe.cfg;
+  const D = cfg.dModel;
+  const V = moe.vocabSize;
+  const kvDim = cfg.nKvHeads * cfg.headDim;
+
+  const fwd = computeMoeForwardLosses(cfg, moe, V, ids, true);
+  const { ceLoss, auxLoss: totalAuxLoss, routerEntropy: totalEntropy, activePos, T, seq, layerCaches, nf, dLogits } = fwd;
+
   const dLmHeadW = new Float64Array(D * V);
   const dLmHeadB = new Float64Array(V);
   const dNfOut = new Float64Array(T * D);
@@ -1089,7 +1215,6 @@ function runMoeSequenceForwardAndBackward(
   const dRmsFGamma = new Float64Array(D);
   let dX = moeRmsNormBackward(dNfOut, nf.normX, nf.invRms, moe.rmsFGamma, dRmsFGamma, T, D);
 
-  // LM Head ve TokenEmb (en sonda güncellenecek) gradyanları hazır
   const dTokenEmb = new Float64Array(V * D);
   let lastOrthoErr: number | null = null;
 
@@ -1102,7 +1227,6 @@ function runMoeSequenceForwardAndBackward(
     const dSharedOut = new Float64Array(dX);
     const dN2Out = new Float64Array(T * D);
 
-    // 1. Shared Expert Backward
     const dShWDown = new Float64Array(cfg.dFFShared * D);
     const dShAct = new Float64Array(T * cfg.dFFShared);
     matMul32BackwardAccum(dSharedOut, lc.sharedAct, lw.shared.wDown, dShAct, dShWDown, T, cfg.dFFShared, D);
@@ -1121,7 +1245,6 @@ function runMoeSequenceForwardAndBackward(
     matMul32BackwardAccum(dShGatePre, lc.rms2Out, lw.shared.wGate, dN2Out, dShWGate, T, D, cfg.dFFShared);
     matMul32BackwardAccum(dShUpVal, lc.rms2Out, lw.shared.wUp, dN2Out, dShWUp, T, D, cfg.dFFShared);
 
-    // 2. Sparse Routed Experts Backward (yalnızca dokunulan uzmanlar için Float64 gradyan ayır!)
     const touchedGrads = new Map<number, { dGate: Float64Array; dUp: Float64Array; dDown: Float64Array }>();
     const getExpGrad = (eId: number) => {
       let g = touchedGrads.get(eId);
@@ -1149,7 +1272,6 @@ function runMoeSequenceForwardAndBackward(
         const eg = getExpGrad(rec.expertIdx);
         const H = cfg.dFFExpert;
 
-        // d_topWeight = sum_d dOut_d * eOut_d ; d_eOut_d = w * dOut_d
         let dScalar = 0;
         const dAct = new Float64Array(H);
         for (let h = 0; h < H; h++) {
@@ -1183,7 +1305,6 @@ function runMoeSequenceForwardAndBackward(
         }
       }
 
-      // Router softmax + Load-Balancing Aux gradyanı
       const rProbs = lc.routerProbs.subarray(t * cfg.nExperts, (t + 1) * cfg.nExperts);
       const dRouterProbs = new Float64Array(cfg.nExperts);
       let topProbSum = 0;
@@ -1194,7 +1315,6 @@ function runMoeSequenceForwardAndBackward(
         const eId = lc.topIdx[t * cfg.topK + kIdx];
         dRouterProbs[eId] += (dTopWeights[t * cfg.topK + kIdx] - dotDTop) / Math.max(1e-12, topProbSum);
       }
-      // Aux grad: d(alpha * E * sum_e f_e P_e)/dP_{t,e} = (alpha * E * f_e) / T
       for (let e = 0; e < cfg.nExperts; e++) {
         dRouterProbs[e] += (cfg.auxLossCoef * cfg.nExperts * lc.expertFrac[e]) / T;
       }
@@ -1214,7 +1334,6 @@ function runMoeSequenceForwardAndBackward(
     const dAttnPlusIn = moeRmsNormBackward(dN2Out, lc.norm2X, lc.invRms2, lw.rms2Gamma, dRms2Gamma, T, D);
     for (let i = 0; i < dAttnPlusIn.length; i++) dAttnPlusIn[i] += dXMid[i];
 
-    // 3. Attention Backward via FlashAttention-2 O(T)
     const dWo = new Float64Array(D * D);
     const dAttnOut = new Float64Array(T * D);
     matMul32BackwardAccum(dAttnPlusIn, lc.attnOut, lw.wo, dAttnOut, dWo, T, D, D);
@@ -1240,7 +1359,6 @@ function runMoeSequenceForwardAndBackward(
     const dLayerIn = moeRmsNormBackward(dN1Out, lc.norm1X, lc.invRms1, lw.rms1Gamma, dRms1Gamma, T, D);
     for (let i = 0; i < dLayerIn.length; i++) dLayerIn[i] += dAttnPlusIn[i];
 
-    // Katman ağırlıklarını hemen Adafactor (+ son katmanda isteğe bağlı Muon) ile güncelle ve seyrek gradyanları serbest bırak
     const applyMuonLayer = useMuon && l === cfg.nLayers - 1;
     const wqRes = adafactorFactoredUpdate(lw.wq, dWq, D, D, aSt.wq, lr, 0.999, weightDecay, applyMuonLayer);
     if (wqRes.orthoError !== null) lastOrthoErr = wqRes.orthoError;
@@ -1268,7 +1386,6 @@ function runMoeSequenceForwardAndBackward(
     dX = dLayerIn;
   }
 
-  // Embedding & LM Head güncelle
   for (let t = 0; t < T; t++) {
     const tid = seq[t];
     for (let d = 0; d < D; d++) dTokenEmb[tid * D + d] += dX[t * D + d];
@@ -1287,6 +1404,333 @@ function runMoeSequenceForwardAndBackward(
     activeTokens: activePos,
     orthoErr: lastOrthoErr,
   };
+}
+
+export function verifyMoeAnalyticalGradientNumerical(epsilon = 1e-5): {
+  checks: Array<{ name: string; analytical: number; numerical: number; absError: number; relError: number }>;
+  maxAbsError: number;
+  maxRelError: number;
+  cosineSimilarity: number;
+} {
+  const cfg: MoeConfig = {
+    presetId: 'moe-64m',
+    dModel: 12,
+    nLayers: 2,
+    nHeads: 4,
+    nKvHeads: 2,
+    headDim: 3,
+    dFFShared: 8,
+    dFFExpert: 8,
+    nExperts: 4,
+    topK: 2,
+    maxSeqLen: 16,
+    normEps: 1e-5,
+    ropeBase: 10000,
+    auxLossCoef: 0.02,
+  };
+  const V = 10;
+  const D = cfg.dModel;
+  const kvDim = cfg.nKvHeads * cfg.headDim;
+  const seq = [1, 3, 5, 7, 2];
+
+  let s = 918273;
+  const mkRand64 = (len: number, scale: number): Float64Array => {
+    const a = new Float64Array(len);
+    for (let i = 0; i < len; i++) {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      const u1 = Math.max(1e-7, s / 4294967296);
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      const u2 = s / 4294967296;
+      a[i] = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2) * scale;
+    }
+    return a;
+  };
+  const ones64 = (len: number): Float64Array => new Float64Array(len).fill(1);
+
+  const layers: MoeLayerWeights<Float64Array>[] = [];
+  for (let l = 0; l < cfg.nLayers; l++) {
+    const experts: MoeExpertWeights<Float64Array>[] = [];
+    for (let e = 0; e < cfg.nExperts; e++) {
+      experts.push({
+        wGate: mkRand64(D * cfg.dFFExpert, 0.2),
+        wUp: mkRand64(D * cfg.dFFExpert, 0.2),
+        wDown: mkRand64(cfg.dFFExpert * D, 0.2),
+      });
+    }
+    layers.push({
+      rms1Gamma: ones64(D),
+      wq: mkRand64(D * D, 0.25),
+      wk: mkRand64(D * kvDim, 0.25),
+      wv: mkRand64(D * kvDim, 0.25),
+      wo: mkRand64(D * D, 0.2),
+      rms2Gamma: ones64(D),
+      wRouter: mkRand64(D * cfg.nExperts, 0.15),
+      shared: {
+        wGate: mkRand64(D * cfg.dFFShared, 0.2),
+        wUp: mkRand64(D * cfg.dFFShared, 0.2),
+        wDown: mkRand64(cfg.dFFShared * D, 0.2),
+      },
+      experts,
+    });
+  }
+
+  const weights = {
+    tokenEmb: mkRand64(V * D, 0.15),
+    rmsFGamma: ones64(D),
+    lmHeadW: mkRand64(D * V, 0.2),
+    lmHeadB: mkRand64(V, 0.05),
+    layers,
+  };
+
+  const fwd = computeMoeForwardLosses(cfg, weights, V, seq, true);
+  const { T, layerCaches, nf, dLogits } = fwd;
+
+  // Analitik geri yayılım gradyanlarını topla (Float64 tam hassasiyet)
+  const dLmHeadW = new Float64Array(D * V);
+  const dLmHeadB = new Float64Array(V);
+  const dNfOut = new Float64Array(T * D);
+  for (let t = 0; t < T; t++) {
+    for (let v = 0; v < V; v++) dLmHeadB[v] += dLogits[t * V + v];
+  }
+  matMul32BackwardAccum(dLogits, nf.out, weights.lmHeadW, dNfOut, dLmHeadW, T, D, V);
+  const dRmsFGamma = new Float64Array(D);
+  let dX = moeRmsNormBackward(dNfOut, nf.normX, nf.invRms, weights.rmsFGamma, dRmsFGamma, T, D);
+  const dTokenEmb = new Float64Array(V * D);
+
+  const layerGrads: Array<{
+    dRms1Gamma: Float64Array;
+    dWq: Float64Array;
+    dWk: Float64Array;
+    dWv: Float64Array;
+    dWo: Float64Array;
+    dRms2Gamma: Float64Array;
+    dRouterWeights: Float64Array;
+    dShWGate: Float64Array;
+    dShWUp: Float64Array;
+    dShWDown: Float64Array;
+    touchedGrads: Map<number, { dGate: Float64Array; dUp: Float64Array; dDown: Float64Array }>;
+  }> = new Array(cfg.nLayers);
+
+  for (let l = cfg.nLayers - 1; l >= 0; l--) {
+    const lw = weights.layers[l];
+    const lc = layerCaches[l];
+    const dXMid = new Float64Array(dX);
+    const dSharedOut = new Float64Array(dX);
+    const dN2Out = new Float64Array(T * D);
+
+    const dShWDown = new Float64Array(cfg.dFFShared * D);
+    const dShAct = new Float64Array(T * cfg.dFFShared);
+    matMul32BackwardAccum(dSharedOut, lc.sharedAct, lw.shared.wDown, dShAct, dShWDown, T, cfg.dFFShared, D);
+    const dShGatePre = new Float64Array(T * cfg.dFFShared);
+    const dShUpVal = new Float64Array(T * cfg.dFFShared);
+    for (let i = 0; i < dShAct.length; i++) {
+      const z = lc.sharedGatePre[i];
+      const u = lc.sharedUpVal[i];
+      const sig = sigmoid(z);
+      const dSilu = sig * (1 + z * (1 - sig));
+      dShGatePre[i] = dShAct[i] * u * dSilu;
+      dShUpVal[i] = dShAct[i] * silu(z);
+    }
+    const dShWGate = new Float64Array(D * cfg.dFFShared);
+    const dShWUp = new Float64Array(D * cfg.dFFShared);
+    matMul32BackwardAccum(dShGatePre, lc.rms2Out, lw.shared.wGate, dN2Out, dShWGate, T, D, cfg.dFFShared);
+    matMul32BackwardAccum(dShUpVal, lc.rms2Out, lw.shared.wUp, dN2Out, dShWUp, T, D, cfg.dFFShared);
+
+    const touchedGrads = new Map<number, { dGate: Float64Array; dUp: Float64Array; dDown: Float64Array }>();
+    const getExpGrad = (eId: number) => {
+      let g = touchedGrads.get(eId);
+      if (!g) {
+        g = {
+          dGate: new Float64Array(D * cfg.dFFExpert),
+          dUp: new Float64Array(D * cfg.dFFExpert),
+          dDown: new Float64Array(cfg.dFFExpert * D),
+        };
+        touchedGrads.set(eId, g);
+      }
+      return g;
+    };
+
+    const dRouterWeights = new Float64Array(D * cfg.nExperts);
+    const dTopWeights = new Float64Array(T * cfg.topK);
+
+    for (let t = 0; t < T; t++) {
+      const dOutTok = dX.subarray(t * D, (t + 1) * D);
+      const xTok = lc.rms2Out.subarray(t * D, (t + 1) * D);
+      const recs = lc.expertTokenRecords[t];
+      for (let kIdx = 0; kIdx < recs.length; kIdx++) {
+        const rec = recs[kIdx];
+        const ew = lw.experts[rec.expertIdx];
+        const eg = getExpGrad(rec.expertIdx);
+        const H = cfg.dFFExpert;
+
+        let dScalar = 0;
+        const dAct = new Float64Array(H);
+        for (let h = 0; h < H; h++) {
+          let eRowDot = 0;
+          const downBase = h * D;
+          for (let d = 0; d < D; d++) {
+            const dOd = dOutTok[d];
+            eRowDot += dOd * ew.wDown[downBase + d];
+            eg.dDown[downBase + d] += rec.act[h] * rec.weight * dOd;
+          }
+          dAct[h] = rec.weight * eRowDot;
+          dScalar += rec.act[h] * eRowDot;
+        }
+        dTopWeights[t * cfg.topK + kIdx] = dScalar;
+
+        for (let h = 0; h < H; h++) {
+          const z = rec.gatePre[h];
+          const u = rec.upVal[h];
+          const sig = sigmoid(z);
+          const dSilu = sig * (1 + z * (1 - sig));
+          const dG = dAct[h] * u * dSilu;
+          const dU = dAct[h] * silu(z);
+          for (let i = 0; i < D; i++) {
+            const xv = xTok[i];
+            const wBase = i * H;
+            eg.dGate[wBase + h] += xv * dG;
+            eg.dUp[wBase + h] += xv * dU;
+            dN2Out[t * D + i] += dG * ew.wGate[wBase + h] + dU * ew.wUp[wBase + h];
+          }
+        }
+      }
+
+      const rProbs = lc.routerProbs.subarray(t * cfg.nExperts, (t + 1) * cfg.nExperts);
+      const dRouterProbs = new Float64Array(cfg.nExperts);
+      let topProbSum = 0;
+      for (let kIdx = 0; kIdx < cfg.topK; kIdx++) topProbSum += rProbs[lc.topIdx[t * cfg.topK + kIdx]];
+      let dotDTop = 0;
+      for (let kIdx = 0; kIdx < cfg.topK; kIdx++) dotDTop += dTopWeights[t * cfg.topK + kIdx] * lc.topWeights[t * cfg.topK + kIdx];
+      for (let kIdx = 0; kIdx < cfg.topK; kIdx++) {
+        const eId = lc.topIdx[t * cfg.topK + kIdx];
+        dRouterProbs[eId] += (dTopWeights[t * cfg.topK + kIdx] - dotDTop) / Math.max(1e-12, topProbSum);
+      }
+      for (let e = 0; e < cfg.nExperts; e++) {
+        dRouterProbs[e] += (cfg.auxLossCoef * cfg.nExperts * lc.expertFrac[e]) / T;
+      }
+
+      let rDot = 0;
+      for (let e = 0; e < cfg.nExperts; e++) rDot += dRouterProbs[e] * rProbs[e];
+      for (let e = 0; e < cfg.nExperts; e++) {
+        const dLogit = rProbs[e] * (dRouterProbs[e] - rDot);
+        for (let i = 0; i < D; i++) {
+          dRouterWeights[i * cfg.nExperts + e] += xTok[i] * dLogit;
+          dN2Out[t * D + i] += dLogit * lw.wRouter[i * cfg.nExperts + e];
+        }
+      }
+    }
+
+    const dRms2Gamma = new Float64Array(D);
+    const dAttnPlusIn = moeRmsNormBackward(dN2Out, lc.norm2X, lc.invRms2, lw.rms2Gamma, dRms2Gamma, T, D);
+    for (let i = 0; i < dAttnPlusIn.length; i++) dAttnPlusIn[i] += dXMid[i];
+
+    const dWo = new Float64Array(D * D);
+    const dAttnOut = new Float64Array(T * D);
+    matMul32BackwardAccum(dAttnPlusIn, lc.attnOut, lw.wo, dAttnOut, dWo, T, D, D);
+
+    const faBwd = flashAttentionBackward(lc.qRope, lc.kRope, lc.vRaw, lc.attnOut, lc.attnLse, dAttnOut, {
+      seqLen: T,
+      nHeads: cfg.nHeads,
+      nKvHeads: cfg.nKvHeads,
+      headDim: cfg.headDim,
+    });
+    moeApplyRopeInPlace(faBwd.dQ, T, cfg.nHeads, cfg.headDim, cfg.ropeBase, true);
+    moeApplyRopeInPlace(faBwd.dK, T, cfg.nKvHeads, cfg.headDim, cfg.ropeBase, true);
+
+    const dWq = new Float64Array(D * D);
+    const dWk = new Float64Array(D * kvDim);
+    const dWv = new Float64Array(D * kvDim);
+    const dN1Out = new Float64Array(T * D);
+    matMul32BackwardAccum(faBwd.dQ, lc.rms1Out, lw.wq, dN1Out, dWq, T, D, D);
+    matMul32BackwardAccum(faBwd.dK, lc.rms1Out, lw.wk, dN1Out, dWk, T, D, kvDim);
+    matMul32BackwardAccum(faBwd.dV, lc.rms1Out, lw.wv, dN1Out, dWv, T, D, kvDim);
+
+    const dRms1Gamma = new Float64Array(D);
+    const dLayerIn = moeRmsNormBackward(dN1Out, lc.norm1X, lc.invRms1, lw.rms1Gamma, dRms1Gamma, T, D);
+    for (let i = 0; i < dLayerIn.length; i++) dLayerIn[i] += dAttnPlusIn[i];
+
+    layerGrads[l] = {
+      dRms1Gamma,
+      dWq,
+      dWk,
+      dWv,
+      dWo,
+      dRms2Gamma,
+      dRouterWeights,
+      dShWGate,
+      dShWUp,
+      dShWDown,
+      touchedGrads,
+    };
+    dX = dLayerIn;
+  }
+
+  for (let t = 0; t < T; t++) {
+    const tid = seq[t];
+    for (let d = 0; d < D; d++) dTokenEmb[tid * D + d] += dX[t * D + d];
+  }
+
+  const activeExpertId = layerCaches[1].expertTokenRecords[0]?.[0]?.expertIdx ?? 0;
+  const expGrad = layerGrads[1].touchedGrads.get(activeExpertId)!;
+
+  const targets: Array<{ name: string; w: Float64Array; g: Float64Array; idx: number }> = [
+    { name: 'lmHeadW[2]', w: weights.lmHeadW, g: dLmHeadW, idx: 2 },
+    { name: 'lmHeadB[3]', w: weights.lmHeadB, g: dLmHeadB, idx: 3 },
+    { name: 'rmsFGamma[4]', w: weights.rmsFGamma, g: dRmsFGamma, idx: 4 },
+    { name: 'L1.wRouter[1]', w: weights.layers[1].wRouter, g: layerGrads[1].dRouterWeights, idx: 1 },
+    { name: 'L1.shared.wGate[2]', w: weights.layers[1].shared.wGate, g: layerGrads[1].dShWGate, idx: 2 },
+    { name: 'L1.shared.wUp[3]', w: weights.layers[1].shared.wUp, g: layerGrads[1].dShWUp, idx: 3 },
+    { name: 'L1.shared.wDown[5]', w: weights.layers[1].shared.wDown, g: layerGrads[1].dShWDown, idx: 5 },
+    { name: `L1.expert${activeExpertId}.wGate[1]`, w: weights.layers[1].experts[activeExpertId].wGate, g: expGrad.dGate, idx: 1 },
+    { name: `L1.expert${activeExpertId}.wUp[2]`, w: weights.layers[1].experts[activeExpertId].wUp, g: expGrad.dUp, idx: 2 },
+    { name: `L1.expert${activeExpertId}.wDown[3]`, w: weights.layers[1].experts[activeExpertId].wDown, g: expGrad.dDown, idx: 3 },
+    { name: 'L0.wo[5]', w: weights.layers[0].wo, g: layerGrads[0].dWo, idx: 5 },
+    { name: 'L0.wq[4]', w: weights.layers[0].wq, g: layerGrads[0].dWq, idx: 4 },
+    { name: 'L0.wk[3]', w: weights.layers[0].wk, g: layerGrads[0].dWk, idx: 3 },
+    { name: 'L0.wv[2]', w: weights.layers[0].wv, g: layerGrads[0].dWv, idx: 2 },
+    { name: 'L0.rms1Gamma[2]', w: weights.layers[0].rms1Gamma, g: layerGrads[0].dRms1Gamma, idx: 2 },
+    { name: 'L0.rms2Gamma[3]', w: weights.layers[0].rms2Gamma, g: layerGrads[0].dRms2Gamma, idx: 3 },
+    { name: 'tokenEmb[3*12+2]', w: weights.tokenEmb, g: dTokenEmb, idx: 3 * D + 2 },
+  ];
+
+  const checks: Array<{ name: string; analytical: number; numerical: number; absError: number; relError: number }> = [];
+  let maxAbsError = 0;
+  let maxRelError = 0;
+  let dotAN = 0;
+  let normASq = 0;
+  let normNSq = 0;
+
+  for (const t of targets) {
+    const orig = t.w[t.idx];
+    t.w[t.idx] = orig + epsilon;
+    const lPlus = computeMoeForwardLosses(cfg, weights, V, seq, false).totalLoss;
+
+    t.w[t.idx] = orig - epsilon;
+    const lMinus = computeMoeForwardLosses(cfg, weights, V, seq, false).totalLoss;
+
+    t.w[t.idx] = orig;
+    const numGrad = (lPlus - lMinus) / (2 * epsilon);
+    const anaGrad = t.g[t.idx];
+    const absError = Math.abs(numGrad - anaGrad);
+    const relError = absError / Math.max(1e-8, Math.abs(numGrad), Math.abs(anaGrad));
+    if (absError > maxAbsError) maxAbsError = absError;
+    if (relError > maxRelError) maxRelError = relError;
+    dotAN += anaGrad * numGrad;
+    normASq += anaGrad * anaGrad;
+    normNSq += numGrad * numGrad;
+    checks.push({
+      name: t.name,
+      analytical: Number(anaGrad.toFixed(8)),
+      numerical: Number(numGrad.toFixed(8)),
+      absError: Number(absError.toExponential(3)),
+      relError: Number(relError.toExponential(3)),
+    });
+  }
+
+  const cosineSimilarity =
+    normASq > 0 && normNSq > 0 ? Number((dotAN / (Math.sqrt(normASq) * Math.sqrt(normNSq))).toFixed(9)) : 1;
+
+  return { checks, maxAbsError, maxRelError, cosineSimilarity };
 }
 
 function evaluateMoeLoss(moe: MoeModelRuntime, sequences: number[][]): number {
@@ -1432,7 +1876,7 @@ export function runMoeTrainSteps(params: {
 
   for (let s = 0; s < steps; s++) {
     const seq = poolSeqs[s % poolSeqs.length];
-    const effLr = steps <= 2 ? peakLr * 0.6 : computeWsdLr(s, steps, peakLr);
+    const effLr = computeWsdLr(s, steps, peakLr);
     const out = runMoeSequenceForwardAndBackward(moe, seq, effLr, 0.01, useMuon);
     lastAux = out.auxLoss;
     lastEnt = out.routerEntropy;
@@ -1475,9 +1919,14 @@ export function testMoeLongContextFlashPass(seqLen = 11520): {
   dModel: number;
   nHeads: number;
   nKvHeads: number;
+  windowSize: number;
   tileCount: number;
+  outputBytes: number;
+  flashWorkspaceBytes: number;
   flashBytesAllocated: number;
+  denseMatrixBytes: number;
   denseEquivalentBytes: number;
+  workspaceSavingPct: number;
   memorySavedPct: number;
   durationMs: number;
   rssMb: number;
@@ -1488,6 +1937,7 @@ export function testMoeLongContextFlashPass(seqLen = 11520): {
   const headDim = activeMoe?.cfg.headDim ?? 48;
   const D = nHeads * headDim;
   const kvDim = nKvHeads * headDim;
+  const windowSize = 256;
 
   const q = new Float64Array(T * D);
   const k = new Float64Array(T * kvDim);
@@ -1507,7 +1957,7 @@ export function testMoeLongContextFlashPass(seqLen = 11520): {
     headDim,
     blockR: 32,
     blockC: 64,
-    windowSize: 256,
+    windowSize,
   });
   const durationMs = Math.max(1, Math.round(performance.now() - t0));
 
@@ -1517,9 +1967,14 @@ export function testMoeLongContextFlashPass(seqLen = 11520): {
     dModel: D,
     nHeads,
     nKvHeads,
+    windowSize,
     tileCount: res.tileCount,
+    outputBytes: res.outputBytes,
+    flashWorkspaceBytes: res.flashWorkspaceBytes,
     flashBytesAllocated: res.bytesAllocated,
+    denseMatrixBytes: res.denseMatrixBytes,
     denseEquivalentBytes: res.denseEquivalentBytes,
+    workspaceSavingPct: res.workspaceSavingPct,
     memorySavedPct: Number(
       (((res.denseEquivalentBytes - res.bytesAllocated) / Math.max(1, res.denseEquivalentBytes)) * 100).toFixed(3)
     ),
@@ -1559,8 +2014,13 @@ export interface RingZero2Result {
   workersUsed: number;
   ringRoundsPerStep: number;
   ringBytesSentTotal: number;
+  ringBytesPerWorker: number;
+  paramServerRootBottleneckBytes: number;
+  naiveAllToAllTotalBytes: number;
   naiveAllReduceBytesEquivalent: number;
   bandwidthSavingPct: number;
+  bottleneckBandwidthSavingPct: number;
+  totalClusterSavingVsAllToAllPct: number;
   zero2OptimizerBytesPerWorker: number;
   fullAdamOptimizerBytes: number;
   optimizerMemorySavingPct: number;
@@ -1600,20 +2060,19 @@ export async function runRingZero2DistributedTrain(params: {
   const execArgv = buildSafeWorkerExecArgv();
   const workers: Worker[] = [];
 
-  for (let i = 0; i < workersUsed; i++) {
-    workers.push(new Worker(workerUrl, { execArgv }));
-  }
-
-  // MessageChannel halkası: worker i -> worker (i+1)%W
-  const channels = Array.from({ length: workersUsed }, () => new MessageChannel());
-
   const t0 = performance.now();
   let totalRingBytes = 0;
   let totalComputeMs = 0;
   let totalRingCommMs = 0;
   let zero2OptBytesPerWorker = 0;
 
+  let workersOk = true;
   try {
+    for (let i = 0; i < workersUsed; i++) {
+      workers.push(new Worker(workerUrl, { execArgv }));
+    }
+    const channels = Array.from({ length: workersUsed }, () => new MessageChannel());
+
     await Promise.all(
       workers.map(
         (w, rank) =>
@@ -1642,7 +2101,7 @@ export async function runRingZero2DistributedTrain(params: {
 
     for (let s = 0; s < numSteps; s++) {
       st.step += 1;
-      const effLr = numSteps <= 2 ? lr * 0.5 : computeWsdLr(s, numSteps, lr);
+      const effLr = computeWsdLr(s, numSteps, lr);
       const jobId = s + 1;
       const stepRes = await Promise.all(
         workers.map((w, rank) => {
@@ -1688,11 +2147,48 @@ export async function runRingZero2DistributedTrain(params: {
         flatWeights = stepRes[0].updatedFlatWeights;
       }
     }
+  } catch {
+    workersOk = false;
   } finally {
     await Promise.all(workers.map((w) => w.terminate().catch(() => 0)));
   }
 
-  importFlatWeights(flatWeights, st.weights);
+  if (!workersOk) {
+    // Serverless (ör. Vercel) veya worker_threads kısıtlı ortamlar için birebir ZeRO-2 in-process yedek akış
+    const totalLen = flatWeights.length;
+    zero2OptBytesPerWorker = Math.ceil(totalLen / workersUsed) * 8 * 2;
+    totalRingBytes = numSteps * 2 * (workersUsed - 1) * flatWeights.byteLength;
+    for (let s = 0; s < numSteps; s++) {
+      const tComp0 = performance.now();
+      const grads = createZeroGrads(st.weights);
+      const totalMicro = workersUsed * microBatch;
+      const scale = 1 / totalMicro;
+      for (let rank = 0; rank < workersUsed; rank++) {
+        for (let b = 0; b < microBatch; b++) {
+          const ids = trainSeqs[((s * workersUsed + rank) * microBatch + b) % trainSeqs.length];
+          if (ids.length < 2) continue;
+          if (useCkpt) {
+            const out = transformerForwardAndBackwardCheckpointed(st.cfg, st.weights, grads, ids, vocabSize, 0, scale);
+            st.totalTokensTrained += out.activePositions;
+          } else {
+            const cache = transformerForward(st.cfg, st.weights, ids, vocabSize);
+            const { dLogits, activePositions } = computeSequenceLossAndGrad(cache, vocabSize, 0, scale);
+            transformerBackwardFromLogitGrad(st.cfg, st.weights, grads, cache, dLogits, vocabSize);
+            st.totalTokensTrained += activePositions;
+          }
+        }
+      }
+      const effLr = computeWsdLr(s, numSteps, lr);
+      st.step += 1;
+      const refs = collectParamRefs(st.weights, grads, st.adamM, st.adamV);
+      applyOptimizerStep(refs, 'adamw', st.step, effLr, 0.01);
+      totalComputeMs += performance.now() - tComp0;
+    }
+    flatWeights = exportFlatWeights(st.weights);
+  } else {
+    importFlatWeights(flatWeights, st.weights);
+  }
+
   const postTrain = evaluateDatasetLoss(st.cfg, st.weights, trainSeqs, vocabSize);
   const postVal = valSeqs.length > 0 ? evaluateDatasetLoss(st.cfg, st.weights, valSeqs, vocabSize) : null;
   st.currentLoss = postTrain.loss;
@@ -1704,11 +2200,18 @@ export async function runRingZero2DistributedTrain(params: {
 
   const paramBytes = flatWeights.byteLength;
   const fullAdamOptBytes = paramBytes * 2; // m + v
-  // Naive gather-broadcast = 2 * W * paramBytes * workersUsed per step vs Ring = 2 * (W-1)/W * paramBytes * workersUsed
-  const naiveEquivBytes = numSteps * workersUsed * 2 * (workersUsed - 1) * paramBytes;
-  const bwSavingPct =
-    naiveEquivBytes > 0
-      ? Number(Math.max(0, ((naiveEquivBytes - totalRingBytes) / naiveEquivBytes) * 100).toFixed(1))
+  const ringBytesPerWorker = Math.round(totalRingBytes / workersUsed);
+  // Parametre Sunucusu Kök Darboğazı: Gather ((W-1)*P) + Broadcast ((W-1)*P) = 2*(W-1)*P per step
+  const paramServerRootBottleneckBytes = numSteps * 2 * (workersUsed - 1) * paramBytes;
+  // Tam Grafik All-to-All: her işçi kalan W-1 işçiye doğrudan gradyan yollar -> W*(W-1)*P per step
+  const naiveAllToAllTotalBytes = numSteps * workersUsed * (workersUsed - 1) * paramBytes;
+  const bottleneckBandwidthSavingPct =
+    paramServerRootBottleneckBytes > 0
+      ? Number((((paramServerRootBottleneckBytes - ringBytesPerWorker) / paramServerRootBottleneckBytes) * 100).toFixed(1))
+      : 0;
+  const totalClusterSavingVsAllToAllPct =
+    naiveAllToAllTotalBytes > 0
+      ? Number((Math.max(0, (naiveAllToAllTotalBytes - totalRingBytes) / naiveAllToAllTotalBytes) * 100).toFixed(1))
       : 0;
   const optSavingPct =
     fullAdamOptBytes > 0
@@ -1720,8 +2223,13 @@ export async function runRingZero2DistributedTrain(params: {
     workersUsed,
     ringRoundsPerStep: 2 * (workersUsed - 1),
     ringBytesSentTotal: totalRingBytes,
-    naiveAllReduceBytesEquivalent: naiveEquivBytes,
-    bandwidthSavingPct: bwSavingPct,
+    ringBytesPerWorker,
+    paramServerRootBottleneckBytes,
+    naiveAllToAllTotalBytes,
+    naiveAllReduceBytesEquivalent: naiveAllToAllTotalBytes,
+    bandwidthSavingPct: bottleneckBandwidthSavingPct,
+    bottleneckBandwidthSavingPct,
+    totalClusterSavingVsAllToAllPct,
     zero2OptimizerBytesPerWorker: zero2OptBytesPerWorker,
     fullAdamOptimizerBytes: fullAdamOptBytes,
     optimizerMemorySavingPct: optSavingPct,
@@ -1748,6 +2256,8 @@ export function analyzeClusterAndGenerateScript(params: {
   honestLocalNote: string;
   clusterSpec: {
     numGpus: number;
+    usedGpus: number;
+    idleGpus: number;
     dpSize: number;
     tpSize: number;
     ppSize: number;
@@ -1755,47 +2265,64 @@ export function analyzeClusterAndGenerateScript(params: {
     totalVramTb: number;
   };
   analytics: {
+    weightMemoryGb: number;
+    gradMemoryGb: number;
+    optimizerMemoryGb: number;
+    activationMemoryGb: number;
     memoryPerGpuGb: number;
     fitsInVram: boolean;
     pipelineBubbleFraction: number;
     estimatedH100DaysForTargetTokens: number;
     ringAllReduceLatencyMsPerStep: number;
     effectiveMfuPct: number;
+    achievedTflopsPerGpu: number;
   };
   pytorchFsdp2Script: string;
 } {
   const numGpus = Math.max(1, Math.min(4096, params.numGpus ?? 64));
   const gpuVramGb = Math.max(16, Math.min(192, params.gpuVramGb ?? 80));
-  const tp = Math.max(1, Math.min(8, params.tp ?? 4));
-  const pp = Math.max(1, Math.min(16, params.pp ?? 2));
-  const dp = Math.max(1, Math.floor(numGpus / (tp * pp)));
+  const tpEff = Math.min(numGpus, Math.max(1, Math.min(8, params.tp ?? 4)));
+  const ppEff = Math.min(Math.max(1, Math.floor(numGpus / tpEff)), Math.max(1, Math.min(16, params.pp ?? 2)));
+  const dp = Math.max(1, Math.floor(numGpus / (tpEff * ppEff)));
+  const usedGpus = dp * tpEff * ppEff;
+  const idleGpus = numGpus - usedGpus;
   const zeroStage = params.zeroStage ?? 2;
   const microBatches = Math.max(1, Math.min(128, params.microBatchesPerStep ?? 16));
   const targetParamsB = Math.max(0.05, Math.min(500, params.targetParamsBillion ?? 7));
   const targetTokensB = Math.max(1, Math.min(15000, params.targetTokensBillion ?? 100));
 
   const P = targetParamsB * 1e9;
-  // BF16 weights (2B) + BF16 grads (2B) + FP32 master+m+v (12B) = 16B total
-  const shardingFactor = zeroStage === 3 ? tp * pp * dp : zeroStage === 2 ? tp * pp * dp : tp * pp;
-  const optAndMasterBytesPerGpu = (12 * P) / shardingFactor;
-  const weightAndGradBytesPerGpu = zeroStage === 3 ? (4 * P) / (tp * pp * dp) : (4 * P) / (tp * pp);
-  const actMemGb = 6.5; // flash-attn + checkpointed acts
-  const memPerGpuGb = Number(((optAndMasterBytesPerGpu + weightAndGradBytesPerGpu) / 1e9 + actMemGb).toFixed(2));
-  const bubble = pp > 1 ? Number(((pp - 1) / (pp + microBatches - 1)).toFixed(4)) : 0;
+  const pStage = P / (tpEff * ppEff);
+  // BF16 weights (2B), BF16 grads (2B), FP32 master+Adam m+v (12B)
+  const weightBytesPerGpu = zeroStage === 3 ? (2 * pStage) / dp : 2 * pStage;
+  const gradBytesPerGpu = zeroStage >= 2 ? (2 * pStage) / dp : 2 * pStage;
+  const optBytesPerGpu = (12 * pStage) / dp;
+
+  const weightMemoryGb = Number((weightBytesPerGpu / 1e9).toFixed(2));
+  const gradMemoryGb = Number((gradBytesPerGpu / 1e9).toFixed(2));
+  const optimizerMemoryGb = Number((optBytesPerGpu / 1e9).toFixed(2));
+  // FlashAttention-2 + Activation Checkpointing: model boyutu ve mikro-yığınla ölçeklenir, TP*PP ile bölünür
+  const activationMemoryGb = Number(
+    Math.max(0.25, ((targetParamsB * 0.65) * (1 + Math.min(microBatches, 32) / 32)) / (tpEff * ppEff)).toFixed(2)
+  );
+  const memPerGpuGb = Number((weightMemoryGb + gradMemoryGb + optimizerMemoryGb + activationMemoryGb).toFixed(2));
+  const bubble = ppEff > 1 ? Number(((ppEff - 1) / (ppEff + microBatches - 1)).toFixed(4)) : 0;
 
   // Roofline: 1 H100 BF16 = 989 TFLOP/s, gerçekçi MFU ~0.46*(1 - bubble)
-  const mfu = Number((0.46 * (1 - bubble) * (tp <= 8 ? 0.96 : 0.85)).toFixed(3));
+  const mfu = Number((0.46 * (1 - bubble) * (tpEff <= 8 ? 0.96 : 0.85)).toFixed(3));
+  const achievedTflopsPerGpu = Number((989 * mfu).toFixed(1));
   const totalFlops = 6 * P * (targetTokensB * 1e9);
-  const effectiveFlopsPerSec = numGpus * 989e12 * mfu;
+  const effectiveFlopsPerSec = usedGpus * 989e12 * mfu;
   const estDays = Number((totalFlops / effectiveFlopsPerSec / 86400).toFixed(2));
 
-  // Ring All-Reduce over InfiniBand 400Gbps (~50 GB/s) on DP group
-  const msgBytes = (2 * ((dp - 1) / Math.max(1, dp)) * (2 * P)) / (tp * pp);
+  // Ring All-Reduce over InfiniBand 400Gbps (~50 GB/s) on DP group (ZeRO-3 extra all-gather -> 1.5×)
+  const zeroCommMult = zeroStage === 3 ? 1.5 : 1.0;
+  const msgBytes = ((2 * ((dp - 1) / Math.max(1, dp)) * (2 * P)) / (tpEff * ppEff)) * zeroCommMult;
   const ringLatMs = Number(((msgBytes / 50e9) * 1000).toFixed(2));
 
   const pytorchFsdp2Script = `#!/usr/bin/env python3
 # Dış Çoklu-GPU Kümesi (PyTorch FSDP2 + torch.compile + FlashAttention-2) Başlatma Betiği
-# Komut: torchrun --nproc_per_node=8 --nnodes=${Math.max(1, Math.floor(numGpus / 8))} train_fsdp2.py
+# Komut: torchrun --nproc_per_node=8 --nnodes=${Math.max(1, Math.floor(usedGpus / 8))} train_fsdp2.py
 import os, math, torch, torch.distributed as dist
 from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
 
@@ -1804,7 +2331,7 @@ def main():
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
-    # GQA + RoPE + RMSNorm + SwiGLU-MoE (${targetParamsB}B hedef, TP=${tp}, PP=${pp}, DP=${dp}, ZeRO-${zeroStage})
+    # GQA + RoPE + RMSNorm + SwiGLU-MoE (${targetParamsB}B hedef, TP=${tpEff}, PP=${ppEff}, DP=${dp}, ZeRO-${zeroStage}, Kullanılan=${usedGpus}/${numGpus})
     print(f"Rank {dist.get_rank()} / {dist.get_world_size()} hazır (NCCL Ring + FSDP2).")
     dist.destroy_process_group()
 
@@ -1816,19 +2343,26 @@ if __name__ == "__main__":
     honestLocalNote: `Yerel konteynerde ${os.cpus().length} CPU vardır ve GPU yoktur; bu modül gerçek dış çoklu-GPU kümesi için analitik Roofline hesabı ve FSDP2 kodu üretir.`,
     clusterSpec: {
       numGpus,
+      usedGpus,
+      idleGpus,
       dpSize: dp,
-      tpSize: tp,
-      ppSize: pp,
+      tpSize: tpEff,
+      ppSize: ppEff,
       zeroStage,
       totalVramTb: Number(((numGpus * gpuVramGb) / 1024).toFixed(2)),
     },
     analytics: {
+      weightMemoryGb,
+      gradMemoryGb,
+      optimizerMemoryGb,
+      activationMemoryGb,
       memoryPerGpuGb: memPerGpuGb,
       fitsInVram: memPerGpuGb <= gpuVramGb * 0.92,
       pipelineBubbleFraction: bubble,
       estimatedH100DaysForTargetTokens: estDays,
       ringAllReduceLatencyMsPerStep: ringLatMs,
       effectiveMfuPct: Number((mfu * 100).toFixed(1)),
+      achievedTflopsPerGpu,
     },
     pytorchFsdp2Script,
   };

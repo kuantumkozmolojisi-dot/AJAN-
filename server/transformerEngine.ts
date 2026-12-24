@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { resolveWritableDataPath } from './writableDataPath.ts';
 
 export type OptimizerKind = 'sgd' | 'adam' | 'adamw';
 export type TrainingStage = 'pretrain' | 'sft' | 'dpo';
@@ -1669,13 +1670,15 @@ export function computeScheduledLr(
   warmupSteps = 3,
   minLrRatio = 0.1
 ): number {
-  const s = Math.max(0, stepIdx);
-  const w = Math.max(0, Math.min(totalSteps, warmupSteps));
+  const T = Math.max(1, Math.floor(totalSteps));
+  const s = Math.max(0, Math.min(T - 1, Math.floor(stepIdx)));
+  if (T === 1) return peakLr;
+  const w = Math.max(0, Math.min(T - 1, Math.round(warmupSteps)));
   if (w > 0 && s < w) {
     return Math.max(peakLr * 0.1, peakLr * ((s + 1) / w));
   }
-  const denom = Math.max(1, totalSteps - w);
-  const progress = Math.min(1, Math.max(0, (s - w) / denom));
+  const decaySteps = Math.max(1, T - w);
+  const progress = Math.min(1, Math.max(0, (s - w + 1) / decaySteps));
   const cosine = 0.5 * (1 + Math.cos(Math.PI * progress));
   return peakLr * (minLrRatio + (1 - minLrRatio) * cosine);
 }
@@ -1867,9 +1870,7 @@ let dbPathCurrent: string | null = null;
 let cachedEngine: EngineState | null = null;
 
 function resolveDbPath(): string {
-  const envCustom = process.env.TRANSFORMER_DB_PATH?.trim();
-  if (envCustom) return envCustom;
-  return path.resolve(process.cwd(), 'data', 'transformer_gpt.db');
+  return resolveWritableDataPath('TRANSFORMER_DB_PATH', 'transformer_gpt.db');
 }
 
 function f64ToBlob(arr: Float64Array): Buffer {
@@ -2874,17 +2875,37 @@ export function inspectTransformerStep(
 
   const grads = createZeroGrads(st.weights);
   transformerBackwardFromLogitGrad(st.cfg, st.weights, grads, cache, dLogits, vocabSize);
-  const zeroM = createZeroGrads(st.weights);
-  const zeroV = createZeroGrads(st.weights);
-  const refs = collectParamRefs(st.weights, grads, zeroM, zeroV);
-  const gradNorm = computeGradNorm(refs);
+  const gradPairs = collectWeightGradPairs(st.weights, grads);
+  let gNormSq = 0;
+  for (const p of gradPairs) {
+    for (let i = 0; i < p.grad.length; i++) gNormSq += p.grad[i] * p.grad[i];
+  }
+  const gradNorm = Math.sqrt(gNormSq);
 
+  // Belleği şişirmeden yalnızca probeW kopyası üzerinde tek adımlık AdamW önizlemesi uygula
   const probeW = cloneWeights(st.weights);
-  const probeM = cloneWeights(st.adamM);
-  const probeV = cloneWeights(st.adamV);
-  const probeG = cloneWeights(grads);
-  const probeRefs = collectParamRefs(probeW, probeG, probeM, probeV);
-  applyOptimizerStep(probeRefs, 'adamw', st.step + 1, probeLr, 0.01);
+  const clipScale = gradNorm > 1.0 ? 1.0 / gradNorm : 1.0;
+  const beta1 = 0.9;
+  const beta2 = 0.999;
+  const eps = 1e-8;
+  const nextStep = Math.max(1, st.step + 1);
+  const b1Corr = 1 - Math.pow(beta1, nextStep);
+  const b2Corr = 1 - Math.pow(beta2, nextStep);
+  const baseRefs = collectParamRefs(st.weights, grads, st.adamM, st.adamV);
+  const probeZeroG = createZeroGrads(probeW);
+  const probeRefs = collectParamRefs(probeW, probeZeroG, probeZeroG, probeZeroG);
+  for (let r = 0; r < baseRefs.length; r++) {
+    const src = baseRefs[r];
+    const dst = probeRefs[r].data;
+    const len = dst.length;
+    for (let i = 0; i < len; i++) {
+      const g = src.grad[i] * clipScale;
+      const mNext = beta1 * src.m[i] + (1 - beta1) * g;
+      const vNext = beta2 * src.v[i] + (1 - beta2) * g * g;
+      const wBase = src.decay ? dst[i] * (1 - probeLr * 0.01) : dst[i];
+      dst[i] = wBase - probeLr * ((mNext / b1Corr) / (Math.sqrt(vNext / b2Corr) + eps));
+    }
+  }
   const afterCache = transformerForward(st.cfg, probeW, tokenIds, vocabSize);
   const lossAfter = computeSequenceLossAndGrad(afterCache, vocabSize).loss;
 
@@ -3194,8 +3215,10 @@ export function generateWithTransformer(params: {
 // --- 11. Sayısal Gradyan Doğrulama Yardımcısı (GQA + SwiGLU + RMSNorm + RoPE) ---
 
 export function verifyAnalyticalGradientNumerical(epsilon = 1e-5): {
-  checks: Array<{ name: string; analytical: number; numerical: number; absError: number }>;
+  checks: Array<{ name: string; analytical: number; numerical: number; absError: number; relError: number }>;
   maxAbsError: number;
+  maxRelError: number;
+  cosineSimilarity: number;
 } {
   const cfg: TransformerConfig = {
     presetId: 'custom',
@@ -3233,8 +3256,12 @@ export function verifyAnalyticalGradientNumerical(epsilon = 1e-5): {
     { name: 'tokenEmb[4*16+2]', w: weights.tokenEmb, g: grads.tokenEmb, idx: 4 * 16 + 2 },
   ];
 
-  const checks: Array<{ name: string; analytical: number; numerical: number; absError: number }> = [];
+  const checks: Array<{ name: string; analytical: number; numerical: number; absError: number; relError: number }> = [];
   let maxAbsError = 0;
+  let maxRelError = 0;
+  let dotAN = 0;
+  let normASq = 0;
+  let normNSq = 0;
 
   for (const t of targets) {
     const orig = t.w[t.idx];
@@ -3250,16 +3277,524 @@ export function verifyAnalyticalGradientNumerical(epsilon = 1e-5): {
     const numGrad = (lPlus - lMinus) / (2 * epsilon);
     const anaGrad = t.g[t.idx];
     const absError = Math.abs(numGrad - anaGrad);
+    const relError = absError / Math.max(1e-8, Math.abs(numGrad), Math.abs(anaGrad));
     if (absError > maxAbsError) maxAbsError = absError;
+    if (relError > maxRelError) maxRelError = relError;
+    dotAN += anaGrad * numGrad;
+    normASq += anaGrad * anaGrad;
+    normNSq += numGrad * numGrad;
     checks.push({
       name: t.name,
       analytical: Number(anaGrad.toFixed(8)),
       numerical: Number(numGrad.toFixed(8)),
       absError: Number(absError.toExponential(3)),
+      relError: Number(relError.toExponential(3)),
     });
   }
 
-  return { checks, maxAbsError };
+  const cosineSimilarity =
+    normASq > 0 && normNSq > 0 ? Number((dotAN / (Math.sqrt(normASq) * Math.sqrt(normNSq))).toFixed(9)) : 1;
+
+  return { checks, maxAbsError, maxRelError, cosineSimilarity };
+}
+
+// --- 11b. Açık Uçlu Sözlük Genişletme & Sürekli Canlı Öğrenme (0 <UNK> + Replay) ---
+
+function resizeVocabTensorSet(
+  weights: ModelWeights,
+  adamM: ModelWeights,
+  adamV: ModelWeights,
+  oldV: number,
+  newV: number,
+  D: number,
+  newTokens: string[],
+  tokenToId: Map<string, number>,
+  seedBase = 77123
+): void {
+  if (newV <= oldV) return;
+
+  const growTokenEmb = (oldArr: Float64Array, initRandom: boolean): Float64Array => {
+    const next = new Float64Array(newV * D);
+    next.set(oldArr.subarray(0, oldV * D));
+    if (initRandom) {
+      seedPrng(seedBase + newV * 13);
+      const embStd = Math.min(0.05, 0.5 / Math.sqrt(D));
+      for (let v = oldV; v < newV; v++) {
+        const tok = newTokens[v - oldV] ?? '';
+        const chars = Array.from(tok);
+        let copiedFromChars = 0;
+        if (chars.length > 1) {
+          for (const ch of chars) {
+            const cid = tokenToId.get(ch);
+            if (cid !== undefined && cid < oldV) {
+              for (let d = 0; d < D; d++) {
+                next[v * D + d] += next[cid * D + d];
+              }
+              copiedFromChars += 1;
+            }
+          }
+        }
+        if (copiedFromChars > 0) {
+          const inv = 1 / copiedFromChars;
+          for (let d = 0; d < D; d++) {
+            next[v * D + d] = next[v * D + d] * inv + nextGaussian(embStd * 0.15);
+          }
+        } else {
+          for (let d = 0; d < D; d++) {
+            next[v * D + d] = nextGaussian(embStd);
+          }
+        }
+      }
+    }
+    return next;
+  };
+
+  const growLmHeadW = (oldArr: Float64Array, initRandom: boolean): Float64Array => {
+    const next = new Float64Array(D * newV);
+    for (let i = 0; i < D; i++) {
+      const oldRowOff = i * oldV;
+      const newRowOff = i * newV;
+      next.set(oldArr.subarray(oldRowOff, oldRowOff + oldV), newRowOff);
+    }
+    if (initRandom) {
+      seedPrng(seedBase + newV * 29);
+      const linStd = Math.min(0.05, 0.65 / Math.sqrt(D));
+      for (let v = oldV; v < newV; v++) {
+        const tok = newTokens[v - oldV] ?? '';
+        const chars = Array.from(tok);
+        const charIds: number[] = [];
+        if (chars.length > 1) {
+          for (const ch of chars) {
+            const cid = tokenToId.get(ch);
+            if (cid !== undefined && cid < oldV) charIds.push(cid);
+          }
+        }
+        if (charIds.length > 0) {
+          const inv = 1 / charIds.length;
+          for (let i = 0; i < D; i++) {
+            let avg = 0;
+            const rowBase = i * newV;
+            for (const cid of charIds) avg += next[rowBase + cid];
+            next[rowBase + v] = avg * inv + nextGaussian(linStd * 0.15);
+          }
+        } else {
+          for (let i = 0; i < D; i++) {
+            next[i * newV + v] = nextGaussian(linStd);
+          }
+        }
+      }
+    }
+    return next;
+  };
+
+  const growBias = (oldArr: Float64Array): Float64Array => {
+    const next = new Float64Array(newV);
+    next.set(oldArr.subarray(0, oldV));
+    return next;
+  };
+
+  weights.tokenEmb = growTokenEmb(weights.tokenEmb, true);
+  adamM.tokenEmb = growTokenEmb(adamM.tokenEmb, false);
+  adamV.tokenEmb = growTokenEmb(adamV.tokenEmb, false);
+
+  weights.lmHeadW = growLmHeadW(weights.lmHeadW, true);
+  adamM.lmHeadW = growLmHeadW(adamM.lmHeadW, false);
+  adamV.lmHeadW = growLmHeadW(adamV.lmHeadW, false);
+
+  weights.lmHeadB = growBias(weights.lmHeadB);
+  adamM.lmHeadB = growBias(adamM.lmHeadB);
+  adamV.lmHeadB = growBias(adamV.lmHeadB);
+}
+
+export function expandModelVocabularyForTexts(st: EngineState, texts: string[]): {
+  addedTokens: string[];
+  addedMerges: number;
+  vocabSizeBefore: number;
+  vocabSizeAfter: number;
+} {
+  const vocabSizeBefore = st.bpe.vocab.length;
+  const addedTokens: string[] = [];
+
+  // 1. Eksik olan tüm Unicode karakterlerini/sembollerini ekle (0 <UNK> garantisi)
+  for (const txt of texts) {
+    for (const piece of preTokenizeText(txt)) {
+      for (const ch of Array.from(piece)) {
+        if (!st.bpe.tokenToId.has(ch)) {
+          const id = st.bpe.vocab.length;
+          st.bpe.vocab.push(ch);
+          st.bpe.tokenToId.set(ch, id);
+          addedTokens.push(ch);
+        }
+      }
+    }
+  }
+
+  // 2. Yeni öğretilen metindeki sık bitişik alt-kelime/kelime parçalarından en fazla 6 birleştirme ekle
+  let addedMerges = 0;
+  const candidatePieces = new Set<string>();
+  for (const txt of texts) {
+    for (const piece of preTokenizeText(txt)) {
+      const clean = piece.replace(/^▁/, '');
+      if (clean.length >= 2 && clean.length <= 16 && !st.bpe.tokenToId.has(piece)) {
+        candidatePieces.add(piece);
+      }
+    }
+  }
+  for (const piece of Array.from(candidatePieces).slice(0, 6)) {
+    const enc = encodeBpe(st.bpe, piece.replace(/▁/g, ' '), false).tokens;
+    if (enc.length === 2) {
+      const [left, right] = enc;
+      const merged = left + right;
+      if (!st.bpe.tokenToId.has(merged)) {
+        const newId = st.bpe.vocab.length;
+        st.bpe.vocab.push(merged);
+        st.bpe.tokenToId.set(merged, newId);
+        addedTokens.push(merged);
+        st.bpe.merges.push({
+          step: st.bpe.merges.length + 1,
+          left,
+          right,
+          merged,
+          frequency: 2,
+          newTokenId: newId,
+        });
+        addedMerges += 1;
+      }
+    }
+  }
+
+  const vocabSizeAfter = st.bpe.vocab.length;
+  if (vocabSizeAfter > vocabSizeBefore) {
+    resizeVocabTensorSet(
+      st.weights,
+      st.adamM,
+      st.adamV,
+      vocabSizeBefore,
+      vocabSizeAfter,
+      st.cfg.dModel,
+      addedTokens,
+      st.bpe.tokenToId
+    );
+  }
+
+  return {
+    addedTokens,
+    addedMerges,
+    vocabSizeBefore,
+    vocabSizeAfter,
+  };
+}
+
+function measureTokenAccuracy(
+  cfg: TransformerConfig,
+  weights: ModelWeights,
+  seqs: number[][],
+  vocabSize: number
+): number {
+  let correct = 0;
+  let total = 0;
+  for (const seq of seqs) {
+    if (seq.length < 2) continue;
+    const cache = transformerForward(cfg, weights, seq, vocabSize);
+    for (let t = 0; t < cache.seqLen - 1; t++) {
+      const target = seq[t + 1];
+      if (target === PAD_ID) continue;
+      const off = t * vocabSize;
+      let bestId = 0;
+      let bestLogit = -Infinity;
+      for (let v = 0; v < vocabSize; v++) {
+        if (cache.logits[off + v] > bestLogit) {
+          bestLogit = cache.logits[off + v];
+          bestId = v;
+        }
+      }
+      if (bestId === target) correct += 1;
+      total += 1;
+    }
+  }
+  return total > 0 ? Number((correct / total).toFixed(4)) : 0;
+}
+
+function evaluateLossAndAccuracy(
+  cfg: TransformerConfig,
+  weights: ModelWeights,
+  seqs: number[][],
+  vocabSize: number
+): { loss: number; accuracy: number } {
+  let totalLoss = 0;
+  let correct = 0;
+  let total = 0;
+  for (const seq of seqs) {
+    if (seq.length < 2) continue;
+    const cache = transformerForward(cfg, weights, seq, vocabSize);
+    for (let t = 0; t < cache.seqLen - 1; t++) {
+      const target = seq[t + 1];
+      if (target === PAD_ID) continue;
+      const off = t * vocabSize;
+      let maxLogit = -Infinity;
+      let bestId = 0;
+      for (let v = 0; v < vocabSize; v++) {
+        const l = cache.logits[off + v];
+        if (l > maxLogit) {
+          maxLogit = l;
+          bestId = v;
+        }
+      }
+      let sumExp = 0;
+      for (let v = 0; v < vocabSize; v++) {
+        sumExp += Math.exp(Math.max(-40, Math.min(40, cache.logits[off + v] - maxLogit)));
+      }
+      const probTarget = Math.exp(Math.max(-40, Math.min(40, cache.logits[off + target] - maxLogit))) / Math.max(1e-12, sumExp);
+      totalLoss += -Math.log(Math.max(1e-12, probTarget));
+      if (bestId === target) correct += 1;
+      total += 1;
+    }
+  }
+  return {
+    loss: total > 0 ? Number((totalLoss / total).toFixed(4)) : 0,
+    accuracy: total > 0 ? Number((correct / total).toFixed(4)) : 0,
+  };
+}
+
+function buildSyntacticGeneralizationSplit(
+  rawText: string,
+  rawResp: string | null
+): { auxTrainText: string | null; heldOutProbe: string } {
+  const stop = new Set(['nedir', 'nasil', 'neden', 'kimdir', 'hangi', 'what', 'is', 'the', 'a', 'an', 'of', 'in', 'ile', 've', 'bir', 'bu', 'ne', 'hakkinda', 'ozet']);
+  const words = rawText
+    .replace(/[?!.,:;()[\]"'`]/g, ' ')
+    .split(/\s+/)
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 2 && !stop.has(w.toLowerCase()));
+  const core = (words.length > 0 ? words : rawText.split(/\s+/).filter(Boolean)).slice(0, 4).join(' ');
+  const reversedCore = words.length >= 2 ? words.slice(0, 3).reverse().join(' ') : core;
+  if (rawResp) {
+    return {
+      auxTrainText: core && core.toLowerCase() !== rawText.toLowerCase() ? `${core}: ${rawResp}` : null,
+      heldOutProbe: `${reversedCore || core} özetle -> ${rawResp}`,
+    };
+  }
+  return {
+    auxTrainText: null,
+    heldOutProbe: `Özet bilgi: ${rawText}`,
+  };
+}
+
+export function teachOpenTextAndTrain(params: {
+  text: string;
+  response?: string;
+  steps?: number;
+  lr?: number;
+}): {
+  taughtText: string;
+  responseText: string | null;
+  vocabSizeBefore: number;
+  vocabSizeAfter: number;
+  newTokensAdded: number;
+  unkCount: number;
+  stepsRun: number;
+  targetLossBefore: number;
+  targetLossAfter: number;
+  heldOutLossBefore: number;
+  heldOutLossAfter: number;
+  retentionLossBefore: number;
+  retentionLossAfter: number;
+  tokenAccuracyBefore: number;
+  tokenAccuracyAfter: number;
+  weightDeltaNorm: number;
+  generatedPreview: string;
+  status: TransformerStatusSnapshot;
+} {
+  const db = ensureDb();
+  const st = loadEngine(db);
+  const rawText = params.text.trim();
+  const rawResp = params.response?.trim() || null;
+  if (rawText.length < 1) {
+    throw new Error('Öğretilecek metin boş olamaz.');
+  }
+
+  const now = new Date().toISOString();
+  const trainingLines: string[] = [];
+  if (rawResp) {
+    trainingLines.push(`${rawText} -> ${rawResp}`);
+    db.prepare('INSERT INTO gpt_sft (prompt, response, created_at) VALUES (?, ?, ?)').run(rawText, rawResp, now);
+  } else {
+    trainingLines.push(rawText);
+  }
+
+  const existingTrain = new Set(getDatasetSplits(db).train);
+  for (const line of trainingLines) {
+    if (line.length >= 2 && !existingTrain.has(line)) {
+      db.prepare('INSERT INTO gpt_dataset (split, text, created_at) VALUES (?, ?, ?)').run('train', line, now);
+      db.prepare('INSERT INTO gpt_corpus (text, created_at) VALUES (?, ?)').run(line, now);
+      existingTrain.add(line);
+    }
+  }
+
+  const { auxTrainText, heldOutProbe } = buildSyntacticGeneralizationSplit(rawText, rawResp);
+
+  const vocabExp = expandModelVocabularyForTexts(st, [
+    rawText,
+    ...(rawResp ? [rawResp] : []),
+    ...(auxTrainText ? [auxTrainText] : []),
+    heldOutProbe,
+  ]);
+  const vocabSize = st.bpe.vocab.length;
+
+  const targetIdsRaw = rawResp
+    ? [
+        ...encodeBpe(st.bpe, rawText, true).ids.slice(0, -1),
+        ...encodeBpe(st.bpe, ` -> ${rawResp}`, false).ids,
+        EOS_ID,
+      ]
+    : encodeBpe(st.bpe, rawText, true).ids;
+  const targetSeqs = chunkSequenceSlidingWindow(targetIdsRaw, st.cfg.maxSeqLen);
+  const safeTargetSeqs = targetSeqs.length > 0 ? targetSeqs : [targetIdsRaw.slice(0, st.cfg.maxSeqLen)];
+  const unkCount = targetIdsRaw.filter((id) => id === UNK_ID).length;
+
+  const auxSeqs = auxTrainText
+    ? chunkSequenceSlidingWindow(encodeBpe(st.bpe, auxTrainText, true).ids, st.cfg.maxSeqLen)
+    : [];
+  const heldOutIds = encodeBpe(st.bpe, heldOutProbe, true).ids.slice(0, st.cfg.maxSeqLen);
+  const heldOutSeqs = heldOutIds.length >= 2 ? [heldOutIds] : safeTargetSeqs;
+
+  const splits = getDatasetSplits(db);
+  const replayPool = splits.train
+    .filter((l) => !trainingLines.includes(l))
+    .slice(0, 2)
+    .flatMap((l) => chunkSequenceSlidingWindow(encodeBpe(st.bpe, l, true).ids, st.cfg.maxSeqLen));
+
+  const targetBefore = evaluateLossAndAccuracy(st.cfg, st.weights, safeTargetSeqs, vocabSize);
+  const targetLossBefore = targetBefore.loss;
+  const tokenAccuracyBefore = targetBefore.accuracy;
+  const heldOutLossBefore = evaluateDatasetLoss(st.cfg, st.weights, heldOutSeqs, vocabSize).loss;
+  const retentionLossBefore =
+    replayPool.length > 0 ? evaluateDatasetLoss(st.cfg, st.weights, replayPool, vocabSize).loss : targetLossBefore;
+
+  const snapshotBefore = exportFlatWeights(st.weights);
+
+  const steps = Math.max(1, Math.min(32, params.steps ?? 8));
+  const peakLr = Math.max(1e-4, Math.min(0.05, params.lr ?? 0.005));
+  const warmup = Math.min(2, Math.floor(steps / 3));
+  const grads = createZeroGrads(st.weights);
+  const refs = collectParamRefs(st.weights, grads, st.adamM, st.adamV);
+
+  for (let s = 0; s < steps; s++) {
+    const hasReplay = replayPool.length > 0;
+    const hasAux = auxSeqs.length > 0;
+    const doAux = hasAux && (!hasReplay || s % 2 === 0);
+    const doReplay = hasReplay && (!hasAux || s % 2 === 1);
+    const targetWeight = doAux || doReplay ? 0.72 : 1.0;
+
+    for (const seq of safeTargetSeqs) {
+      if (seq.length < 2) continue;
+      const w = targetWeight / safeTargetSeqs.length;
+      const cache = transformerForward(st.cfg, st.weights, seq, vocabSize);
+      const { dLogits, activePositions } = computeSequenceLossAndGrad(cache, vocabSize, 0, w);
+      transformerBackwardFromLogitGrad(st.cfg, st.weights, grads, cache, dLogits, vocabSize);
+      st.totalTokensTrained += activePositions;
+    }
+
+    if (doAux) {
+      const aSeq = auxSeqs[s % auxSeqs.length];
+      if (aSeq && aSeq.length >= 2) {
+        const cache = transformerForward(st.cfg, st.weights, aSeq, vocabSize);
+        const { dLogits, activePositions } = computeSequenceLossAndGrad(cache, vocabSize, 0, 0.28);
+        transformerBackwardFromLogitGrad(st.cfg, st.weights, grads, cache, dLogits, vocabSize);
+        st.totalTokensTrained += activePositions;
+      }
+    }
+
+    if (doReplay) {
+      const rSeq = replayPool[s % replayPool.length];
+      if (rSeq && rSeq.length >= 2) {
+        const cache = transformerForward(st.cfg, st.weights, rSeq, vocabSize);
+        const { dLogits, activePositions } = computeSequenceLossAndGrad(cache, vocabSize, 0, 0.28);
+        transformerBackwardFromLogitGrad(st.cfg, st.weights, grads, cache, dLogits, vocabSize);
+        st.totalTokensTrained += activePositions;
+      }
+    }
+
+    const effLr = computeScheduledLr(s, steps, peakLr, warmup, 0.15);
+    st.step += 1;
+    const gNorm = applyOptimizerStep(refs, 'adamw', st.step, effLr, 0.01);
+    st.lastGradNorm = Number(gNorm.toFixed(4));
+    st.lastOptimizer = 'adamw';
+    st.lastLr = Number(effLr.toFixed(6));
+  }
+
+  const snapshotAfter = exportFlatWeights(st.weights);
+  let deltaSq = 0;
+  for (let i = 0; i < snapshotBefore.length; i++) {
+    const d = snapshotAfter[i] - snapshotBefore[i];
+    deltaSq += d * d;
+  }
+  const weightDeltaNorm = Number(Math.sqrt(deltaSq).toFixed(5));
+
+  const targetAfter = evaluateLossAndAccuracy(st.cfg, st.weights, safeTargetSeqs, vocabSize);
+  const targetLossAfter = targetAfter.loss;
+  const tokenAccuracyAfter = targetAfter.accuracy;
+  const heldOutLossAfter = evaluateDatasetLoss(st.cfg, st.weights, heldOutSeqs, vocabSize).loss;
+  const retentionLossAfter =
+    replayPool.length > 0 ? evaluateDatasetLoss(st.cfg, st.weights, replayPool, vocabSize).loss : targetLossAfter;
+
+  const valSubset = splits.val
+    .slice(0, 3)
+    .flatMap((l) => chunkSequenceSlidingWindow(encodeBpe(st.bpe, l, true).ids, st.cfg.maxSeqLen));
+  const fullVal = valSubset.length > 0 ? evaluateDatasetLoss(st.cfg, st.weights, valSubset, vocabSize) : null;
+  st.currentLoss = Number((0.5 * targetLossAfter + 0.5 * retentionLossAfter).toFixed(4));
+  st.lastValLoss = fullVal ? fullVal.loss : st.lastValLoss;
+
+  db.prepare(`
+    INSERT INTO gpt_history (step, stage, optimizer, loss, val_loss, perplexity, grad_norm, lr, tokens_processed, created_at)
+    VALUES (?, ?, 'adamw', ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    st.step,
+    rawResp ? 'sft' : 'pretrain',
+    targetLossAfter,
+    st.lastValLoss,
+    Number(Math.exp(Math.min(12, targetLossAfter)).toFixed(2)),
+    st.lastGradNorm,
+    st.lastLr,
+    st.totalTokensTrained,
+    now
+  );
+  saveCheckpoint(db, st);
+
+  const words = rawText.split(/\s+/).filter(Boolean);
+  const probePrompt = rawResp
+    ? `${rawText} ->`
+    : words.length > 1
+    ? words.slice(0, Math.ceil(words.length / 2)).join(' ')
+    : rawText.slice(0, Math.max(1, Math.ceil(rawText.length / 2)));
+  const gen = generateWithTransformer({
+    prompt: probePrompt,
+    maxNewTokens: 16,
+    temperature: 0.1,
+    topK: 3,
+    useKvCache: true,
+  });
+
+  return {
+    taughtText: rawText,
+    responseText: rawResp,
+    vocabSizeBefore: vocabExp.vocabSizeBefore,
+    vocabSizeAfter: vocabExp.vocabSizeAfter,
+    newTokensAdded: vocabExp.addedTokens.length,
+    unkCount,
+    stepsRun: steps,
+    targetLossBefore,
+    targetLossAfter,
+    heldOutLossBefore,
+    heldOutLossAfter,
+    retentionLossBefore,
+    retentionLossAfter,
+    tokenAccuracyBefore,
+    tokenAccuracyAfter,
+    weightDeltaNorm,
+    generatedPreview: gen.fullText,
+    status: getTransformerStatus(),
+  };
 }
 
 // --- 12. Durum & Sıfırlama ---

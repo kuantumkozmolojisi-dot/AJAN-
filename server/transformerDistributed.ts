@@ -28,6 +28,7 @@ import {
   exportFlatWeights,
   getDatasetSplits,
   getTransformerStatus,
+  importFlatWeights,
   initWeights,
   loadEngine,
   normalizeConfig,
@@ -37,6 +38,7 @@ import {
   trainBpeTokenizer,
   transformerBackwardFromLogitGrad,
   transformerForward,
+  transformerForwardAndBackwardCheckpointed,
   type ModelWeights,
   type OptimizerKind,
   type ScalingBenchmarkPoint,
@@ -45,6 +47,72 @@ import {
   type TransformerStatusSnapshot,
 } from './transformerEngine.ts';
 import type { WorkerResultMessage, WorkerTaskMessage } from './distributedWorker.ts';
+
+function runShardLocal(payload: Omit<WorkerTaskMessage, 'jobId'>): WorkerResultMessage {
+  const t0 = performance.now();
+  const weights = initWeights(payload.cfg, payload.vocabSize, 1);
+  const grads = createZeroGrads(weights);
+  importFlatWeights(payload.flatWeights, weights);
+
+  const seqCount = payload.shardIds.length;
+  if (seqCount === 0) {
+    return {
+      jobId: 0,
+      flatGrads: new Float64Array(payload.flatWeights.length),
+      shardLoss: 0,
+      activeTokens: 0,
+      seqCount: 0,
+      computeMs: performance.now() - t0,
+    };
+  }
+
+  const invCount = 1 / seqCount;
+  let shardLoss = 0;
+  let activeTokens = 0;
+  for (const ids of payload.shardIds) {
+    if (ids.length < 2) continue;
+    if (payload.gradientCheckpointing) {
+      const out = transformerForwardAndBackwardCheckpointed(
+        payload.cfg,
+        weights,
+        grads,
+        ids,
+        payload.vocabSize,
+        0,
+        invCount
+      );
+      shardLoss += out.loss * invCount;
+      activeTokens += out.activePositions;
+    } else {
+      const cache = transformerForward(payload.cfg, weights, ids, payload.vocabSize);
+      const { loss, dLogits, activePositions } = computeSequenceLossAndGrad(
+        cache,
+        payload.vocabSize,
+        0,
+        invCount
+      );
+      transformerBackwardFromLogitGrad(payload.cfg, weights, grads, cache, dLogits, payload.vocabSize);
+      shardLoss += loss * invCount;
+      activeTokens += activePositions;
+    }
+  }
+
+  const pairs = collectWeightGradPairs(weights, grads);
+  const flatGrads = new Float64Array(payload.flatWeights.length);
+  let off = 0;
+  for (const p of pairs) {
+    flatGrads.set(p.grad, off);
+    off += p.grad.length;
+  }
+  return {
+    jobId: 0,
+    flatGrads,
+    shardLoss,
+    activeTokens,
+    seqCount,
+    computeMs: performance.now() - t0,
+  };
+}
 
 function buildSafeWorkerExecArgv(): string[] {
   const src = process.execArgv;
@@ -73,52 +141,65 @@ function buildSafeWorkerExecArgv(): string[] {
 class DistributedWorkerPool {
   private readonly workers: Worker[] = [];
   private nextJobId = 1;
+  private workerBroken = false;
 
   constructor(count: number) {
-    const workerUrl = new URL('./distributedWorker.ts', import.meta.url);
-    const execArgv = buildSafeWorkerExecArgv();
-    for (let i = 0; i < count; i++) {
-      const w = new Worker(workerUrl, { execArgv });
-      this.workers.push(w);
+    try {
+      const workerUrl = new URL('./distributedWorker.ts', import.meta.url);
+      const execArgv = buildSafeWorkerExecArgv();
+      for (let i = 0; i < count; i++) {
+        const w = new Worker(workerUrl, { execArgv });
+        this.workers.push(w);
+      }
+    } catch {
+      this.workerBroken = true;
     }
   }
 
-  runShard(workerIdx: number, payload: Omit<WorkerTaskMessage, 'jobId'>): Promise<WorkerResultMessage> {
+  async runShard(workerIdx: number, payload: Omit<WorkerTaskMessage, 'jobId'>): Promise<WorkerResultMessage> {
+    if (this.workerBroken || !this.workers[workerIdx]) {
+      return runShardLocal(payload);
+    }
     const worker = this.workers[workerIdx];
     const jobId = this.nextJobId++;
-    return new Promise<WorkerResultMessage>((resolve, reject) => {
-      const onMessage = (msg: WorkerResultMessage) => {
-        if (msg.jobId !== jobId) return;
-        cleanup();
-        if (msg.error) reject(new Error(msg.error));
-        else resolve(msg);
-      };
-      const onError = (err: Error) => {
-        cleanup();
-        reject(err);
-      };
-      const onExit = (code: number) => {
-        cleanup();
-        if (code !== 0) reject(new Error(`Dağıtık işçi beklenmedik şekilde sonlandı (kod ${code}).`));
-      };
-      const cleanup = () => {
-        worker.off('message', onMessage);
-        worker.off('error', onError);
-        worker.off('exit', onExit);
-      };
-      worker.on('message', onMessage);
-      worker.on('error', onError);
-      worker.on('exit', onExit);
+    try {
+      return await new Promise<WorkerResultMessage>((resolve, reject) => {
+        const onMessage = (msg: WorkerResultMessage) => {
+          if (msg.jobId !== jobId) return;
+          cleanup();
+          if (msg.error) reject(new Error(msg.error));
+          else resolve(msg);
+        };
+        const onError = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
+        const onExit = (code: number) => {
+          cleanup();
+          if (code !== 0) reject(new Error(`Dağıtık işçi beklenmedik şekilde sonlandı (kod ${code}).`));
+        };
+        const cleanup = () => {
+          worker.off('message', onMessage);
+          worker.off('error', onError);
+          worker.off('exit', onExit);
+        };
+        worker.on('message', onMessage);
+        worker.on('error', onError);
+        worker.on('exit', onExit);
 
-      // Her worker'a kendi bağımsız Float64Array kopyası gönderilir (ana belleği bozmaz)
-      const weightCopy = new Float64Array(payload.flatWeights);
-      const task: WorkerTaskMessage = {
-        ...payload,
-        flatWeights: weightCopy,
-        jobId,
-      };
-      worker.postMessage(task, [weightCopy.buffer]);
-    });
+        // Her worker'a kendi bağımsız Float64Array kopyası gönderilir (ana belleği bozmaz)
+        const weightCopy = new Float64Array(payload.flatWeights);
+        const task: WorkerTaskMessage = {
+          ...payload,
+          flatWeights: weightCopy,
+          jobId,
+        };
+        worker.postMessage(task, [weightCopy.buffer]);
+      });
+    } catch {
+      this.workerBroken = true;
+      return runShardLocal(payload);
+    }
   }
 
   async close(): Promise<void> {

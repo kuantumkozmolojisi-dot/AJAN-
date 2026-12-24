@@ -74,6 +74,7 @@ let wGrads: ModelWeights | null = null;
 let flatGradBuf: Float64Array | null = null;
 let zero2M: Float64Array | null = null;
 let zero2V: Float64Array | null = null;
+let workerAdamStep = 0;
 
 const incomingInbox = new Map<string, Float64Array>();
 const incomingWaiters = new Map<string, (buf: Float64Array) => void>();
@@ -127,6 +128,7 @@ function ensureWorkerState(cfg: TransformerConfig, vocabSize: number, totalLen: 
   // ZeRO-Stage-2: her işçi YALNIZCA toplam optimize edici durumlarının 1/W kadarını tutar!
   zero2M = new Float64Array(ownerLen);
   zero2V = new Float64Array(ownerLen);
+  workerAdamStep = 0;
   cachedKey = key;
 }
 
@@ -236,13 +238,23 @@ if (parentPort) {
       const beta1 = 0.9;
       const beta2 = 0.999;
       const eps = 1e-8;
-      const bc1 = 1 - Math.pow(beta1, msg.stepNum);
-      const bc2 = 1 - Math.pow(beta2, msg.stepNum);
+      workerAdamStep += 1;
+      const bc1 = 1 - Math.pow(beta1, workerAdamStep);
+      const bc2 = 1 - Math.pow(beta2, workerAdamStep);
       const updatedWeights = new Float64Array(msg.flatWeights);
+
+      let ownerNormSq = 0;
+      for (let i = 0; i < ownerLen; i++) {
+        const g = flatGrad[ownerBound.start + i] * invWorld;
+        ownerNormSq += g * g;
+      }
+      const shardMaxNorm = 1.0 / Math.sqrt(Math.max(1, worldSize));
+      const ownerNorm = Math.sqrt(ownerNormSq);
+      const clipScale = ownerNorm > shardMaxNorm ? shardMaxNorm / ownerNorm : 1.0;
 
       for (let i = 0; i < ownerLen; i++) {
         const gIdx = ownerBound.start + i;
-        const gVal = Math.max(-5, Math.min(5, flatGrad[gIdx] * invWorld));
+        const gVal = flatGrad[gIdx] * invWorld * clipScale;
         mShard[i] = beta1 * mShard[i] + (1 - beta1) * gVal;
         vShard[i] = beta2 * vShard[i] + (1 - beta2) * gVal * gVal;
         const mHat = mShard[i] / bc1;

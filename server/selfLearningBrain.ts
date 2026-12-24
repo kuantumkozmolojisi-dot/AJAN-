@@ -23,6 +23,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { resolveWritableDataPath } from './writableDataPath.ts';
+import { teachOpenTextAndTrain, generateWithTransformer } from './transformerEngine.ts';
 import type {
   BrainEvolutionRunRecord,
   BrainFeedbackRequest,
@@ -504,9 +506,7 @@ let cachedState: NeuralState | null = null;
 let cachedEpisodes: StoredEpisode[] | null = null;
 
 function resolveBrainDbPath(): string {
-  const custom = process.env.BRAIN_DB_PATH?.trim();
-  if (custom) return custom;
-  return path.resolve(process.cwd(), 'data', 'self_brain.db');
+  return resolveWritableDataPath('BRAIN_DB_PATH', 'self_brain.db');
 }
 
 function classKey(language: BrainLang, archetype: string): string {
@@ -624,6 +624,35 @@ function ensureBrainDb(): DatabaseSync {
       a1_total_count INTEGER NOT NULL,
       promoted INTEGER NOT NULL,
       notes TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS brain_concepts (
+      id TEXT PRIMARY KEY,
+      input_text TEXT NOT NULL,
+      answer_text TEXT NOT NULL,
+      category TEXT NOT NULL,
+      tokens_json TEXT NOT NULL,
+      vec_json TEXT NOT NULL,
+      proto_weights_json TEXT NOT NULL,
+      trained_count INTEGER NOT NULL DEFAULT 1,
+      last_loss REAL NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_concept_cat ON brain_concepts(category);
+
+    CREATE TABLE IF NOT EXISTS brain_concept_embeddings (
+      concept_id TEXT PRIMARY KEY,
+      embed_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS brain_semantic_mlp (
+      id TEXT PRIMARY KEY,
+      w1 BLOB NOT NULL,
+      w2 BLOB NOT NULL,
+      train_steps INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
     );
   `);
 
@@ -2121,11 +2150,871 @@ export function resetBrainToScratch(): BrainStatusSnapshot {
     DELETE FROM brain_fix_rules;
     DELETE FROM brain_preferences;
     DELETE FROM brain_evolution_runs;
+    DELETE FROM brain_concepts;
   `);
   cachedState = null;
   cachedEpisodes = null;
   ensureBootstrapped(db);
   return getBrainStatus();
+}
+
+// --- 6. Açık Uçlu Kavram Öğrenici (Contrastive Online Prototype SGD + Open-Set Kapısı) ---
+
+export interface OpenConceptRecord {
+  id: string;
+  inputText: string;
+  answerText: string;
+  category: string;
+  trainedCount: number;
+  lastLoss: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface StoredConceptRow {
+  id: string;
+  input_text: string;
+  answer_text: string;
+  category: string;
+  tokens_json: string;
+  vec_json: string;
+  proto_weights_json: string;
+  trained_count: number;
+  last_loss: number;
+  created_at: string;
+  updated_at: string;
+}
+
+function sparseVecNorm(vec: SparseVector): number {
+  let sq = 0;
+  for (let i = 0; i < vec.values.length; i++) sq += vec.values[i] * vec.values[i];
+  return Math.sqrt(sq);
+}
+
+function dotSparseDense(sparse: SparseVector, dense: Float64Array): number {
+  let s = 0;
+  for (let i = 0; i < sparse.indices.length; i++) {
+    s += sparse.values[i] * dense[sparse.indices[i]];
+  }
+  return s;
+}
+
+function cosineSparseDense(sparse: SparseVector, dense: Float64Array): number {
+  let dSq = 0;
+  for (let i = 0; i < dense.length; i++) dSq += dense[i] * dense[i];
+  const sNorm = sparseVecNorm(sparse);
+  const dNorm = Math.sqrt(dSq);
+  if (sNorm < 1e-8 || dNorm < 1e-8) return 0;
+  return dotSparseDense(sparse, dense) / (sNorm * dNorm);
+}
+
+function sparseToDense64(vec: SparseVector): Float64Array {
+  const arr = new Float64Array(FEATURE_DIM);
+  for (let i = 0; i < vec.indices.length; i++) {
+    const idx = vec.indices[i];
+    if (idx >= 0 && idx < FEATURE_DIM) arr[idx] = vec.values[i];
+  }
+  return arr;
+}
+
+function dense64ToSparse(arr: Float64Array, maxNonZero = 256): SparseVector {
+  const entries: Array<{ idx: number; val: number; abs: number }> = [];
+  for (let i = 0; i < arr.length; i++) {
+    const v = arr[i];
+    if (Math.abs(v) > 1e-5) entries.push({ idx: i, val: v, abs: Math.abs(v) });
+  }
+  entries.sort((a, b) => b.abs - a.abs);
+  const kept = entries.slice(0, maxNonZero).sort((a, b) => a.idx - b.idx);
+  return {
+    indices: kept.map((e) => e.idx),
+    values: kept.map((e) => Number(e.val.toFixed(6))),
+  };
+}
+
+function normalizeTrText(s: string): string {
+  return s
+    .trim()
+    .toLowerCase()
+    .replace(/[çğıöşü]/g, (c) => TR_CHAR_MAP[c] ?? c)
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// --- 7b. Gerçek 2-Katmanlı Sinirsel Anlamsal Kodlayıcı (SiLU MLP + Analitik Backprop + Genelleme Kanıtı) ---
+
+const SEMANTIC_HIDDEN_DIM = 32;
+const SEMANTIC_EMBED_DIM = 32;
+
+interface SemanticMlpState {
+  w1: Float64Array; // [SEMANTIC_HIDDEN_DIM * FEATURE_DIM]
+  w2: Float64Array; // [SEMANTIC_EMBED_DIM * SEMANTIC_HIDDEN_DIM]
+  trainSteps: number;
+}
+
+function deterministicUnitSeed(seedStr: string, dim: number): Float64Array {
+  const arr = new Float64Array(dim);
+  let state = fnv1aHash(seedStr) || 1337;
+  let sq = 0;
+  for (let i = 0; i < dim; i++) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    const v = (state / 0xffffffff) * 2 - 1;
+    arr[i] = v;
+    sq += v * v;
+  }
+  const inv = 1 / Math.max(Math.sqrt(sq), 1e-8);
+  for (let i = 0; i < dim; i++) arr[i] *= inv;
+  return arr;
+}
+
+function deterministicSparseBackground(seedNum: number): SparseVector {
+  let state = (0x9e3779b9 ^ Math.imul(seedNum + 1, 2654435761)) >>> 0;
+  const k = 24;
+  const indices: number[] = [];
+  const values: number[] = [];
+  const used = new Set<number>();
+  const val = 1 / Math.sqrt(k);
+  while (indices.length < k) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    const idx = state % FEATURE_DIM;
+    if (!used.has(idx)) {
+      used.add(idx);
+      indices.push(idx);
+      values.push((state & 1) === 0 ? val : -val);
+    }
+  }
+  return { indices, values };
+}
+
+function initSemanticMlp(): SemanticMlpState {
+  const w1 = new Float64Array(SEMANTIC_HIDDEN_DIM * FEATURE_DIM);
+  const w2 = new Float64Array(SEMANTIC_EMBED_DIM * SEMANTIC_HIDDEN_DIM);
+
+  let s = 0x51a7b3c9;
+  const nextGauss = () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    const u1 = Math.max(1e-7, s / 0xffffffff);
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    const u2 = s / 0xffffffff;
+    return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+  };
+
+  const scale1 = 1 / Math.sqrt(SEMANTIC_HIDDEN_DIM);
+  for (let i = 0; i < w1.length; i++) w1[i] = nextGauss() * scale1;
+  const scale2 = 1 / Math.sqrt(SEMANTIC_HIDDEN_DIM);
+  for (let i = 0; i < w2.length; i++) w2[i] = nextGauss() * scale2;
+
+  return { w1, w2, trainSteps: 0 };
+}
+
+function loadSemanticMlp(db: DatabaseSync): SemanticMlpState {
+  const row = db
+    .prepare('SELECT w1, w2, train_steps FROM brain_semantic_mlp WHERE id = ?')
+    .get('default') as { w1: Uint8Array; w2: Uint8Array; train_steps: number } | undefined;
+  if (!row) return initSemanticMlp();
+  const expected1 = SEMANTIC_HIDDEN_DIM * FEATURE_DIM;
+  const expected2 = SEMANTIC_EMBED_DIM * SEMANTIC_HIDDEN_DIM;
+  const f1 = new Float32Array(row.w1.buffer, row.w1.byteOffset, row.w1.byteLength / 4);
+  const f2 = new Float32Array(row.w2.buffer, row.w2.byteOffset, row.w2.byteLength / 4);
+  if (f1.length === expected1 && f2.length === expected2) {
+    return {
+      w1: Float64Array.from(f1),
+      w2: Float64Array.from(f2),
+      trainSteps: row.train_steps ?? 0,
+    };
+  }
+  return initSemanticMlp();
+}
+
+function saveSemanticMlp(db: DatabaseSync, mlp: SemanticMlpState): void {
+  const f1 = Float32Array.from(mlp.w1);
+  const f2 = Float32Array.from(mlp.w2);
+  const b1 = Buffer.from(f1.buffer, f1.byteOffset, f1.byteLength);
+  const b2 = Buffer.from(f2.buffer, f2.byteOffset, f2.byteLength);
+  db.prepare(
+    `INSERT INTO brain_semantic_mlp (id, w1, w2, train_steps, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       w1 = excluded.w1,
+       w2 = excluded.w2,
+       train_steps = excluded.train_steps,
+       updated_at = excluded.updated_at`
+  ).run('default', b1, b2, mlp.trainSteps, new Date().toISOString());
+}
+
+interface SemanticForwardCache {
+  z1: Float64Array;
+  sig1: Float64Array;
+  h1: Float64Array;
+  u: Float64Array;
+  uNorm: number;
+  embed: Float64Array;
+}
+
+function forwardSemanticMlp(mlp: SemanticMlpState, x: SparseVector): SemanticForwardCache {
+  const z1 = new Float64Array(SEMANTIC_HIDDEN_DIM);
+  const sig1 = new Float64Array(SEMANTIC_HIDDEN_DIM);
+  const h1 = new Float64Array(SEMANTIC_HIDDEN_DIM);
+
+  for (let h = 0; h < SEMANTIC_HIDDEN_DIM; h++) {
+    let sum = 0;
+    const rowOff = h * FEATURE_DIM;
+    for (let i = 0; i < x.indices.length; i++) {
+      sum += mlp.w1[rowOff + x.indices[i]] * x.values[i];
+    }
+    z1[h] = sum;
+    const s = 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, sum))));
+    sig1[h] = s;
+    h1[h] = sum * s; // SiLU(z) = z * sigmoid(z)
+  }
+
+  const u = new Float64Array(SEMANTIC_EMBED_DIM);
+  let sq = 0;
+  for (let o = 0; o < SEMANTIC_EMBED_DIM; o++) {
+    let sum = 0;
+    const rowOff = o * SEMANTIC_HIDDEN_DIM;
+    for (let h = 0; h < SEMANTIC_HIDDEN_DIM; h++) {
+      sum += mlp.w2[rowOff + h] * h1[h];
+    }
+    u[o] = sum;
+    sq += sum * sum;
+  }
+
+  const uNorm = Math.max(Math.sqrt(sq), 1e-8);
+  const inv = 1 / uNorm;
+  const embed = new Float64Array(SEMANTIC_EMBED_DIM);
+  for (let o = 0; o < SEMANTIC_EMBED_DIM; o++) {
+    embed[o] = u[o] * inv;
+  }
+
+  return { z1, sig1, h1, u, uNorm, embed };
+}
+
+function dotDense(a: Float64Array, b: Float64Array): number {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i] * b[i];
+  return s;
+}
+
+function normalizeDenseInPlace(v: Float64Array): void {
+  let sq = 0;
+  for (let i = 0; i < v.length; i++) sq += v[i] * v[i];
+  const inv = 1 / Math.max(Math.sqrt(sq), 1e-8);
+  for (let i = 0; i < v.length; i++) v[i] *= inv;
+}
+
+function backpropThroughEncoder(
+  mlp: SemanticMlpState,
+  x: SparseVector,
+  fwd: SemanticForwardCache,
+  dEmbed: Float64Array,
+  lr: number
+): void {
+  // L2-normalizasyon Jacobian'ı: dL/du = (dL/de - (dL/de · e) e) / ||u||
+  const dotDe = dotDense(dEmbed, fwd.embed);
+  const dU = new Float64Array(SEMANTIC_EMBED_DIM);
+  const invNorm = 1 / fwd.uNorm;
+  for (let o = 0; o < SEMANTIC_EMBED_DIM; o++) {
+    dU[o] = (dEmbed[o] - dotDe * fwd.embed[o]) * invNorm;
+  }
+
+  const dH1 = new Float64Array(SEMANTIC_HIDDEN_DIM);
+  for (let o = 0; o < SEMANTIC_EMBED_DIM; o++) {
+    const du = dU[o];
+    const rowOff = o * SEMANTIC_HIDDEN_DIM;
+    for (let h = 0; h < SEMANTIC_HIDDEN_DIM; h++) {
+      dH1[h] += mlp.w2[rowOff + h] * du;
+      mlp.w2[rowOff + h] -= lr * (du * fwd.h1[h] + 2e-4 * mlp.w2[rowOff + h]);
+    }
+  }
+
+  for (let h = 0; h < SEMANTIC_HIDDEN_DIM; h++) {
+    const s = fwd.sig1[h];
+    const dSilu = s + fwd.z1[h] * s * (1 - s);
+    const dZ1 = dH1[h] * dSilu;
+    const rowOff = h * FEATURE_DIM;
+    for (let i = 0; i < x.indices.length; i++) {
+      const idx = x.indices[i];
+      mlp.w1[rowOff + idx] -= lr * (dZ1 * x.values[i] + 1e-4 * mlp.w1[rowOff + idx]);
+    }
+  }
+}
+
+function backpropSemanticContrastiveStep(params: {
+  mlp: SemanticMlpState;
+  xPos: SparseVector;
+  targetVec: Float64Array;
+  negSparseVecs: SparseVector[];
+  negTargetVecs: Float64Array[];
+  lr: number;
+  updateTarget: boolean;
+}): number {
+  const { mlp, xPos, targetVec, negSparseVecs, negTargetVecs, lr, updateTarget } = params;
+  const fwdPos = forwardSemanticMlp(mlp, xPos);
+  const simPos = dotDense(fwdPos.embed, targetVec);
+
+  // Pozitif hizalama: L_pos = log(1 + exp(6 * (0.92 - simPos)))
+  const posMargin = 6 * (0.92 - simPos);
+  const posLoss = posMargin > 20 ? posMargin : Math.log1p(Math.exp(posMargin));
+  const dPosWeight = -6 / (1 + Math.exp(-Math.max(-30, Math.min(30, posMargin))));
+
+  const dEmbedPos = new Float64Array(SEMANTIC_EMBED_DIM);
+  for (let o = 0; o < SEMANTIC_EMBED_DIM; o++) {
+    dEmbedPos[o] = dPosWeight * targetVec[o];
+  }
+
+  let negLossSum = 0;
+  if (negTargetVecs.length > 0) {
+    const negScale = 0.65 / negTargetVecs.length;
+    for (const nv of negTargetVecs) {
+      const sn = dotDense(fwdPos.embed, nv);
+      const negMargin = 6 * (sn - 0.05);
+      negLossSum += negMargin > 20 ? negMargin : Math.log1p(Math.exp(negMargin));
+      const dNegWeight = (6 * negScale) / (1 + Math.exp(-Math.max(-30, Math.min(30, negMargin))));
+      for (let o = 0; o < SEMANTIC_EMBED_DIM; o++) {
+        dEmbedPos[o] += dNegWeight * nv[o];
+      }
+    }
+    negLossSum *= negScale;
+  }
+
+  backpropThroughEncoder(mlp, xPos, fwdPos, dEmbedPos, lr);
+
+  // Karşıt itme (background & diğer örneklerin encoder çıktısı bu kavrama yaklaşmasın!)
+  if (negSparseVecs.length > 0) {
+    const bgScale = 0.75 / negSparseVecs.length;
+    for (const nx of negSparseVecs) {
+      const fwdNeg = forwardSemanticMlp(mlp, nx);
+      const sn = dotDense(fwdNeg.embed, targetVec);
+      if (sn > 0.0) {
+        const bgMargin = 6 * sn;
+        const dBgWeight = (6 * bgScale) / (1 + Math.exp(-Math.max(-30, Math.min(30, bgMargin))));
+        const dEmbedNeg = new Float64Array(SEMANTIC_EMBED_DIM);
+        for (let o = 0; o < SEMANTIC_EMBED_DIM; o++) {
+          dEmbedNeg[o] = dBgWeight * targetVec[o];
+        }
+        backpropThroughEncoder(mlp, nx, fwdNeg, dEmbedNeg, lr * 0.7);
+      }
+    }
+  }
+
+  if (updateTarget) {
+    for (let o = 0; o < SEMANTIC_EMBED_DIM; o++) {
+      targetVec[o] -= lr * 0.65 * dPosWeight * fwdPos.embed[o];
+    }
+    normalizeDenseInPlace(targetVec);
+  }
+
+  mlp.trainSteps += 1;
+  return posLoss + negLossSum;
+}
+
+function buildConceptParaphraseProbe(input: string, category: string): string {
+  const stop = new Set(['nedir', 'nasil', 'neden', 'kimdir', 'hangi', 'ne', 'demek', 'hakkinda', 'bir', 've', 'ile', 'bu', 'what', 'is', 'the', 'a', 'an']);
+  const foldedTokens = foldTurkish(input)
+    .split(/[\s,.;:!?()[\]{}"'`/\\|=<>-]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2 && !stop.has(t));
+  const core = foldedTokens.length > 0 ? foldedTokens : [foldTurkish(input) || 'kavram'];
+  if (core.length >= 2) {
+    const rotated = [...core.slice(1), core[0]];
+    return `${rotated.join(' ')} tanimi ozeti`;
+  }
+  const catTok = foldTurkish(category).split(/\s+/).filter((t) => t.length >= 2 && t !== core[0])[0];
+  return catTok ? `${catTok} icinde ${core[0]} aciklamasi` : `${core[0]} ozet aciklamasi`;
+}
+
+export function listOpenConcepts(): OpenConceptRecord[] {
+  const db = ensureBrainDb();
+  const rows = db
+    .prepare(
+      `SELECT id, input_text AS inputText, answer_text AS answerText, category,
+              trained_count AS trainedCount, last_loss AS lastLoss,
+              created_at AS createdAt, updated_at AS updatedAt
+       FROM brain_concepts
+       ORDER BY updated_at DESC
+       LIMIT 150`
+    )
+    .all() as unknown as OpenConceptRecord[];
+  return rows;
+}
+
+export function deleteOpenConcept(id: string): boolean {
+  const db = ensureBrainDb();
+  const res = db.prepare('DELETE FROM brain_concepts WHERE id = ?').run(id);
+  db.prepare('DELETE FROM brain_concept_embeddings WHERE concept_id = ?').run(id);
+  return Number(res.changes || 0) > 0;
+}
+
+export function teachOpenConcept(params: {
+  input: string;
+  answer: string;
+  category?: string;
+  steps?: number;
+  syncTransformer?: boolean;
+}): {
+  concept: OpenConceptRecord;
+  lossBefore: number;
+  lossAfter: number;
+  similarityBefore: number;
+  similarityAfter: number;
+  paraphraseSimBefore: number;
+  paraphraseSimAfter: number;
+  neuralWeightDelta: number;
+  stepsRun: number;
+  totalConcepts: number;
+  transformerSync: {
+    stepsRun: number;
+    vocabSizeAfter: number;
+    newTokensAdded: number;
+    unkCount: number;
+    targetLossBefore: number;
+    targetLossAfter: number;
+    heldOutLossBefore: number;
+    heldOutLossAfter: number;
+    tokenAccuracyBefore: number;
+    tokenAccuracyAfter: number;
+    weightDeltaNorm: number;
+    generatedPreview: string;
+  } | null;
+} {
+  const db = ensureBrainDb();
+  const input = params.input.trim();
+  const answer = params.answer.trim();
+  const category = (params.category?.trim() || 'genel').slice(0, 60);
+  if (input.length < 1 || answer.length < 1) {
+    throw new Error('Kavram girdisi ve yanıtı boş olamaz.');
+  }
+
+  const now = new Date().toISOString();
+  const normKey = normalizeTrText(input) || input.toLowerCase();
+  const id = `cpt-${fnv1aHash(normKey).toString(16)}`;
+  const tokens = tokenizeAndStem(`${input} ${category}`);
+  const xVec = hashFeatureVector(`${input} ${category}`);
+  const answerBridgeVec = hashFeatureVector(`${input} ${answer.slice(0, 120)}`);
+  const paraphraseProbe = buildConceptParaphraseProbe(input, category);
+  const paraphraseVec = hashFeatureVector(paraphraseProbe);
+
+  const existing = db
+    .prepare('SELECT * FROM brain_concepts WHERE id = ?')
+    .get(id) as StoredConceptRow | undefined;
+
+  const existingEmbedRow = db
+    .prepare('SELECT embed_json FROM brain_concept_embeddings WHERE concept_id = ?')
+    .get(id) as { embed_json: string } | undefined;
+
+  const mlp = loadSemanticMlp(db);
+  const wDense = existing
+    ? sparseToDense64(JSON.parse(existing.proto_weights_json) as SparseVector)
+    : new Float64Array(FEATURE_DIM);
+
+  if (!existing) {
+    for (let i = 0; i < xVec.indices.length; i++) {
+      wDense[xVec.indices[i]] = xVec.values[i] * 0.25;
+    }
+    const sIdx = fnv1aHash(normKey) % FEATURE_DIM;
+    wDense[sIdx] += 0.05;
+  }
+
+  const targetEmbed = existingEmbedRow
+    ? Float64Array.from(JSON.parse(existingEmbedRow.embed_json) as number[])
+    : deterministicUnitSeed(`target:${normKey}:${Date.now()}`, SEMANTIC_EMBED_DIM);
+  normalizeDenseInPlace(targetEmbed);
+
+  const otherConceptRows = db
+    .prepare(
+      `SELECT c.id, c.vec_json, e.embed_json
+       FROM brain_concepts c
+       LEFT JOIN brain_concept_embeddings e ON e.concept_id = c.id
+       WHERE c.id != ?
+       ORDER BY c.updated_at DESC
+       LIMIT 6`
+    )
+    .all(id) as unknown as Array<{ id: string; vec_json: string; embed_json: string | null }>;
+
+  const otherSparseNegs = otherConceptRows.map((r) => JSON.parse(r.vec_json) as SparseVector);
+  const episodes = loadEpisodes(db).slice(0, 4);
+  const bgNegatives = [
+    deterministicSparseBackground(101),
+    deterministicSparseBackground(202),
+    deterministicSparseBackground(303),
+  ];
+  const negatives = [...otherSparseNegs, ...episodes.map((e) => e.vec), ...bgNegatives];
+
+  const negDenseEmbeds: Float64Array[] = [];
+  for (const r of otherConceptRows) {
+    if (r.embed_json) {
+      negDenseEmbeds.push(Float64Array.from(JSON.parse(r.embed_json) as number[]));
+    } else {
+      negDenseEmbeds.push(forwardSemanticMlp(mlp, JSON.parse(r.vec_json) as SparseVector).embed);
+    }
+  }
+  for (const ep of episodes) {
+    negDenseEmbeds.push(forwardSemanticMlp(mlp, ep.vec).embed);
+  }
+
+  const evalJointLoss = (): { loss: number; simPos: number; paraphraseSim: number } => {
+    const sparseSim = cosineSparseDense(xVec, wDense);
+    const mlpEmbed = forwardSemanticMlp(mlp, xVec).embed;
+    const mlpSim = dotDense(mlpEmbed, targetEmbed);
+    const paraEmbed = forwardSemanticMlp(mlp, paraphraseVec).embed;
+    const paraMlpSim = dotDense(paraEmbed, targetEmbed);
+    const paraSparseSim = cosineSparseDense(paraphraseVec, wDense);
+    const combinedSim = 0.65 * Math.max(0, mlpSim) + 0.35 * Math.max(0, sparseSim);
+    const combinedParaSim = 0.65 * Math.max(0, paraMlpSim) + 0.35 * Math.max(0, paraSparseSim);
+
+    const posMargin = 6 * (0.9 - combinedSim);
+    const posTerm = posMargin > 20 ? posMargin : Math.log1p(Math.exp(posMargin));
+    let negTerm = 0;
+    if (negatives.length > 0) {
+      for (let j = 0; j < negatives.length; j++) {
+        const snSparse = cosineSparseDense(negatives[j], wDense);
+        const snDense = j < negDenseEmbeds.length ? dotDense(mlpEmbed, negDenseEmbeds[j]) : 0;
+        const sn = 0.65 * Math.max(0, snDense) + 0.35 * Math.max(0, snSparse);
+        const nm = 5 * (sn - 0.05);
+        negTerm += nm > 20 ? nm : Math.log1p(Math.exp(nm));
+      }
+      negTerm /= negatives.length;
+    }
+    return {
+      loss: Number((posTerm + 0.55 * negTerm).toFixed(4)),
+      simPos: Number(combinedSim.toFixed(4)),
+      paraphraseSim: Number(combinedParaSim.toFixed(4)),
+    };
+  };
+
+  const w1Before = Float64Array.from(mlp.w1);
+  const w2Before = Float64Array.from(mlp.w2);
+  const before = evalJointLoss();
+  const steps = Math.max(2, Math.min(24, params.steps ?? 8));
+
+  for (let s = 0; s < steps; s++) {
+    const progress = s / steps;
+    const sparseLr = 0.22 * (1 - 0.35 * progress);
+    const mlpLr = 0.11 * (1 - 0.3 * progress);
+
+    const simPos = dotSparseDense(xVec, wDense);
+    const posErr = 1.25 - simPos;
+    for (let i = 0; i < xVec.indices.length; i++) {
+      const idx = xVec.indices[i];
+      wDense[idx] += sparseLr * posErr * xVec.values[i];
+    }
+    if (negatives.length > 0) {
+      const nv = negatives[s % negatives.length];
+      const negDot = dotSparseDense(nv, wDense);
+      if (negDot > 0.04) {
+        for (let i = 0; i < nv.indices.length; i++) {
+          const idx = nv.indices[i];
+          wDense[idx] -= sparseLr * 0.45 * negDot * nv.values[i];
+        }
+      }
+    }
+    for (let i = 0; i < FEATURE_DIM; i++) {
+      wDense[i] *= 0.992;
+    }
+
+    const negBatchSparse = [
+      ...otherSparseNegs.slice(0, 2),
+      ...episodes.slice(0, 2).map((e) => e.vec),
+      bgNegatives[s % bgNegatives.length],
+    ];
+
+    backpropSemanticContrastiveStep({
+      mlp,
+      xPos: xVec,
+      targetVec: targetEmbed,
+      negSparseVecs: negBatchSparse,
+      negTargetVecs: negDenseEmbeds,
+      lr: mlpLr,
+      updateTarget: true,
+    });
+    backpropSemanticContrastiveStep({
+      mlp,
+      xPos: answerBridgeVec,
+      targetVec: targetEmbed,
+      negSparseVecs: [bgNegatives[(s + 1) % bgNegatives.length]],
+      negTargetVecs: negDenseEmbeds,
+      lr: mlpLr * 0.45,
+      updateTarget: false,
+    });
+
+    if (otherConceptRows.length > 0) {
+      const replayRow = otherConceptRows[s % otherConceptRows.length];
+      const replayX = JSON.parse(replayRow.vec_json) as SparseVector;
+      const replayTarget = replayRow.embed_json
+        ? Float64Array.from(JSON.parse(replayRow.embed_json) as number[])
+        : null;
+      if (replayTarget) {
+        backpropSemanticContrastiveStep({
+          mlp,
+          xPos: replayX,
+          targetVec: replayTarget,
+          negSparseVecs: [xVec],
+          negTargetVecs: [targetEmbed],
+          lr: mlpLr * 0.35,
+          updateTarget: false,
+        });
+      }
+    }
+  }
+
+  let wDeltaSq = 0;
+  for (let i = 0; i < mlp.w1.length; i++) {
+    const d = mlp.w1[i] - w1Before[i];
+    wDeltaSq += d * d;
+  }
+  for (let i = 0; i < mlp.w2.length; i++) {
+    const d = mlp.w2[i] - w2Before[i];
+    wDeltaSq += d * d;
+  }
+  const neuralWeightDelta = Number(Math.sqrt(wDeltaSq).toFixed(4));
+
+  const after = evalJointLoss();
+  const protoSparse = dense64ToSparse(wDense, 256);
+  const nextCount = (existing?.trained_count ?? 0) + 1;
+
+  saveSemanticMlp(db, mlp);
+
+  const roundedTarget = Array.from(targetEmbed, (v) => Number(v.toFixed(5)));
+  db.prepare(
+    `INSERT INTO brain_concept_embeddings (concept_id, embed_json, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(concept_id) DO UPDATE SET
+       embed_json = excluded.embed_json,
+       updated_at = excluded.updated_at`
+  ).run(id, JSON.stringify(roundedTarget), now);
+
+  db.prepare(`
+    INSERT INTO brain_concepts (
+      id, input_text, answer_text, category, tokens_json, vec_json, proto_weights_json,
+      trained_count, last_loss, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      input_text = excluded.input_text,
+      answer_text = excluded.answer_text,
+      category = excluded.category,
+      tokens_json = excluded.tokens_json,
+      vec_json = excluded.vec_json,
+      proto_weights_json = excluded.proto_weights_json,
+      trained_count = excluded.trained_count,
+      last_loss = excluded.last_loss,
+      updated_at = excluded.updated_at
+  `).run(
+    id,
+    input,
+    answer,
+    category,
+    JSON.stringify(tokens),
+    JSON.stringify(xVec),
+    JSON.stringify(protoSparse),
+    nextCount,
+    after.loss,
+    existing?.created_at ?? now,
+    now
+  );
+
+  let transformerSync: {
+    stepsRun: number;
+    vocabSizeAfter: number;
+    newTokensAdded: number;
+    unkCount: number;
+    targetLossBefore: number;
+    targetLossAfter: number;
+    heldOutLossBefore: number;
+    heldOutLossAfter: number;
+    tokenAccuracyBefore: number;
+    tokenAccuracyAfter: number;
+    weightDeltaNorm: number;
+    generatedPreview: string;
+  } | null = null;
+
+  if (params.syncTransformer !== false) {
+    const trRes = teachOpenTextAndTrain({
+      text: input,
+      response: answer,
+      steps: 4,
+      lr: 0.0055,
+    });
+    transformerSync = {
+      stepsRun: trRes.stepsRun,
+      vocabSizeAfter: trRes.vocabSizeAfter,
+      newTokensAdded: trRes.newTokensAdded,
+      unkCount: trRes.unkCount,
+      targetLossBefore: trRes.targetLossBefore,
+      targetLossAfter: trRes.targetLossAfter,
+      heldOutLossBefore: trRes.heldOutLossBefore,
+      heldOutLossAfter: trRes.heldOutLossAfter,
+      tokenAccuracyBefore: trRes.tokenAccuracyBefore,
+      tokenAccuracyAfter: trRes.tokenAccuracyAfter,
+      weightDeltaNorm: trRes.weightDeltaNorm,
+      generatedPreview: trRes.generatedPreview,
+    };
+  }
+
+  const totalConcepts = (db.prepare('SELECT COUNT(*) AS cnt FROM brain_concepts').get() as { cnt: number }).cnt;
+
+  return {
+    concept: {
+      id,
+      inputText: input,
+      answerText: answer,
+      category,
+      trainedCount: nextCount,
+      lastLoss: after.loss,
+      createdAt: existing?.created_at ?? now,
+      updatedAt: now,
+    },
+    lossBefore: before.loss,
+    lossAfter: after.loss,
+    similarityBefore: before.simPos,
+    similarityAfter: after.simPos,
+    paraphraseSimBefore: before.paraphraseSim,
+    paraphraseSimAfter: after.paraphraseSim,
+    neuralWeightDelta,
+    stepsRun: steps,
+    totalConcepts,
+    transformerSync,
+  };
+}
+
+export function askOpenBrain(params: {
+  query: string;
+  includeGpt?: boolean;
+}): {
+  query: string;
+  known: boolean;
+  source: 'open-concept' | 'code-intelligence' | 'unknown';
+  confidence: number;
+  answer: string;
+  matchedConcept: (OpenConceptRecord & { score: number; neuralSimilarity: number; denseNeuralSimilarity: number }) | null;
+  conceptCandidates: Array<OpenConceptRecord & { score: number; neuralSimilarity: number; denseNeuralSimilarity: number }>;
+  codeFallback: {
+    language: BrainLang;
+    archetype: string;
+    probability: number;
+    recalledCount: number;
+  } | null;
+  gptContinuation: string | null;
+} {
+  const db = ensureBrainDb();
+  const query = params.query.trim();
+  const qTokens = tokenizeAndStem(query);
+  const qVec = hashFeatureVector(query);
+  const mlp = loadSemanticMlp(db);
+  const qDense = forwardSemanticMlp(mlp, qVec).embed;
+
+  const rows = db
+    .prepare(
+      `SELECT c.*, e.embed_json
+       FROM brain_concepts c
+       LEFT JOIN brain_concept_embeddings e ON e.concept_id = c.id
+       ORDER BY c.updated_at DESC`
+    )
+    .all() as unknown as Array<StoredConceptRow & { embed_json: string | null }>;
+
+  const scoredConcepts: Array<
+    OpenConceptRecord & { score: number; neuralSimilarity: number; denseNeuralSimilarity: number }
+  > = [];
+
+  for (const r of rows) {
+    const protoVec = sparseToDense64(JSON.parse(r.proto_weights_json) as SparseVector);
+    const sparseSim = Math.max(0, cosineSparseDense(qVec, protoVec));
+    const conceptEmbed = r.embed_json
+      ? Float64Array.from(JSON.parse(r.embed_json) as number[])
+      : forwardSemanticMlp(mlp, JSON.parse(r.vec_json) as SparseVector).embed;
+    const denseSim = Math.max(0, dotDense(qDense, conceptEmbed));
+
+    // Yalnızca öğrenilmiş sinir ağı geometrisi ve prototip kosinüsü (birebir/substring kestirmesi yok)
+    const score = Number(Math.min(1, 0.65 * denseSim + 0.35 * sparseSim).toFixed(4));
+    scoredConcepts.push({
+      id: r.id,
+      inputText: r.input_text,
+      answerText: r.answer_text,
+      category: r.category,
+      trainedCount: r.trained_count,
+      lastLoss: r.last_loss,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      score,
+      neuralSimilarity: Number(sparseSim.toFixed(4)),
+      denseNeuralSimilarity: Number(denseSim.toFixed(4)),
+    });
+  }
+
+  scoredConcepts.sort((a, b) => b.score - a.score);
+  const bestConcept = scoredConcepts[0] ?? null;
+
+  const gptContinuation =
+    params.includeGpt !== false
+      ? generateWithTransformer({
+          prompt: query,
+          maxNewTokens: 12,
+          temperature: 0.2,
+          topK: 4,
+          useKvCache: true,
+        }).fullText
+      : null;
+
+  // 1. Önce öğrenilmiş 2-katmanlı sinirsel anlamsal uzayda eşiği geçen kavram var mı?
+  if (bestConcept && bestConcept.score >= 0.48) {
+    return {
+      query,
+      known: true,
+      source: 'open-concept',
+      confidence: bestConcept.score,
+      answer: bestConcept.answerText,
+      matchedConcept: bestConcept,
+      conceptCandidates: scoredConcepts.slice(0, 5),
+      codeFallback: null,
+      gptContinuation,
+    };
+  }
+
+  // 2. Aksi hâlde kod zekası sınıfı gerçekten anlamlı bir kod girdisi mi yoksa bilinmeyen serbest metin mi?
+  const pred = predictIntentWithBrain(query, 3);
+  const topCode = pred.topCandidates[0];
+  const topEp = pred.recalled[0];
+  const qSet = new Set(qTokens);
+  const hasTokenMatchInEpisode = topEp
+    ? tokenizeAndStem(topEp.prompt).some((t) => qSet.has(t))
+    : false;
+  const isCodeDomainQuery = Boolean(
+    topCode &&
+      ((topEp && topEp.cosineScore >= 0.34) ||
+        (hasTokenMatchInEpisode && topCode.probability >= 0.38))
+  );
+
+  if (isCodeDomainQuery && topCode) {
+    return {
+      query,
+      known: true,
+      source: 'code-intelligence',
+      confidence: Number(topCode.probability.toFixed(4)),
+      answer: `[Nesil ${pred.generation}] Kod zekası eşleşmesi: ${topCode.language} / ${topCode.archetype} (olasılık %${Math.round(topCode.probability * 100)}).${topEp ? ` En yakın örnek: "${topEp.title}".` : ''}`,
+      matchedConcept: null,
+      conceptCandidates: scoredConcepts.slice(0, 5),
+      codeFallback: {
+        language: topCode.language,
+        archetype: topCode.archetype,
+        probability: topCode.probability,
+        recalledCount: pred.recalled.length,
+      },
+      gptContinuation,
+    };
+  }
+
+  // 3. Dürüst Open-Set Reddi: bilmediğini açıkça söyler ve canlı öğretmeye davet eder!
+  return {
+    query,
+    known: false,
+    source: 'unknown',
+    confidence: bestConcept ? bestConcept.score : 0,
+    answer: `Bu ifade ("${query}") henüz ne 2-katmanlı sinirsel kavram hafızamda ne de kod eğitim kümemde öğretilmiş. Canlı Öğret formundan istediğiniz kavramı yazıp gerçek gradyan inişiyle öğretebilirsiniz.`,
+    matchedConcept: null,
+    conceptCandidates: scoredConcepts.slice(0, 5),
+    codeFallback: null,
+    gptContinuation,
+  };
 }
 
 export function buildEmptyBrainInsight(): BrainInsight {

@@ -483,18 +483,24 @@ export function computeWsdLr(
   decayRatio = 0.2,
   minLrFactor = 0.05
 ): number {
-  const T = Math.max(1, totalSteps);
-  const warmupSteps = Math.max(1, Math.round(T * warmupRatio));
-  const decaySteps = Math.max(1, Math.round(T * decayRatio));
-  const stableEnd = Math.max(warmupSteps, T - decaySteps);
-
-  if (step < warmupSteps) {
-    return peakLr * ((step + 1) / warmupSteps);
+  const T = Math.max(1, Math.floor(totalSteps));
+  const s = Math.max(0, Math.min(T - 1, Math.floor(step)));
+  if (T === 1) return peakLr;
+  if (T === 2) {
+    return s === 0 ? peakLr : peakLr * minLrFactor;
   }
-  if (step < stableEnd) {
+
+  const decaySteps = decayRatio <= 0 ? 0 : Math.max(1, Math.min(T - 1, Math.round(T * decayRatio)));
+  const warmupSteps = warmupRatio <= 0 ? 0 : Math.min(T - decaySteps, Math.max(1, Math.round(T * warmupRatio)));
+  const stableEnd = T - decaySteps;
+
+  if (warmupSteps > 0 && s < warmupSteps) {
+    return peakLr * ((s + 1) / (warmupSteps + 1));
+  }
+  if (s < stableEnd || decaySteps === 0) {
     return peakLr;
   }
-  const progress = Math.min(1, (step - stableEnd) / Math.max(1, T - stableEnd));
+  const progress = Math.min(1, (s - stableEnd + 1) / decaySteps);
   const cosine = 0.5 * (1 + Math.cos(Math.PI * progress));
   return peakLr * (minLrFactor + (1 - minLrFactor) * cosine);
 }

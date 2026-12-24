@@ -10,12 +10,24 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import { fetchJsonSafe } from '../lib/safeFetch';
+
+interface MoeParamBreakdown {
+  embeddingAndHead: number;
+  attention: number;
+  normsAndRouter: number;
+  sharedExperts: number;
+  routedExpertsTotal: number;
+  routedExpertsActivePerToken: number;
+  total: number;
+  activePerToken: number;
+  activeRatioPct: number;
+}
 
 interface MoeStatusSnapshot {
   initialized: boolean;
   cfg: {
     presetId: 'moe-64m' | 'moe-205m-45x';
-    label: string;
     dModel: number;
     nHeads: number;
     nKvHeads: number;
@@ -30,6 +42,8 @@ interface MoeStatusSnapshot {
   vocabSize: number;
   totalParameters: number;
   activeParametersPerToken: number;
+  parameterCountExactMatch: boolean;
+  breakdown: MoeParamBreakdown | null;
   paramMultiplierVsFrontier256: number;
   contextMultiplierVsFrontier256: number;
   sparsityActiveRatioPct: number;
@@ -43,14 +57,28 @@ interface MoeStatusSnapshot {
   optimizerMemoryMb: number;
   processRssMb: number;
   availablePresets: Array<{
-    presetId: 'moe-64m' | 'moe-205m-45x';
+    id: 'moe-64m' | 'moe-205m-45x';
     label: string;
-    totalParameters: number;
-    activeParametersPerToken: number;
+    totalParams: number;
+    activeParams: number;
     maxSeqLen: number;
     paramMultiplierVsFrontier: number;
     contextMultiplierVsFrontier: number;
+    breakdown: MoeParamBreakdown;
   }>;
+}
+
+interface MoeGradCheckResponse {
+  checks: Array<{
+    name: string;
+    analytical: number;
+    numerical: number;
+    absError: number;
+    relError: number;
+  }>;
+  maxAbsError: number;
+  maxRelError: number;
+  cosineSimilarity: number;
 }
 
 interface FlashVerifyResponse {
@@ -70,9 +98,14 @@ interface FlashVerifyResponse {
     dModel: number;
     nHeads: number;
     nKvHeads: number;
+    windowSize: number;
     tileCount: number;
+    outputBytes: number;
+    flashWorkspaceBytes: number;
     flashBytesAllocated: number;
+    denseMatrixBytes: number;
     denseEquivalentBytes: number;
+    workspaceSavingPct: number;
     memorySavedPct: number;
     durationMs: number;
     rssMb: number;
@@ -111,8 +144,13 @@ interface RingZero2Response {
   workersUsed: number;
   ringRoundsPerStep: number;
   ringBytesSentTotal: number;
+  ringBytesPerWorker: number;
+  paramServerRootBottleneckBytes: number;
+  naiveAllToAllTotalBytes: number;
   naiveAllReduceBytesEquivalent: number;
   bandwidthSavingPct: number;
+  bottleneckBandwidthSavingPct: number;
+  totalClusterSavingVsAllToAllPct: number;
   zero2OptimizerBytesPerWorker: number;
   fullAdamOptimizerBytes: number;
   optimizerMemorySavingPct: number;
@@ -128,6 +166,8 @@ interface ClusterPlanResponse {
   honestLocalNote: string;
   clusterSpec: {
     numGpus: number;
+    usedGpus: number;
+    idleGpus: number;
     dpSize: number;
     tpSize: number;
     ppSize: number;
@@ -135,12 +175,17 @@ interface ClusterPlanResponse {
     totalVramTb: number;
   };
   analytics: {
+    weightMemoryGb: number;
+    gradMemoryGb: number;
+    optimizerMemoryGb: number;
+    activationMemoryGb: number;
     memoryPerGpuGb: number;
     fitsInVram: boolean;
     pipelineBubbleFraction: number;
     estimatedH100DaysForTargetTokens: number;
     ringAllReduceLatencyMsPerStep: number;
     effectiveMfuPct: number;
+    achievedTflopsPerGpu: number;
   };
   pytorchFsdp2Script: string;
 }
@@ -227,6 +272,7 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
   const [flashSeqLen, setFlashSeqLen] = useState(11520);
   const [flashRes, setFlashRes] = useState<FlashVerifyResponse | null>(null);
   const [moeTrainRes, setMoeTrainRes] = useState<MoeTrainResponse | null>(null);
+  const [moeGradRes, setMoeGradRes] = useState<MoeGradCheckResponse | null>(null);
 
   // 2. Ring All-Reduce + ZeRO-2 & 3D Cluster State
   const [ringSteps, setRingSteps] = useState(3);
@@ -257,9 +303,8 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
 
   const loadMoeStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/transformer/moe/status');
-      const data = await res.json();
-      if (res.ok) setMoeStatus(data as MoeStatusSnapshot);
+      const { data } = await fetchJsonSafe<MoeStatusSnapshot>('/api/transformer/moe/status');
+      setMoeStatus(data);
     } catch {
       // ignore initial polling error
     }
@@ -273,18 +318,15 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
     setBusy(true);
     onNotice(null);
     try {
-      const res = await fetch('/api/transformer/flash-verify', {
+      const { data: parsed } = await fetchJsonSafe<FlashVerifyResponse>('/api/transformer/flash-verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ seqLen: flashSeqLen }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'FlashAttention-2 doğrulaması başarısız.');
-      const parsed = data as FlashVerifyResponse;
       setFlashRes(parsed);
       onNotice({
         kind: 'ok',
-        text: `FlashAttention-2 doğrulandı: ${parsed.longContext.seqLen.toLocaleString('tr-TR')} token (${parsed.longContext.contextMultiplierVs256}× bağlam) için %${parsed.longContext.memorySavedPct} bellek tasarrufu, denklem farkı ${parsed.equivalence.maxForwardDiff.toExponential(2)}.`,
+        text: `FlashAttention-2 doğrulandı: ${parsed.longContext.seqLen.toLocaleString('tr-TR')} token (pencere W=${parsed.longContext.windowSize}) çalışma alanı %${parsed.longContext.workspaceSavingPct} / toplam %${parsed.longContext.memorySavedPct} bellek tasarrufu, denklem farkı ${parsed.equivalence.maxForwardDiff.toExponential(2)}.`,
       });
     } catch (err) {
       onNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
@@ -297,18 +339,17 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
     setBusy(true);
     onNotice(null);
     try {
-      const res = await fetch('/api/transformer/moe/init', {
+      const { data: st } = await fetchJsonSafe<MoeStatusSnapshot>('/api/transformer/moe/init', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ presetId: moePreset }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'MoE başlatılamadı.');
-      const st = data as MoeStatusSnapshot;
       setMoeStatus(st);
+      const presetLabel =
+        st.availablePresets.find((p) => p.id === (st.cfg?.presetId ?? moePreset))?.label ?? moePreset;
       onNotice({
         kind: 'ok',
-        text: `${st.cfg?.label ?? moePreset} Float32Array ile belleğe alındı: ${st.totalParameters.toLocaleString('tr-TR')} toplam (${st.paramMultiplierVsFrontier256}×), ${st.contextMultiplierVsFrontier256}× bağlam (${st.weightMemoryMb} MB).`,
+        text: `${presetLabel} Float32Array ile belleğe alındı: ${st.totalParameters.toLocaleString('tr-TR')} toplam (${st.paramMultiplierVsFrontier256}×), ${st.contextMultiplierVsFrontier256}× bağlam (${st.weightMemoryMb} MB).`,
       });
     } catch (err) {
       onNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
@@ -321,10 +362,10 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
     setBusy(true);
     onNotice(null);
     try {
-      const res = await fetch('/api/transformer/moe/release', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Bellek serbest bırakılamadı.');
-      setMoeStatus(data.status as MoeStatusSnapshot);
+      const { data } = await fetchJsonSafe<{ status: MoeStatusSnapshot }>('/api/transformer/moe/release', {
+        method: 'POST',
+      });
+      setMoeStatus(data.status);
       onNotice({ kind: 'ok', text: 'Aktif Sparse MoE ağırlıkları bellekten serbest bırakıldı.' });
     } catch (err) {
       onNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
@@ -337,7 +378,7 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
     setBusy(true);
     onNotice(null);
     try {
-      const res = await fetch('/api/transformer/moe/train', {
+      const { data: parsed } = await fetchJsonSafe<MoeTrainResponse>('/api/transformer/moe/train', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -348,9 +389,6 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
           usePackedShards,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'MoE eğitimi başarısız.');
-      const parsed = data as MoeTrainResponse;
       setMoeTrainRes(parsed);
       setMoeStatus(parsed.status);
       onNotice({
@@ -364,11 +402,32 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
     }
   };
 
+  const handleVerifyMoeGrads = async () => {
+    setBusy(true);
+    onNotice(null);
+    try {
+      const { data } = await fetchJsonSafe<MoeGradCheckResponse>('/api/transformer/moe/verify-gradients', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ epsilon: 1e-5 }),
+      });
+      setMoeGradRes(data);
+      onNotice({
+        kind: data.maxAbsError < 1e-4 ? 'ok' : 'err',
+        text: `Sparse MoE Float64 sonlu fark doğrulaması: maks |hata|=${data.maxAbsError.toExponential(2)} · kosinüs=${data.cosineSimilarity}.`,
+      });
+    } catch (err) {
+      onNotice({ kind: 'err', text: err instanceof Error ? err.message : 'MoE gradyan doğrulaması başarısız.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRunRingZero2 = async () => {
     setBusy(true);
     onNotice(null);
     try {
-      const res = await fetch('/api/transformer/train-ring-zero2', {
+      const { data: parsed } = await fetchJsonSafe<RingZero2Response>('/api/transformer/train-ring-zero2', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -379,14 +438,11 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
           gradientCheckpointing: ringCkpt,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Ring + ZeRO-2 başarısız.');
-      const parsed = data as RingZero2Response;
       setRingRes(parsed);
       await onStatusUpdated();
       onNotice({
         kind: 'ok',
-        text: `Ring All-Reduce + ZeRO-2 (${parsed.workersUsed} worker) tamamlandı — Optimizatör belleği %${parsed.optimizerMemorySavingPct} azaldı, kayıp: ${parsed.lossBefore.toFixed(4)} → ${parsed.lossAfter.toFixed(4)}.`,
+        text: `Ring All-Reduce + ZeRO-2 (${parsed.workersUsed} worker) tamamlandı — Optimizatör belleği %${parsed.optimizerMemorySavingPct} azaldı, darboğaz bant tasarrufu %${parsed.bottleneckBandwidthSavingPct}, kayıp: ${parsed.lossBefore.toFixed(4)} → ${parsed.lossAfter.toFixed(4)}.`,
       });
     } catch (err) {
       onNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
@@ -399,7 +455,7 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
     setBusy(true);
     onNotice(null);
     try {
-      const res = await fetch('/api/transformer/cluster-plan', {
+      const { data } = await fetchJsonSafe<ClusterPlanResponse>('/api/transformer/cluster-plan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -413,9 +469,7 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
           targetTokensBillion: clusterTokensB,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Küme analizi başarısız.');
-      setClusterPlan(data as ClusterPlanResponse);
+      setClusterPlan(data);
     } catch (err) {
       onNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
     } finally {
@@ -427,7 +481,7 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
     setBusy(true);
     onNotice(null);
     try {
-      const res = await fetch('/api/transformer/curate-corpus', {
+      const { data: parsed } = await fetchJsonSafe<CurateCorpusResponse>('/api/transformer/curate-corpus', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -436,9 +490,6 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
           jaccardThreshold: 0.72,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Külliyat kürasyonu başarısız.');
-      const parsed = data as CurateCorpusResponse;
       setCurateRes(parsed);
       if (parsed.appliedToActiveModel) await onStatusUpdated();
       onNotice({
@@ -456,14 +507,11 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
     setBusy(true);
     onNotice(null);
     try {
-      const res = await fetch('/api/transformer/reward-train', {
+      const { data: parsed } = await fetchJsonSafe<RewardTrainResponse>('/api/transformer/reward-train', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ steps: 12, lr: 0.08 }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Ödül modeli eğitilemedi.');
-      const parsed = data as RewardTrainResponse;
       setBtRes(parsed);
       onNotice({
         kind: 'ok',
@@ -480,7 +528,7 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
     setBusy(true);
     onNotice(null);
     try {
-      const res = await fetch('/api/transformer/grpo', {
+      const { data: parsed } = await fetchJsonSafe<GrpoResponse>('/api/transformer/grpo', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -493,9 +541,6 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
           lr: 0.004,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'GRPO başarısız.');
-      const parsed = data as GrpoResponse;
       setGrpoRes(parsed);
       await onStatusUpdated();
       onNotice({
@@ -542,6 +587,15 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
             >
               <Play className="h-3.5 w-3.5" />
               <span>MoE Eğit ({moeSteps})</span>
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleVerifyMoeGrads()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#15803D] bg-[#F0FDF4] px-3 py-1.5 text-xs font-semibold text-[#166534] hover:bg-[#DCFCE7] disabled:opacity-50"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span>MoE Gradyan Doğrula (Float64)</span>
             </button>
             {moeStatus?.initialized && (
               <button
@@ -605,37 +659,50 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
 
         {/* Active MoE Status Row */}
         {moeStatus && (
-          <div className="mt-3 grid grid-cols-2 gap-2.5 rounded-md border border-[#E2E5EA] bg-[#FAFBFD] p-3 font-mono text-[11px] tabular-nums sm:grid-cols-5">
-            <div>
-              <div className="text-[10px] text-[#64748B]">Toplam / Aktif Param</div>
-              <div className="font-bold text-[#111827]">
-                {moeStatus.initialized
-                  ? `${(moeStatus.totalParameters / 1e6).toFixed(2)}M / ${(moeStatus.activeParametersPerToken / 1e6).toFixed(2)}M`
-                  : 'Belleğe Yüklenmedi'}
+          <div className="mt-3 space-y-2 rounded-md border border-[#E2E5EA] bg-[#FAFBFD] p-3 font-mono text-[11px] tabular-nums">
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+              <div>
+                <div className="text-[10px] text-[#64748B]">Toplam / Aktif Param</div>
+                <div className="font-bold text-[#111827]">
+                  {moeStatus.initialized
+                    ? `${(moeStatus.totalParameters / 1e6).toFixed(2)}M / ${(moeStatus.activeParametersPerToken / 1e6).toFixed(2)}M`
+                    : 'Belleğe Yüklenmedi'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[#64748B]">Kapasite &amp; Aktif %</div>
+                <div className="font-bold text-[#15803D]">
+                  {moeStatus.initialized
+                    ? `${moeStatus.paramMultiplierVsFrontier256}× · %${moeStatus.sparsityActiveRatioPct} (${moeStatus.parameterCountExactMatch ? 'Tam Eşit ✓' : 'Tahmini'})`
+                    : `V=${moeStatus.vocabSize}`}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[#64748B]">Ağırlık / Adafactor State</div>
+                <div className="font-bold text-[#1D4ED8]">
+                  {moeStatus.initialized ? `${moeStatus.weightMemoryMb} MB / ${moeStatus.optimizerMemoryMb} MB` : '0 MB'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[#64748B]">Son Kayıp / Aux / Entropi</div>
+                <div className="font-bold text-[#111827]">
+                  {moeStatus.lastLoss !== null ? `${moeStatus.lastLoss.toFixed(4)} / ${moeStatus.lastAuxLoss} / ${moeStatus.lastRouterEntropy}` : '—'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[#64748B]">Süreç RSS Belleği</div>
+                <div className="font-bold text-[#475569]">{moeStatus.processRssMb} MB</div>
               </div>
             </div>
-            <div>
-              <div className="text-[10px] text-[#64748B]">Kapasite Çarpanı (vs 4.52M)</div>
-              <div className="font-bold text-[#15803D]">
-                {moeStatus.initialized ? `${moeStatus.paramMultiplierVsFrontier256}× Param · ${moeStatus.contextMultiplierVsFrontier256}× Bağlam` : '—'}
+            {moeStatus.breakdown && (
+              <div className="flex flex-wrap gap-3 border-t border-[#E2E5EA] pt-1.5 text-[10px] text-[#475569]">
+                <span>Emb+Head: {(moeStatus.breakdown.embeddingAndHead / 1e6).toFixed(2)}M</span>
+                <span>Attn(GQA): {(moeStatus.breakdown.attention / 1e6).toFixed(2)}M</span>
+                <span>Shared: {(moeStatus.breakdown.sharedExperts / 1e6).toFixed(2)}M</span>
+                <span>Routed Toplam: {(moeStatus.breakdown.routedExpertsTotal / 1e6).toFixed(2)}M</span>
+                <span>Routed Aktif/tok: {(moeStatus.breakdown.routedExpertsActivePerToken / 1e6).toFixed(2)}M</span>
               </div>
-            </div>
-            <div>
-              <div className="text-[10px] text-[#64748B]">Ağırlık / Adafactor State</div>
-              <div className="font-bold text-[#1D4ED8]">
-                {moeStatus.initialized ? `${moeStatus.weightMemoryMb} MB / ${moeStatus.optimizerMemoryMb} MB` : '0 MB'}
-              </div>
-            </div>
-            <div>
-              <div className="text-[10px] text-[#64748B]">Son Kayıp / Aux / Entropi</div>
-              <div className="font-bold text-[#111827]">
-                {moeStatus.lastLoss !== null ? `${moeStatus.lastLoss.toFixed(4)} / ${moeStatus.lastAuxLoss} / ${moeStatus.lastRouterEntropy}` : '—'}
-              </div>
-            </div>
-            <div>
-              <div className="text-[10px] text-[#64748B]">Süreç RSS Belleği</div>
-              <div className="font-bold text-[#475569]">{moeStatus.processRssMb} MB</div>
-            </div>
+            )}
           </div>
         )}
 
@@ -679,14 +746,54 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
               </b>
             </div>
             <div>
-              Uzun Bağlam: <b>{flashRes.longContext.seqLen.toLocaleString('tr-TR')}</b> ({flashRes.longContext.contextMultiplierVs256}×)
+              Uzun Bağlam (W={flashRes.longContext.windowSize}):{' '}
+              <b>{flashRes.longContext.seqLen.toLocaleString('tr-TR')}</b> ({flashRes.longContext.contextMultiplierVs256}×)
             </div>
             <div>
-              Ayrılan O(T): <b>{formatBytes(flashRes.longContext.flashBytesAllocated)}</b> vs{' '}
-              {formatBytes(flashRes.longContext.denseEquivalentBytes)}
+              Çalışma Alanı: <b>{formatBytes(flashRes.longContext.flashWorkspaceBytes)}</b> vs{' '}
+              {formatBytes(flashRes.longContext.denseMatrixBytes)} (Çıktı O: {formatBytes(flashRes.longContext.outputBytes)})
             </div>
             <div>
-              Bellek Kazancı: <b className="text-[#15803D]">%{flashRes.longContext.memorySavedPct}</b> ({flashRes.longContext.durationMs} ms)
+              Çalışma Alanı / Toplam Kazanç:{' '}
+              <b className="text-[#15803D]">
+                %{flashRes.longContext.workspaceSavingPct} / %{flashRes.longContext.memorySavedPct}
+              </b>{' '}
+              ({flashRes.longContext.durationMs} ms)
+            </div>
+          </div>
+        )}
+
+        {moeGradRes && (
+          <div className="mt-2 rounded-md border border-[#BBF7D0] bg-[#FAFBFD] p-2.5">
+            <div className="mb-1.5 font-mono text-[11px] font-semibold text-[#111827]">
+              Sparse MoE + FlashAttention-2 + Switch Aux + Router Merkezi Sonlu Fark Doğrulaması (Float64) — Maks |Hata|:{' '}
+              <span className="text-[#15803D]">{moeGradRes.maxAbsError.toExponential(2)}</span> · Maks Bağıl:{' '}
+              <span className="text-[#1D4ED8]">{moeGradRes.maxRelError.toExponential(2)}</span> · Kosinüs:{' '}
+              <span className="text-[#15803D]">{moeGradRes.cosineSimilarity}</span>
+            </div>
+            <div className="max-h-40 overflow-y-auto rounded border border-[#E2E5EA] bg-white">
+              <table className="w-full text-left font-mono text-[10px] tabular-nums">
+                <thead className="sticky top-0 bg-[#F8FAFC] text-[#64748B]">
+                  <tr>
+                    <th className="px-2 py-1">Ağırlık</th>
+                    <th className="px-2 py-1 text-right">Analitik</th>
+                    <th className="px-2 py-1 text-right">Sayısal</th>
+                    <th className="px-2 py-1 text-right">|Hata|</th>
+                    <th className="px-2 py-1 text-right">Bağıl</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E2E5EA]">
+                  {moeGradRes.checks.map((c) => (
+                    <tr key={c.name}>
+                      <td className="px-2 py-1 text-[#111827]">{c.name}</td>
+                      <td className="px-2 py-1 text-right">{c.analytical.toFixed(8)}</td>
+                      <td className="px-2 py-1 text-right">{c.numerical.toFixed(8)}</td>
+                      <td className="px-2 py-1 text-right text-[#15803D]">{c.absError.toExponential(2)}</td>
+                      <td className="px-2 py-1 text-right text-[#1D4ED8]">{c.relError.toExponential(2)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           </div>
         )}
@@ -769,7 +876,12 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
                 {formatBytes(ringRes.fullAdamOptimizerBytes)} (<b>%{ringRes.optimizerMemorySavingPct} tasarruf</b>)
               </div>
               <div>
-                Ring İletimi: <b>{formatBytes(ringRes.ringBytesSentTotal)}</b> (Ring iletişim süresi: {ringRes.ringCommMs} ms)
+                İşçi Başına Ring: <b>{formatBytes(ringRes.ringBytesPerWorker)}</b> vs Param-Sunucu Kökü{' '}
+                {formatBytes(ringRes.paramServerRootBottleneckBytes)} (<b>%{ringRes.bottleneckBandwidthSavingPct} darboğaz tasarrufu</b>)
+              </div>
+              <div>
+                Küme Toplamı: <b>{formatBytes(ringRes.ringBytesSentTotal)}</b> vs All-to-All{' '}
+                {formatBytes(ringRes.naiveAllToAllTotalBytes)} (%{ringRes.totalClusterSavingVsAllToAllPct} · {ringRes.ringCommMs} ms)
               </div>
             </div>
           )}
@@ -875,12 +987,21 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
               <div className="rounded border border-[#FDE68A] bg-[#FFFBEB] px-2.5 py-1.5 text-[11px] text-[#92400E]">
                 {clusterPlan.honestLocalNote}
               </div>
-              <div className="grid grid-cols-3 gap-2 rounded-md border border-[#E2E5EA] bg-[#FAFBFD] p-2.5 font-mono text-[11px] tabular-nums">
+              <div className="grid grid-cols-2 gap-2 rounded-md border border-[#E2E5EA] bg-[#FAFBFD] p-2.5 font-mono text-[11px] tabular-nums sm:grid-cols-3">
                 <div>
                   GPU Bellek: <b className={clusterPlan.analytics.fitsInVram ? 'text-[#15803D]' : 'text-[#991B1B]'}>{clusterPlan.analytics.memoryPerGpuGb} GB</b>
                 </div>
                 <div>
-                  H100 Gün: <b>{clusterPlan.analytics.estimatedH100DaysForTargetTokens} gün</b>
+                  Kullanılan GPU: <b>{clusterPlan.clusterSpec.usedGpus}/{clusterPlan.clusterSpec.numGpus}</b> (DP={clusterPlan.clusterSpec.dpSize})
+                </div>
+                <div>
+                  H100 Gün / TFLOP: <b>{clusterPlan.analytics.estimatedH100DaysForTargetTokens}g</b> ({clusterPlan.analytics.achievedTflopsPerGpu})
+                </div>
+                <div>
+                  W / G / Opt (GB): <b>{clusterPlan.analytics.weightMemoryGb} / {clusterPlan.analytics.gradMemoryGb} / {clusterPlan.analytics.optimizerMemoryGb}</b>
+                </div>
+                <div>
+                  Aktivasyon (GB): <b>{clusterPlan.analytics.activationMemoryGb} GB</b>
                 </div>
                 <div>
                   MFU / Bubble: <b>%{clusterPlan.analytics.effectiveMfuPct}</b> / {clusterPlan.analytics.pipelineBubbleFraction}

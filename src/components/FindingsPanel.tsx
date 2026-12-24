@@ -15,6 +15,7 @@ import type {
   ConfidenceLevel,
   FullAnalysisReport,
 } from '../../shared/contracts';
+import { fetchJsonSafe } from '../lib/safeFetch';
 
 interface FindingsPanelProps {
   report: FullAnalysisReport | null;
@@ -156,7 +157,11 @@ export function FindingsPanel({
     setAskMode(null);
 
     try {
-      const resp = await fetch('/api/ask-agent', {
+      const { data } = await fetchJsonSafe<{
+        answer?: string;
+        mode?: string;
+        error?: string;
+      }>('/api/ask-agent', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -166,12 +171,6 @@ export function FindingsPanel({
           contextSummary: report?.summary,
         }),
       });
-      const data = (await resp.json()) as {
-        answer?: string;
-        mode?: string;
-        error?: string;
-      };
-      if (!resp.ok) throw new Error(data.error || 'Soru yanıtlanamadı.');
       setAskAnswer(data.answer || 'Yanıt alınamadı.');
       setAskMode(data.mode || null);
     } catch (err) {

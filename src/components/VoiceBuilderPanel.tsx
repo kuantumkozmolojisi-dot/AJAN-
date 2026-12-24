@@ -26,6 +26,7 @@ import {
   ThumbsDown,
   ThumbsUp,
 } from 'lucide-react';
+import { fetchJsonSafe } from '../lib/safeFetch';
 import {
   AGENT_METADATA,
   type AgentId,
@@ -429,12 +430,7 @@ export function VoiceBuilderPanel({
       error: null,
     });
     try {
-      const resp = await fetch('/api/execute', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: codeToRun, language: lang, timeoutMs: 3000 }),
-      });
-      const data = (await resp.json()) as {
+      const { data } = await fetchJsonSafe<{
         ok?: boolean;
         stdout?: string;
         stderr?: string;
@@ -442,10 +438,11 @@ export function VoiceBuilderPanel({
         durationMs?: number;
         runtimeName?: string;
         error?: string;
-      };
-      if (!resp.ok) {
-        throw new Error(data.error || 'Kod çalıştırılamadı.');
-      }
+      }>('/api/execute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: codeToRun, language: lang, timeoutMs: 3000 }),
+      });
       setSandboxRun({
         running: false,
         ok: Boolean(data.ok),
@@ -544,12 +541,13 @@ export function VoiceBuilderPanel({
       });
 
       if (!resp.ok || !resp.body) {
-        let errMessage = 'Kod akışı başlatılamadı.';
+        let errMessage = `Kod akışı başlatılamadı (HTTP ${resp.status}).`;
+        const rawErr = await resp.text().catch(() => '');
         try {
-          const errJson = (await resp.json()) as { error?: string };
+          const errJson = JSON.parse(rawErr) as { error?: string };
           if (errJson.error) errMessage = errJson.error;
         } catch {
-          // JSON olmayan hata yanıtı
+          if (rawErr.trim()) errMessage = `${errMessage} (${rawErr.trim().slice(0, 100)})`;
         }
         throw new Error(errMessage);
       }
@@ -781,7 +779,7 @@ export function VoiceBuilderPanel({
     setIsReverifying(true);
     setBuildError(null);
     try {
-      const resp = await fetch('/api/analyze', {
+      const { data: report } = await fetchJsonSafe<FullAnalysisReport & { error?: string }>('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -791,8 +789,6 @@ export function VoiceBuilderPanel({
           engineMode,
         }),
       });
-      const report = (await resp.json()) as FullAnalysisReport & { error?: string };
-      if (!resp.ok) throw new Error(report.error || 'Kod yeniden doğrulanamadı.');
       setResult((prev) => (prev ? { ...prev, code: editedCode, verificationReport: report } : prev));
       onSyncReport?.(report, editedCode, result.language);
       handleRunEditedCode();
@@ -1496,7 +1492,7 @@ export function VoiceBuilderPanel({
                   void (async () => {
                     setBrainFeedbackBusy(true);
                     try {
-                      const res = await fetch('/api/brain/feedback', {
+                      const { data } = await fetchJsonSafe<{ message?: string }>('/api/brain/feedback', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
@@ -1508,11 +1504,10 @@ export function VoiceBuilderPanel({
                           features: result.plan.extractedFeatures,
                         }),
                       });
-                      const data = await res.json();
-                      if (res.ok) {
-                        setBrainFeedbackGiven('up');
-                        setBrainFeedbackMsg(data.message || 'Pekiştirildi.');
-                      }
+                      setBrainFeedbackGiven('up');
+                      setBrainFeedbackMsg(data.message || 'Pekiştirildi.');
+                    } catch (err) {
+                      setBrainFeedbackMsg(err instanceof Error ? err.message : 'Geri bildirim gönderilemedi.');
                     } finally {
                       setBrainFeedbackBusy(false);
                     }
@@ -1534,7 +1529,7 @@ export function VoiceBuilderPanel({
                   void (async () => {
                     setBrainFeedbackBusy(true);
                     try {
-                      const res = await fetch('/api/brain/feedback', {
+                      const { data } = await fetchJsonSafe<{ message?: string }>('/api/brain/feedback', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
@@ -1545,11 +1540,10 @@ export function VoiceBuilderPanel({
                           language: result.language,
                         }),
                       });
-                      const data = await res.json();
-                      if (res.ok) {
-                        setBrainFeedbackGiven('down');
-                        setBrainFeedbackMsg(data.message || 'Öncelik düşürüldü.');
-                      }
+                      setBrainFeedbackGiven('down');
+                      setBrainFeedbackMsg(data.message || 'Öncelik düşürüldü.');
+                    } catch (err) {
+                      setBrainFeedbackMsg(err instanceof Error ? err.message : 'Geri bildirim gönderilemedi.');
                     } finally {
                       setBrainFeedbackBusy(false);
                     }

@@ -37,6 +37,7 @@ import {
   loadCloudWorkspaceState,
   saveCloudWorkspaceFiles,
 } from '../firebase';
+import { fetchJsonSafe } from '../lib/safeFetch';
 import type {
   AnalysisEngineMode,
   BuildResult,
@@ -357,7 +358,12 @@ export function TerminalPanel({
         }
       }
 
-      const resp = await fetch('/api/terminal/session', {
+      const { data } = await fetchJsonSafe<{
+        sessionId: string;
+        cwd: string;
+        files: WorkspaceFile[];
+        error?: string;
+      }>('/api/terminal/session', {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -368,15 +374,6 @@ export function TerminalPanel({
           restoreFromCloud,
         }),
       });
-      const data = (await resp.json()) as {
-        sessionId: string;
-        cwd: string;
-        files: WorkspaceFile[];
-        error?: string;
-      };
-      if (!resp.ok) {
-        throw new Error(data.error || 'Çalışma alanı oturumu başlatılamadı.');
-      }
       persistSessionId(data.sessionId, firebaseUser.uid);
       setCwd(data.cwd || '/');
       setFiles(data.files || []);
@@ -464,7 +461,13 @@ export function TerminalPanel({
       if (!activeSid) return;
 
       try {
-        const resp = await fetch('/api/terminal/file', {
+        const { data } = await fetchJsonSafe<{
+          sessionId: string;
+          cwd: string;
+          file: WorkspaceFile;
+          files: WorkspaceFile[];
+          error?: string;
+        }>('/api/terminal/file', {
           method: 'POST',
           headers,
           body: JSON.stringify({
@@ -473,33 +476,33 @@ export function TerminalPanel({
             content: pendingFileToSync.content,
           }),
         });
-        const data = (await resp.json()) as {
-          sessionId: string;
-          cwd: string;
-          file: WorkspaceFile;
-          files: WorkspaceFile[];
-          error?: string;
-        };
-        if (resp.ok) {
-          persistSessionId(data.sessionId, firebaseUser.uid);
-          setFiles(data.files);
-          mirrorFilesToCloud(data.sessionId, data.cwd || '/', data.files);
-          openFileInStudio(data.file);
-          if (pendingFileToSync.previewHtml) {
-            setPreviewHtml({ path: data.file.path, html: pendingFileToSync.previewHtml });
-            setStudioTab('preview');
-          } else {
-            setStudioTab('editor');
-          }
-          onAppendLines([
-            {
-              id: `term-import-${Date.now()}`,
-              kind: 'audit',
-              text: `"İnşa Et" çıktısı "${data.file.path}" (${data.file.language}) stüdyoya aktarıldı.`,
-              timestamp: nowTimestamp(),
-            },
-          ]);
+        persistSessionId(data.sessionId, firebaseUser.uid);
+        setFiles(data.files);
+        mirrorFilesToCloud(data.sessionId, data.cwd || '/', data.files);
+        openFileInStudio(data.file);
+        if (pendingFileToSync.previewHtml) {
+          setPreviewHtml({ path: data.file.path, html: pendingFileToSync.previewHtml });
+          setStudioTab('preview');
+        } else {
+          setStudioTab('editor');
         }
+        onAppendLines([
+          {
+            id: `term-import-${Date.now()}`,
+            kind: 'audit',
+            text: `"İnşa Et" çıktısı "${data.file.path}" (${data.file.language}) stüdyoya aktarıldı.`,
+            timestamp: nowTimestamp(),
+          },
+        ]);
+      } catch (err) {
+        onAppendLines([
+          {
+            id: `term-import-err-${Date.now()}`,
+            kind: 'stderr',
+            text: `Dosya stüdyoya aktarılamadı: ${err instanceof Error ? err.message : String(err)}`,
+            timestamp: nowTimestamp(),
+          },
+        ]);
       } finally {
         onConsumedPendingFile?.();
       }
@@ -519,17 +522,16 @@ export function TerminalPanel({
       exitCode: null,
     });
     try {
-      const resp = await fetch('/api/execute', {
+      const { ok, data } = await fetchJsonSafe<ExecuteApiResponse>('/api/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code: codeContent, language: lang, timeoutMs: 3000 }),
       });
-      const data = (await resp.json()) as ExecuteApiResponse;
       setStudioExecPreview({
         path: filePath,
         language: lang,
         running: false,
-        ok: resp.ok ? data.ok : false,
+        ok: ok ? data.ok : false,
         stdout: data.stdout || '',
         stderr: data.stderr || data.error || '',
         durationMs: data.durationMs ?? null,
@@ -572,7 +574,7 @@ export function TerminalPanel({
         sid = synced?.sessionId || '';
       }
 
-      const resp = await fetch('/api/build', {
+      const { data: built } = await fetchJsonSafe<BuildResult & { error?: string }>('/api/build', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -582,16 +584,22 @@ export function TerminalPanel({
           verifyWithPipeline: true,
         }),
       });
-      const built = (await resp.json()) as BuildResult & { error?: string };
-      if (!resp.ok) {
-        throw new Error(built.error || 'Orkestratör kod üretemedi.');
-      }
 
       const savePath = `projeler/${built.filename.replace(/^\/+/, '')}`;
       if (sid) {
         const authHeaders = await getAuthorizedHeaders();
-        const writeResp = authHeaders
-          ? await fetch('/api/terminal/file', {
+        let writeData: {
+          file?: WorkspaceFile;
+          files?: WorkspaceFile[];
+          cwd?: string;
+        } | null = null;
+        if (authHeaders) {
+          try {
+            const writeRes = await fetchJsonSafe<{
+              file?: WorkspaceFile;
+              files?: WorkspaceFile[];
+              cwd?: string;
+            }>('/api/terminal/file', {
               method: 'POST',
               headers: authHeaders,
               body: JSON.stringify({
@@ -599,16 +607,13 @@ export function TerminalPanel({
                 path: savePath,
                 content: built.code,
               }),
-            })
-          : null;
-        const writeData = writeResp
-          ? ((await writeResp.json()) as {
-              file?: WorkspaceFile;
-              files?: WorkspaceFile[];
-              cwd?: string;
-            })
-          : null;
-        if (writeResp?.ok && writeData?.files && writeData.file) {
+            });
+            writeData = writeRes.data;
+          } catch {
+            writeData = null;
+          }
+        }
+        if (writeData?.files && writeData.file) {
           setFiles(writeData.files);
           mirrorFilesToCloud(sid, writeData.cwd || cwd || '/', writeData.files);
           openFileInStudio(writeData.file);
@@ -738,18 +743,17 @@ export function TerminalPanel({
         throw new Error('Dosya yüklemek için Google hesabınızla oturum açmalısınız.');
       }
 
-      const resp = await fetch('/api/terminal/upload', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          sessionId: sid,
-          files: readyFiles,
-        }),
-      });
-      const data = (await resp.json()) as TerminalUploadResponse & { error?: string };
-      if (!resp.ok) {
-        throw new Error(data.error || 'Dosya yükleme başarısız oldu.');
-      }
+      const { data } = await fetchJsonSafe<TerminalUploadResponse & { error?: string }>(
+        '/api/terminal/upload',
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            sessionId: sid,
+            files: readyFiles,
+          }),
+        }
+      );
 
       const elapsedMs = Math.max(1, Math.round(performance.now() - t0));
       persistSessionId(data.sessionId, firebaseUser?.uid);
@@ -948,21 +952,19 @@ export function TerminalPanel({
       }
 
       const prevFingerprint = filesFingerprint(files);
-      const resp = await fetch('/api/terminal/exec', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          sessionId: sid,
-          command: trimmed,
-          activeEditorCode: originalCode.trim() ? originalCode : undefined,
-          activeEditorLanguage: detectedLanguage || 'auto',
-        }),
-      });
-
-      const data = (await resp.json()) as TerminalExecResponse & { error?: string };
-      if (!resp.ok) {
-        throw new Error(data.error || 'Terminal komutu çalıştırılamadı.');
-      }
+      const { data } = await fetchJsonSafe<TerminalExecResponse & { error?: string }>(
+        '/api/terminal/exec',
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            sessionId: sid,
+            command: trimmed,
+            activeEditorCode: originalCode.trim() ? originalCode : undefined,
+            activeEditorLanguage: detectedLanguage || 'auto',
+          }),
+        }
+      );
 
       const nextFiles = data.files || [];
       persistSessionId(data.sessionId, firebaseUser?.uid);
@@ -1089,15 +1091,11 @@ export function TerminalPanel({
     ]);
 
     try {
-      const resp = await fetch('/api/execute', {
+      const { data } = await fetchJsonSafe<ExecuteApiResponse>('/api/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code: codeToRun, language: targetLang, timeoutMs: 2000 }),
       });
-      const data = (await resp.json()) as ExecuteApiResponse;
-      if (!resp.ok) {
-        throw new Error(data.error || 'Çalıştırma başarısız oldu.');
-      }
       setLastDurationMs(data.durationMs);
       setLastExitCode(data.exitCode ?? (data.ok ? 0 : 1));
 
@@ -1169,7 +1167,12 @@ export function TerminalPanel({
       if (!headers) {
         throw new Error('Dosya oluşturmak için oturum açmanız gerekir.');
       }
-      const resp = await fetch('/api/terminal/file', {
+      const { data } = await fetchJsonSafe<{
+        file: WorkspaceFile;
+        files: WorkspaceFile[];
+        cwd?: string;
+        error?: string;
+      }>('/api/terminal/file', {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -1178,15 +1181,6 @@ export function TerminalPanel({
           content: newFileContent,
         }),
       });
-      const data = (await resp.json()) as {
-        file: WorkspaceFile;
-        files: WorkspaceFile[];
-        cwd?: string;
-        error?: string;
-      };
-      if (!resp.ok) {
-        throw new Error(data.error || 'Dosya oluşturulamadı.');
-      }
       setFiles(data.files);
       mirrorFilesToCloud(sid, data.cwd || cwd, data.files);
       openFileInStudio(data.file);
@@ -1223,7 +1217,12 @@ export function TerminalPanel({
       if (!headers) {
         throw new Error('Dosya kaydetmek için oturum açmanız gerekir.');
       }
-      const resp = await fetch('/api/terminal/file', {
+      const { data } = await fetchJsonSafe<{
+        file: WorkspaceFile;
+        files: WorkspaceFile[];
+        cwd?: string;
+        error?: string;
+      }>('/api/terminal/file', {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -1232,15 +1231,6 @@ export function TerminalPanel({
           content: contentToSave,
         }),
       });
-      const data = (await resp.json()) as {
-        file: WorkspaceFile;
-        files: WorkspaceFile[];
-        cwd?: string;
-        error?: string;
-      };
-      if (!resp.ok) {
-        throw new Error(data.error || 'Dosya kaydedilemedi.');
-      }
       setFiles(data.files);
       mirrorFilesToCloud(sessionId, data.cwd || cwd, data.files);
       setEditingFile({ path: data.file.path, content: data.file.content, language: data.file.language });

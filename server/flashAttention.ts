@@ -31,8 +31,12 @@ export interface FlashAttnForwardResult {
   out: Float64Array;      // [T * nHeads * headDim]
   logSumExp: Float64Array; // [nHeads * T]  --> O(T) bellek!
   tileCount: number;
+  outputBytes: number;
+  flashWorkspaceBytes: number;
   bytesAllocated: number;
+  denseMatrixBytes: number;
   denseEquivalentBytes: number;
+  workspaceSavingPct: number;
 }
 
 export function flashAttentionForward(
@@ -158,12 +162,29 @@ export function flashAttentionForward(
     }
   }
 
+  const outputBytes = out.byteLength;
+  const flashWorkspaceBytes =
+    logSumExp.byteLength +
+    scoresTile.byteLength +
+    weightsTile.byteLength +
+    mRow.byteLength +
+    lRow.byteLength;
+  const denseMatrixBytes = H * T * T * 8 * 2; // S[H×T×T] + P[H×T×T] FP64
+  const denseEquivalentBytes = outputBytes + denseMatrixBytes;
+  const workspaceSavingPct = Number(
+    (((denseMatrixBytes - flashWorkspaceBytes) / Math.max(1, denseMatrixBytes)) * 100).toFixed(4)
+  );
+
   return {
     out,
     logSumExp,
     tileCount,
-    bytesAllocated: out.byteLength + logSumExp.byteLength + scoresTile.byteLength * 2,
-    denseEquivalentBytes: H * T * T * 8 * 2,
+    outputBytes,
+    flashWorkspaceBytes,
+    bytesAllocated: outputBytes + flashWorkspaceBytes,
+    denseMatrixBytes,
+    denseEquivalentBytes,
+    workspaceSavingPct,
   };
 }
 

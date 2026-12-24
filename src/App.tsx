@@ -1,6 +1,15 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { Loader2, LogIn, LogOut, SearchCode } from 'lucide-react';
+import {
+  Brain,
+  Code2,
+  Loader2,
+  LogIn,
+  LogOut,
+  SearchCode,
+  TerminalSquare,
+  Wand2,
+} from 'lucide-react';
 import {
   ensureUserProfile,
   logoutFirebase,
@@ -18,10 +27,13 @@ import type {
   ActiveTab,
   AnalysisFocus,
   AnalysisHistoryItem,
+  AuditInspectorTab,
+  PrimaryWorkspace,
   TerminalLine,
 } from './types';
 import { runStaticAnalysis } from './engine/staticAnalyzer';
 import { CODE_SAMPLES } from './engine/codeSamples';
+import { fetchJsonSafe } from './lib/safeFetch';
 import {
   AgentPipelineBar,
   type LiveAgentCardState,
@@ -39,14 +51,23 @@ import { VoiceBuilderPanel } from './components/VoiceBuilderPanel';
 const STORAGE_CODE_KEY = 'kod_denetim_l2_code_v1';
 const STORAGE_HISTORY_KEY = 'kod_denetim_l2_history_v1';
 
-const NAV_ITEMS: Array<{ id: ActiveTab; label: string }> = [
-  { id: 'analyze', label: 'Analiz' },
-  { id: 'builder', label: 'Kod Geliştirme' },
-  { id: 'brain', label: 'Transformer' },
-  { id: 'terminal', label: 'Stüdyo' },
+const WORKSPACES: Array<{
+  id: PrimaryWorkspace;
+  label: string;
+  shortLabel: string;
+  icon: typeof Brain;
+}> = [
+  { id: 'brain', label: 'Öğrenme & GPT', shortLabel: 'Öğrenme', icon: Brain },
+  { id: 'analyze', label: 'Kod Denetimi', shortLabel: 'Denetim', icon: Code2 },
+  { id: 'builder', label: 'Üretim Stüdyosu', shortLabel: 'Stüdyo', icon: Wand2 },
+  { id: 'terminal', label: 'Terminal & Dosyalar', shortLabel: 'Terminal', icon: TerminalSquare },
+];
+
+const INSPECTOR_TABS: Array<{ id: AuditInspectorTab; label: string }> = [
+  { id: 'findings', label: 'Bulgular' },
+  { id: 'diff', label: 'Satır Farkı' },
   { id: 'tests', label: 'Testler' },
-  { id: 'diff', label: 'Farklar' },
-  { id: 'trace', label: 'İz' },
+  { id: 'trace', label: 'Ajan İzi' },
   { id: 'architecture', label: 'Mimari' },
 ];
 
@@ -72,7 +93,9 @@ function loadHistory(): AnalysisHistoryItem[] {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('analyze');
+  const [workspace, setWorkspace] = useState<PrimaryWorkspace>('brain');
+  const [inspectorTab, setInspectorTab] = useState<AuditInspectorTab>('findings');
+
   const [code, setCode] = useState<string>(() => {
     try {
       return localStorage.getItem(STORAGE_CODE_KEY) || CODE_SAMPLES[0].code;
@@ -109,7 +132,19 @@ export default function App() {
   const [authReady, setAuthReady] = useState<boolean>(false);
   const [authBusy, setAuthBusy] = useState<boolean>(false);
 
-  // Tarayıcı içi önizleme metrikleri (yalnızca anlık satır/dal sayısı için)
+  const navigateLegacyTab = (tab: ActiveTab) => {
+    if (tab === 'brain' || tab === 'builder' || tab === 'terminal') {
+      setWorkspace(tab);
+      return;
+    }
+    setWorkspace('analyze');
+    if (tab === 'analyze') {
+      setInspectorTab('findings');
+      return;
+    }
+    setInspectorTab(tab);
+  };
+
   const previewMetrics = useMemo(
     () => runStaticAnalysis(code, language).metrics,
     [code, language]
@@ -119,35 +154,30 @@ export default function App() {
     try {
       localStorage.setItem(STORAGE_CODE_KEY, code);
     } catch {
-      // Depolama engelliyse sessizce devam et
+      // ignore storage quota errors
     }
   }, [code]);
 
   useEffect(() => {
-    fetch('/api/health')
-      .then((res) => (res.ok ? res.json() : null))
-      .then(
-        (
-          data: {
-            ok?: boolean;
-            deepAnalysisAvailable?: boolean;
-            model?: string;
-          } | null
-        ) => {
-          if (data?.ok) {
-            setBackendAvailable(true);
-            const hasDeep = Boolean(data.deepAnalysisAvailable);
-            setDeepAvailable(hasDeep);
-            setHealthModel(data.model || '');
-            if (hasDeep) {
-              setEngineMode('hybrid');
-            }
-          } else {
-            setBackendAvailable(false);
-            setDeepAvailable(false);
+    fetchJsonSafe<{
+      ok?: boolean;
+      deepAnalysisAvailable?: boolean;
+      model?: string;
+    }>('/api/health')
+      .then(({ data }) => {
+        if (data?.ok) {
+          setBackendAvailable(true);
+          const hasDeep = Boolean(data.deepAnalysisAvailable);
+          setDeepAvailable(hasDeep);
+          setHealthModel(data.model || '');
+          if (hasDeep) {
+            setEngineMode('hybrid');
           }
+        } else {
+          setBackendAvailable(false);
+          setDeepAvailable(false);
         }
-      )
+      })
       .catch(() => {
         setBackendAvailable(false);
         setDeepAvailable(false);
@@ -230,6 +260,7 @@ export default function App() {
       setReport(nextReport);
       setRetryCount(nextReport.retryCount);
       setLiveTrace(nextReport.trace);
+      setInspectorTab('findings');
 
       const ts = new Date().toLocaleTimeString('tr-TR', { hour12: false });
       const title = code.trim().split('\n')[0]?.slice(0, 48) || 'İsimsiz kod';
@@ -248,7 +279,7 @@ export default function App() {
         try {
           localStorage.setItem(STORAGE_HISTORY_KEY, JSON.stringify(updated));
         } catch {
-          // yoksay
+          // ignore
         }
         return updated;
       });
@@ -263,6 +294,8 @@ export default function App() {
     const trimmed = code.trim();
     if (!trimmed || isAnalyzing) return;
 
+    setWorkspace('analyze');
+    setInspectorTab('findings');
     setIsAnalyzing(true);
     setActiveError(null);
     setHighlightedLine(null);
@@ -274,7 +307,7 @@ export default function App() {
 
     if (!backendAvailable) {
       setActiveError(
-        'Backend sunucusuna ulaşılamadı. Seviye 2 çoklu ajan hattı ve izole çalıştırma ortamı sunucu tarafında çalışır; sahte analiz üretilmedi.'
+        'Sunucuya ulaşılamadı. A1–A7 çoklu ajan hattı ve izole çalıştırma ortamı sunucu tarafında çalışır; sahte analiz üretilmedi.'
       );
       setIsAnalyzing(false);
       return;
@@ -294,12 +327,15 @@ export default function App() {
       });
 
       if (!resp.ok || !resp.body) {
-        const errPayload = (await resp.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(
-          errPayload?.error || `Sunucu isteği reddetti (HTTP ${resp.status}).`
-        );
+        const rawErr = await resp.text().catch(() => '');
+        let errMessage = `Sunucu isteği reddetti (HTTP ${resp.status}).`;
+        try {
+          const parsed = JSON.parse(rawErr) as { error?: string };
+          if (parsed?.error) errMessage = parsed.error;
+        } catch {
+          if (rawErr.trim()) errMessage = `${errMessage} (${rawErr.trim().slice(0, 100)})`;
+        }
+        throw new Error(errMessage);
       }
 
       const reader = resp.body.getReader();
@@ -325,7 +361,7 @@ export default function App() {
             const parsed = JSON.parse(jsonStr) as StreamEvent;
             handleStreamEvent(parsed);
           } catch {
-            // Geçersiz SSE çerçevesini atla
+            // Skip invalid SSE frame
           }
         }
       }
@@ -356,13 +392,15 @@ export default function App() {
 
   const handleInspectAgent = (agentId: AgentId) => {
     setFocusedTraceAgent(agentId);
-    setActiveTab('trace');
+    setWorkspace('analyze');
+    setInspectorTab('trace');
   };
 
   const handleApplyFixedCode = () => {
     if (!report?.fixedCode) return;
     setCode(report.fixedCode);
-    setActiveTab('analyze');
+    setWorkspace('analyze');
+    setInspectorTab('findings');
   };
 
   const applySyncedReport = (syncedReport: FullAnalysisReport, nextCode?: string, nextLang?: string) => {
@@ -392,43 +430,42 @@ export default function App() {
   };
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#F5F6F8] text-[#111827]">
-      {/* Üst Çubuk: Tek satır, 3 bölge */}
-      <header className="sticky top-0 z-20 border-b border-[#E2E5EA] bg-white/95 backdrop-blur-xs">
-        <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between gap-6 px-4 sm:px-6">
+    <div className="flex min-h-screen flex-col bg-[#F8FAFC] text-[#0F172A]">
+      {/* Tek Satır, 3 Bölge Üst Çubuk */}
+      <header className="sticky top-0 z-30 border-b border-[#E2E8F0] bg-white/95 backdrop-blur-xs">
+        <div className="mx-auto flex h-14 max-w-[1520px] items-center justify-between gap-4 px-4 sm:px-6">
           <a
             href="#top"
             onClick={(e) => {
               e.preventDefault();
-              setActiveTab('analyze');
+              setWorkspace('brain');
             }}
-            className="font-display text-lg font-bold tracking-tight text-[#111827] whitespace-nowrap shrink-0"
+            className="font-display text-base font-bold tracking-tight text-[#0F172A] whitespace-nowrap shrink-0"
           >
-            Kod Denetim Ajanı
+            Kod &amp; Zeka Stüdyosu
           </a>
 
           <nav
-            className="hidden md:flex items-center gap-5 text-sm font-medium"
-            aria-label="Ana gezinme"
+            className="hidden md:flex items-center gap-6 text-[13px] font-medium"
+            aria-label="Ana çalışma alanları"
           >
-            {NAV_ITEMS.map((item) => {
-              const active = activeTab === item.id;
+            {WORKSPACES.map((item) => {
+              const Icon = item.icon;
+              const active = workspace === item.id;
               return (
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => {
-                    if (item.id === 'trace') setFocusedTraceAgent(null);
-                    setActiveTab(item.id);
-                  }}
-                  className={`relative py-5 whitespace-nowrap shrink-0 transition-colors ${
-                    active ? 'text-[#1D4ED8]' : 'text-[#4B5563] hover:text-[#111827]'
+                  onClick={() => setWorkspace(item.id)}
+                  className={`relative inline-flex items-center gap-1.5 py-4 whitespace-nowrap shrink-0 transition-colors ${
+                    active ? 'text-[#2563EB]' : 'text-[#475569] hover:text-[#0F172A]'
                   }`}
                 >
-                  {item.label}
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <span>{item.label}</span>
                   {active && (
                     <span
-                      className="absolute inset-x-0 bottom-0 h-0.5 bg-[#1D4ED8]"
+                      className="absolute inset-x-0 bottom-0 h-0.5 bg-[#2563EB]"
                       aria-hidden="true"
                     />
                   )}
@@ -437,19 +474,18 @@ export default function App() {
             })}
           </nav>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             {authReady && (
               firebaseUser ? (
-                <div className="hidden sm:flex items-center gap-2 rounded-lg border border-[#E2E5EA] bg-[#F8FAFC] px-2.5 py-1.5 text-xs text-[#334155]">
-                  <span className="max-w-[140px] truncate font-medium">
+                <div className="hidden sm:flex items-center gap-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1 text-xs text-[#334155]">
+                  <span className="max-w-[120px] truncate font-medium">
                     {firebaseUser.displayName || firebaseUser.email}
                   </span>
                   <button
                     type="button"
                     disabled={authBusy}
                     onClick={() => void handleSignOut()}
-                    title="Çıkış Yap"
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-[#475569] hover:bg-white hover:text-[#111827] disabled:opacity-50"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#475569] hover:text-[#0F172A] disabled:opacity-50"
                   >
                     <LogOut className="h-3 w-3" />
                     <span>Çıkış</span>
@@ -460,10 +496,10 @@ export default function App() {
                   type="button"
                   disabled={authBusy}
                   onClick={() => void handleGoogleSignIn()}
-                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] disabled:opacity-50"
                 >
-                  <LogIn className="h-3.5 w-3.5 text-[#1D4ED8]" />
-                  <span>Giriş Yap</span>
+                  <LogIn className="h-3.5 w-3.5 text-[#2563EB]" />
+                  <span className="hidden sm:inline">Giriş Yap</span>
                 </button>
               )
             )}
@@ -472,52 +508,57 @@ export default function App() {
               type="button"
               disabled={isAnalyzing || !code.trim()}
               onClick={() => void handleRunAnalysis()}
-              className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg bg-[#1D4ED8] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1E40AF] disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#1D4ED8] disabled:opacity-50"
             >
               {isAnalyzing ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
                 <SearchCode className="h-3.5 w-3.5" />
               )}
-              <span>{isAnalyzing ? 'Çalışıyor...' : 'Analiz Et'}</span>
+              <span>{isAnalyzing ? 'Analiz…' : 'Analiz Et'}</span>
             </button>
           </div>
         </div>
 
+        {/* Mobil Tek Satır Çalışma Alanı Seçici (taşma yok) */}
         <nav
-          className="flex md:hidden items-center gap-1 overflow-x-auto border-t border-[#E2E5EA] px-4 py-1.5"
-          aria-label="Mobil gezinme"
+          className="grid grid-cols-4 border-t border-[#E2E8F0] bg-white md:hidden"
+          aria-label="Mobil çalışma alanları"
         >
-          {NAV_ITEMS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                if (item.id === 'trace') setFocusedTraceAgent(null);
-                setActiveTab(item.id);
-              }}
-              className={`whitespace-nowrap shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                activeTab === item.id
-                  ? 'bg-[#EFF6FF] text-[#1D4ED8]'
-                  : 'text-[#4B5563] hover:text-[#111827]'
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
+          {WORKSPACES.map((item) => {
+            const active = workspace === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setWorkspace(item.id)}
+                className={`border-b-2 py-2.5 text-center text-[12px] font-semibold transition-colors ${
+                  active
+                    ? 'border-[#2563EB] text-[#2563EB]'
+                    : 'border-transparent text-[#475569]'
+                }`}
+              >
+                {item.shortLabel}
+              </button>
+            );
+          })}
         </nav>
       </header>
 
-      <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6">
+      <main className="mx-auto w-full max-w-[1520px] flex-1 px-4 py-5 sm:px-6">
         {!backendAvailable && (
-          <div className="mb-5 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-xs text-[#991B1B]">
-            <strong>Sunucu Bağlantısı Yok:</strong> `/api/health` yanıt vermediği için
-            Seviye 2 sunucu tabanlı AST analizi, Gemini derin ajanları ve izole çalıştırma
-            ortamı devre dışıdır. Uygulama sahte bağlantı veya sahte analiz sonucu üretmez.
+          <div className="mb-4 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-xs text-[#991B1B]">
+            <strong>Sunucu Bağlantısı Yok:</strong> <code className="font-mono">/api/health</code> yanıt
+            vermediği için sunucu tabanlı SQLite sinirsel eğitim ve A1–A7 analiz hatları devre dışıdır.
+            Sistem sahte sonuç üretmez.
           </div>
         )}
 
-        {activeTab === 'analyze' && (
+        {/* 1. ÖĞRENME & GPT — Birleşik Yeni Nesil Merkez */}
+        {workspace === 'brain' && <SelfBrainPanel />}
+
+        {/* 2. KOD DENETİMİ — Tüm A1–A7, Fark, Test, İz ve Mimari Tek Ekranda */}
+        {workspace === 'analyze' && (
           <div className="flex flex-col gap-5">
             <AgentPipelineBar
               agents={agents}
@@ -527,8 +568,8 @@ export default function App() {
               onInspectAgent={handleInspectAgent}
             />
 
-            <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1.06fr)_minmax(0,0.94fr)] items-start">
-              <div className="flex flex-col gap-2.5 min-w-0">
+            <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1.02fr)_minmax(0,0.98fr)] items-start">
+              <div className="flex min-w-0 flex-col gap-2.5">
                 <CodeEditorPanel
                   code={code}
                   onChangeCode={setCode}
@@ -548,57 +589,116 @@ export default function App() {
 
                 <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-[#64748B]">
                   {engineMode === 'hybrid' && deepAvailable ? (
-                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <label className="inline-flex cursor-pointer items-center gap-2">
                       <input
                         type="checkbox"
                         checked={storeDataOptIn}
                         onChange={(e) => setStoreDataOptIn(e.target.checked)}
-                        className="h-3.5 w-3.5 accent-[#1D4ED8]"
+                        className="h-3.5 w-3.5 accent-[#2563EB]"
                       />
-                      <span>Model tarafında geçici saklamaya izin ver (varsayılan: kapalı)</span>
+                      <span>Geçici bulut önbelleğine izin ver</span>
                     </label>
                   ) : (
-                    <span>
-                      Tüm A1–A7 ajanları ve izole testler harici API anahtarı olmadan yerelde çalışır.
-                    </span>
+                    <span>A1–A7 denetim hattı harici API anahtarı olmadan yerelde çalışır.</span>
                   )}
-                  <span className="font-mono">
+                  <span className="font-mono text-[11px]">
                     {engineMode === 'local'
-                      ? 'Motor: Yerel (API gerekmez)'
+                      ? 'Yerel Motor · API Yok'
                       : deepAvailable
-                      ? `Motor: Hibrit · ${healthModel || 'Gemini'}`
-                      : 'Motor: Yerel yedek'}
+                      ? `Hibrit · ${healthModel || 'Derin'}`
+                      : 'Yerel Yedek'}
                   </span>
                 </div>
               </div>
 
-              <FindingsPanel
-                report={report}
-                activeError={activeError}
-                onJumpToLine={(line) => {
-                  setHighlightedLine(line);
-                  setActiveTab('analyze');
-                }}
-                onOpenDiff={() => setActiveTab('diff')}
-                onOpenTests={() => setActiveTab('tests')}
-                onApplyFixedCode={handleApplyFixedCode}
-                codeForAsk={code}
-                backendAvailable={backendAvailable}
-                engineMode={engineMode}
-              />
+              {/* Birleşik Sağ Denetim Müfettişi (Bulgular · Satır Farkı · Testler · İz · Mimari) */}
+              <div className="min-w-0 space-y-3">
+                <div
+                  className="no-scrollbar flex items-center gap-1 overflow-x-auto border-b border-[#E2E8F0] px-1"
+                  role="tablist"
+                  aria-label="Denetim sekmeleri"
+                >
+                  {INSPECTOR_TABS.map((t) => {
+                    const active = inspectorTab === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => {
+                          if (t.id === 'trace') setFocusedTraceAgent(null);
+                          setInspectorTab(t.id);
+                        }}
+                        className={`whitespace-nowrap shrink-0 border-b-2 px-3 py-2 text-xs font-semibold transition-colors ${
+                          active
+                            ? 'border-[#2563EB] text-[#2563EB]'
+                            : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+                        }`}
+                      >
+                        {t.label}
+                        {t.id === 'findings' && report ? ` (${report.findings.length})` : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {inspectorTab === 'findings' && (
+                  <FindingsPanel
+                    report={report}
+                    activeError={activeError}
+                    onJumpToLine={(line) => {
+                      setHighlightedLine(line);
+                      setInspectorTab('findings');
+                    }}
+                    onOpenDiff={() => setInspectorTab('diff')}
+                    onOpenTests={() => setInspectorTab('tests')}
+                    onApplyFixedCode={handleApplyFixedCode}
+                    codeForAsk={code}
+                    backendAvailable={backendAvailable}
+                    engineMode={engineMode}
+                  />
+                )}
+
+                {inspectorTab === 'diff' && (
+                  <DiffViewer
+                    originalCode={code}
+                    fixedCode={report?.fixedCode ?? ''}
+                    patchChanges={report?.patchChanges ?? []}
+                    onApplyFixedCode={handleApplyFixedCode}
+                  />
+                )}
+
+                {inspectorTab === 'tests' && (
+                  <TestResultsPanel
+                    a4Tests={report?.a4Tests ?? null}
+                    execution={report?.execution ?? null}
+                  />
+                )}
+
+                {inspectorTab === 'trace' && (
+                  <TracePanel
+                    trace={liveTrace}
+                    retryEvents={retryEvents}
+                    focusedAgentId={focusedTraceAgent}
+                  />
+                )}
+
+                {inspectorTab === 'architecture' && <ArchitectureExplorer />}
+              </div>
             </div>
 
             {history.length > 0 && (
-              <section className="rounded-xl border border-[#E2E5EA] bg-white">
-                <div className="border-b border-[#E2E5EA] px-5 py-3 text-xs font-semibold text-[#374151]">
-                  Son İncelemeler (Yerel Tarayıcı Geçmişi)
+              <section className="rounded-xl border border-[#E2E8F0] bg-white">
+                <div className="border-b border-[#E2E8F0] px-5 py-3 text-xs font-semibold text-[#334155]">
+                  Son İncelemeler
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <tbody className="divide-y divide-[#F1F5F9]">
                       {history.map((item) => (
                         <tr key={item.id} className="hover:bg-[#F8FAFC]">
-                          <td className="px-5 py-2.5 font-mono text-[#111827] max-w-[340px] truncate">
+                          <td className="max-w-[340px] truncate px-5 py-2.5 font-mono text-[#0F172A]">
                             {item.title}
                           </td>
                           <td className="px-3 py-2.5 text-[#64748B]">{item.language}</td>
@@ -612,7 +712,7 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => setCode(item.code)}
-                              className="font-medium text-[#1D4ED8] hover:underline whitespace-nowrap shrink-0"
+                              className="whitespace-nowrap shrink-0 font-medium text-[#2563EB] hover:underline"
                             >
                               Yükle
                             </button>
@@ -627,7 +727,8 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'builder' && (
+        {/* 3. ÜRETİM STÜDYOSU */}
+        {workspace === 'builder' && (
           <VoiceBuilderPanel
             backendAvailable={backendAvailable}
             deepAvailable={backendAvailable && deepAvailable}
@@ -636,11 +737,12 @@ export default function App() {
             onSyncReport={(builtReport, builtCode, builtLang) => {
               applySyncedReport(builtReport, builtCode, builtLang);
             }}
-            onOpenPipelineTab={(tab) => setActiveTab(tab)}
+            onOpenPipelineTab={(tab) => navigateLegacyTab(tab)}
             onSendToAuditor={(builtCode, builtLang) => {
               setCode(builtCode);
               setLanguage(builtLang === 'HTML' ? 'HTML' : builtLang);
-              setActiveTab('analyze');
+              setWorkspace('analyze');
+              setInspectorTab('findings');
             }}
             onSendToTerminal={(builtCode, builtLang, filename) => {
               const safeName = (filename || 'uretilen.txt').replace(/^\/+/, '');
@@ -649,36 +751,13 @@ export default function App() {
                 content: builtCode,
                 previewHtml: builtLang === 'HTML' ? builtCode : undefined,
               });
-              setActiveTab('terminal');
+              setWorkspace('terminal');
             }}
           />
         )}
 
-        {activeTab === 'tests' && (
-          <TestResultsPanel
-            a4Tests={report?.a4Tests ?? null}
-            execution={report?.execution ?? null}
-          />
-        )}
-
-        {activeTab === 'diff' && (
-          <DiffViewer
-            originalCode={code}
-            fixedCode={report?.fixedCode ?? ''}
-            patchChanges={report?.patchChanges ?? []}
-            onApplyFixedCode={handleApplyFixedCode}
-          />
-        )}
-
-        {activeTab === 'trace' && (
-          <TracePanel
-            trace={liveTrace}
-            retryEvents={retryEvents}
-            focusedAgentId={focusedTraceAgent}
-          />
-        )}
-
-        {activeTab === 'terminal' && (
+        {/* 4. TERMİNAL & DOSYALAR */}
+        {workspace === 'terminal' && (
           <TerminalPanel
             lines={terminalLines}
             originalCode={code}
@@ -705,7 +784,8 @@ export default function App() {
               setActiveError(null);
               setHighlightedLine(null);
               setAgents(createInitialAgents());
-              setActiveTab('analyze');
+              setWorkspace('analyze');
+              setInspectorTab('findings');
             }}
             onSyncReport={(syncedReport) => {
               applySyncedReport(syncedReport);
@@ -714,21 +794,7 @@ export default function App() {
             onConsumedPendingFile={() => setPendingTerminalFile(null)}
           />
         )}
-
-        {activeTab === 'brain' && <SelfBrainPanel />}
-
-        {activeTab === 'architecture' && <ArchitectureExplorer />}
       </main>
-
-      <footer className="border-t border-[#E2E5EA] bg-white">
-        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-4 py-4 text-xs text-[#64748B] sm:px-6">
-          <span>
-            Kod Denetim Ajanı · Seviye 2 (A1–A7) · Gerçek AST, izole sunucu çalıştırma ve
-            bağımsız denetim hattı.
-          </span>
-          <span>Veri saklama varsayılan olarak kapalıdır</span>
-        </div>
-      </footer>
     </div>
   );
 }
