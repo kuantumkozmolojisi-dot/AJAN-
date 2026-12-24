@@ -519,9 +519,13 @@ export function TerminalPanel({
       exitCode: null,
     });
     try {
+      const authHeaders = await getAuthorizedHeaders();
+      if (!authHeaders) {
+        throw new Error('Kod çalıştırmak için doğrulanmış e-posta hesabıyla giriş yapın.');
+      }
       const resp = await fetch('/api/execute', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders,
         body: JSON.stringify({ code: codeContent, language: lang, timeoutMs: 3000 }),
       });
       const data = (await resp.json()) as ExecuteApiResponse;
@@ -1089,9 +1093,13 @@ export function TerminalPanel({
     ]);
 
     try {
+      const authHeaders = await getAuthorizedHeaders();
+      if (!authHeaders) {
+        throw new Error('Terminal kodunu çalıştırmak için doğrulanmış e-posta hesabıyla giriş yapın.');
+      }
       const resp = await fetch('/api/execute', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders,
         body: JSON.stringify({ code: codeToRun, language: targetLang, timeoutMs: 2000 }),
       });
       const data = (await resp.json()) as ExecuteApiResponse;
