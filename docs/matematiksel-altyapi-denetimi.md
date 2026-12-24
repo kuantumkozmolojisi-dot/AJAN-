@@ -110,7 +110,7 @@ Sıfır gradyanlı, seçilmemiş uzmanlarda ortogonalizasyon matematiksel olarak
 - 1 adımda tepe oranını korur.
 - 2 adımda ikinci adımı minimum orana indirir.
 - 3+ adımda warmup, stable ve cosine decay bölümlerini ayırır.
-- Son indeks (T-1)'de tam olarak (	ext{peakLR}\times	ext{minLrFactor}) döndürür.
+- Son indeks `T-1`'de tam olarak `peakLR × minLrFactor` döndürür.
 
 Örneğin tepe LR (0,01), minimum faktör (0,05) ise 4 adımlı çizelgenin son değeri **0,0005**; 12 adımlı çizelgenin son değeri de **0,0005** olur.
 
