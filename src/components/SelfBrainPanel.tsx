@@ -4,7 +4,9 @@ import {
   Cpu,
   Database,
   Download,
+  Globe,
   Layers,
+  MessageSquare,
   RefreshCw,
   RotateCcw,
   Search,
@@ -18,9 +20,11 @@ import type {
 } from '../../shared/contracts';
 import { TransformerLab } from './TransformerLab';
 import { FrontierLab } from './FrontierLab';
+import { NextGenChatPanel } from './NextGenChatPanel';
+import { LearningCenterPanel } from './LearningCenterPanel';
 import { fetchJsonSafe } from '../lib/safeFetch';
 
-type WorkspaceTab = 'learn' | 'frontier' | 'gpt' | 'memory';
+type WorkspaceTab = 'center' | 'chat' | 'learn' | 'frontier' | 'gpt' | 'memory';
 type TeachMode = 'text' | 'qa';
 type LangOption = 'HTML' | 'JavaScript' | 'TypeScript' | 'Python' | 'SQL';
 
@@ -135,7 +139,7 @@ const QUICK_PROBES = [
 ];
 
 export function SelfBrainPanel() {
-  const [tab, setTab] = useState<WorkspaceTab>('learn');
+  const [tab, setTab] = useState<WorkspaceTab>('center');
   const [teachMode, setTeachMode] = useState<TeachMode>('text');
 
   // State
@@ -456,7 +460,31 @@ export function SelfBrainPanel() {
           </p>
         </div>
 
-        <nav className="flex items-center gap-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-1">
+        <nav className="flex flex-wrap items-center gap-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-1">
+          <button
+            type="button"
+            onClick={() => setTab('center')}
+            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors ${
+              tab === 'center'
+                ? 'bg-white text-[#0F172A] shadow-sm'
+                : 'text-[#64748B] hover:text-[#0F172A]'
+            }`}
+          >
+            <Globe className="h-3.5 w-3.5" />
+            Learning Center
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('chat')}
+            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors ${
+              tab === 'chat'
+                ? 'bg-white text-[#0F172A] shadow-sm'
+                : 'text-[#64748B] hover:text-[#0F172A]'
+            }`}
+          >
+            <MessageSquare className="h-3.5 w-3.5" />
+            Sohbet &amp; Öğren
+          </button>
           <button
             type="button"
             onClick={() => setTab('learn')}
@@ -467,7 +495,7 @@ export function SelfBrainPanel() {
             }`}
           >
             <Sparkles className="h-3.5 w-3.5" />
-            Öğren &amp; Sor
+            Bilgi Ağı
           </button>
           <button
             type="button"
@@ -514,7 +542,17 @@ export function SelfBrainPanel() {
         </div>
       )}
 
-      {/* TAB 1: ÖĞREN & SOR */}
+      {/* TAB -1: AUTONOMOUS REAL LEARNING CENTER */}
+      {tab === 'center' && (
+        <LearningCenterPanel onKnowledgeChanged={() => void refreshLists()} />
+      )}
+
+      {/* TAB 0: YENİ NESİL SOHBET & SÜREKLİ ÖĞRENME */}
+      {tab === 'chat' && (
+        <NextGenChatPanel onKnowledgeChanged={() => void refreshLists()} />
+      )}
+
+      {/* TAB 1: BİLGİ AĞI */}
       {tab === 'learn' && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">

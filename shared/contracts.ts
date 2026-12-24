@@ -825,6 +825,58 @@ export const FrontierHallucinationSchema = z.object({
   text: z.string().min(1).max(1200).optional(),
 });
 
+export const NextGenChatSchema = z.object({
+  message: z.string().min(1, 'Mesaj boş olamaz.').max(2000),
+  sessionId: z.string().min(1).max(64).optional().default('default'),
+});
+
+export const NextGenFeedbackSchema = z.object({
+  turnId: z.string().min(1).max(120),
+  verdict: z.enum(['positive', 'negative']),
+  correction: z.string().max(800).optional(),
+  sessionId: z.string().min(1).max(64).optional().default('default'),
+});
+
+// --- Autonomous Real Learning Center (/api/learning-center/*) ---
+export const LearningCenterConfigPatchSchema = z.object({
+  schedulerEnabled: z.boolean().optional(),
+  targetPerHour: z.number().int().min(5).max(120).optional(),
+  language: z.enum(['en', 'tr', 'both']).optional(),
+  allowLiveWeb: z.boolean().optional(),
+  autoExpandTopics: z.boolean().optional(),
+});
+
+export const LearningCenterCycleSchema = z.object({
+  count: z.number().int().min(1).max(20).optional().default(5),
+  respectQuota: z.boolean().optional().default(false),
+  allowLiveWeb: z.boolean().optional(),
+});
+
+export const LearningCenterTopicSchema = z.object({
+  topic: z.string().min(2, 'Topic must be at least 2 characters.').max(100),
+  domain: z.string().max(48).optional().default('User Topic'),
+  priority: z.number().min(1).max(20).optional().default(12),
+});
+
+export const LearningCenterUrlSchema = z.object({
+  url: z.string().url('Enter a valid HTTPS URL.').max(500),
+  domain: z.string().max(48).optional(),
+});
+
+export const LearningCenterBridgeSchema = z.object({
+  from: z.string().min(1).max(80),
+  to: z.string().min(1).max(80),
+});
+
+export const LearningCenterReasonSchema = z.object({
+  query: z.string().min(2, 'Enter a premise or question.').max(600),
+});
+
+export const LearningCenterCommunicateSchema = z.object({
+  prompt: z.string().min(2, 'Enter a topic or question.').max(600),
+  register: z.enum(['concise', 'explanatory', 'socratic', 'analytical']).optional().default('explanatory'),
+});
+
 export type BuildStreamEvent =
   | {
       type: 'build_started';

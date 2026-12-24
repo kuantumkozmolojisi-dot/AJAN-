@@ -28,6 +28,15 @@ import {
   FrontierSelfConsistencySchema,
   FrontierStepsSchema,
   FrontierTreeSearchSchema,
+  LearningCenterBridgeSchema,
+  LearningCenterCommunicateSchema,
+  LearningCenterConfigPatchSchema,
+  LearningCenterCycleSchema,
+  LearningCenterReasonSchema,
+  LearningCenterTopicSchema,
+  LearningCenterUrlSchema,
+  NextGenChatSchema,
+  NextGenFeedbackSchema,
   TransformerArchitectureSchema,
   TransformerBenchmarkSchema,
   TransformerClusterPlanSchema,
@@ -126,6 +135,26 @@ import {
   runTreeSearchMcts,
 } from './server/frontierEngine.ts';
 import {
+  getNextGenState,
+  processNextGenTurn,
+  recordNextGenFeedback,
+  resetNextGenSession,
+  runRealWorldCurriculumBenchmark,
+} from './server/nextGenBrain.ts';
+import {
+  deleteQueuedTopic,
+  enqueueLearningTopic,
+  exploreWordConnections,
+  findWordBridge,
+  getLearningCenterStatus,
+  ingestFromCustomUrl,
+  reasonLogically,
+  runAutonomousLearningCycle,
+  runLogicStrengtheningPass,
+  synthesizeCommunication,
+  updateLearningCenterConfig,
+} from './server/autonomousLearningCenter.ts';
+import {
   GeminiServiceError,
   callGeminiText,
   getGeminiModelName,
@@ -166,6 +195,7 @@ const PORT = Number(process.env.PORT) || 3000;
 // Dakika başına IP bazlı adil kullanım sınırı (kullanıcı kodu loglanmaz).
 const analyzeLimiter = new SlidingWindowRateLimiter(12, 60_000);
 const buildLimiter = new SlidingWindowRateLimiter(20, 60_000);
+const learningLimiter = new SlidingWindowRateLimiter(120, 60_000);
 const executeLimiter = new SlidingWindowRateLimiter(30, 60_000);
 const askLimiter = new SlidingWindowRateLimiter(20, 60_000);
 const terminalLimiter = new SlidingWindowRateLimiter(60, 60_000);
@@ -498,7 +528,7 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
   ) => {
     app.post(
       routePath,
-      (req, res, next) => enforceRateLimit(buildLimiter, req, res, next),
+      (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
       (req: Request, res: Response) => {
         let payload: unknown = req.body ?? {};
         if (schema) {
@@ -533,6 +563,278 @@ export function createApp(options?: { tokenVerifier?: TokenVerifier }) {
   mountFrontier('/api/frontier/hallucination', FrontierHallucinationSchema, runHallucinationDetector);
   mountFrontier('/api/frontier/multimodal', FrontierStepsSchema, runMultimodalLearning);
   mountFrontier('/api/frontier/red-team', null, () => runAutomatedRedTeaming());
+
+  // --- Yeni Nesil Birleşik Sohbet & Sürekli Öğrenme (/api/nextgen/*) ---
+  app.get(
+    '/api/nextgen/state',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.slice(0, 64) : 'default';
+      try {
+        res.json(getNextGenState(sessionId));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Durum yüklenemedi.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/nextgen/chat',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = NextGenChatSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz sohbet isteği.' });
+        return;
+      }
+      try {
+        res.json(processNextGenTurn(parsed.data));
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Mesaj işlenemedi.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/nextgen/feedback',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = NextGenFeedbackSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Geçersiz geri bildirim.' });
+        return;
+      }
+      try {
+        res.json(recordNextGenFeedback(parsed.data));
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Geri bildirim kaydedilemedi.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/nextgen/benchmark',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (_req: Request, res: Response) => {
+      try {
+        const run = runRealWorldCurriculumBenchmark();
+        res.json({ run, state: getNextGenState('default') });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Doğrulama testi başarısız.' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/nextgen/session',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.slice(0, 64) : 'default';
+      res.json(resetNextGenSession(sessionId));
+    }
+  );
+
+  // --- Autonomous Real Learning Center (/api/learning-center/*) ---
+  app.get(
+    '/api/learning-center/status',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (_req: Request, res: Response) => {
+      try {
+        res.json(getLearningCenterStatus());
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load learning center status.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/learning-center/config',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = LearningCenterConfigPatchSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid config update.' });
+        return;
+      }
+      try {
+        res.json(updateLearningCenterConfig(parsed.data));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to update config.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/learning-center/run-cycle',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    async (req: Request, res: Response) => {
+      const parsed = LearningCenterCycleSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid learning cycle request.' });
+        return;
+      }
+      try {
+        const cycle = await runAutonomousLearningCycle({
+          count: parsed.data.count,
+          trigger: 'manual',
+          respectQuota: parsed.data.respectQuota,
+          allowLiveWebOverride: parsed.data.allowLiveWeb,
+        });
+        res.json({ cycle, status: getLearningCenterStatus() });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Learning cycle failed.' });
+      }
+    }
+  );
+
+  // Vercel Cron / external scheduler endpoint (optional CRON_SECRET bearer check)
+  app.get(
+    '/api/learning-center/cron',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    async (req: Request, res: Response) => {
+      const expected = process.env.CRON_SECRET?.trim();
+      if (expected) {
+        const auth = req.headers.authorization || '';
+        if (auth !== `Bearer ${expected}`) {
+          res.status(401).json({ error: 'Unauthorized cron trigger.' });
+          return;
+        }
+      }
+      try {
+        const cycle = await runAutonomousLearningCycle({
+          count: 5,
+          trigger: 'cron',
+          respectQuota: true,
+        });
+        res.json({ ok: true, cycle });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Cron learning tick failed.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/learning-center/topics',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = LearningCenterTopicSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid topic.' });
+        return;
+      }
+      try {
+        const topic = enqueueLearningTopic(parsed.data.topic, parsed.data.domain, parsed.data.priority);
+        res.json({ topic, status: getLearningCenterStatus() });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Could not add topic.' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/learning-center/topics/:id',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const id = String(req.params.id || '').trim();
+      if (!id || id.length > 80) {
+        res.status(400).json({ error: 'Invalid topic ID.' });
+        return;
+      }
+      const deleted = deleteQueuedTopic(id);
+      res.json({ deleted, status: getLearningCenterStatus() });
+    }
+  );
+
+  app.post(
+    '/api/learning-center/ingest-url',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    async (req: Request, res: Response) => {
+      const parsed = LearningCenterUrlSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid URL.' });
+        return;
+      }
+      try {
+        const result = await ingestFromCustomUrl(parsed.data);
+        if (result.error) {
+          res.status(400).json({ error: result.error });
+          return;
+        }
+        res.json({ item: result.item, status: getLearningCenterStatus() });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'URL ingestion failed.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/learning-center/word-connections',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const word = typeof req.query.word === 'string' ? req.query.word.slice(0, 80) : '';
+      res.json(exploreWordConnections(word));
+    }
+  );
+
+  app.post(
+    '/api/learning-center/word-bridge',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = LearningCenterBridgeSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Provide two words.' });
+        return;
+      }
+      res.json(findWordBridge(parsed.data.from, parsed.data.to));
+    }
+  );
+
+  app.post(
+    '/api/learning-center/logic/strengthen',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (_req: Request, res: Response) => {
+      try {
+        const result = runLogicStrengtheningPass();
+        res.json({ result, status: getLearningCenterStatus() });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Logic strengthening failed.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/learning-center/logic/reason',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = LearningCenterReasonSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid reasoning query.' });
+        return;
+      }
+      try {
+        res.json(reasonLogically(parsed.data.query));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Reasoning failed.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/learning-center/communicate',
+    (req, res, next) => enforceRateLimit(learningLimiter, req, res, next),
+    (req: Request, res: Response) => {
+      const parsed = LearningCenterCommunicateSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid communication request.' });
+        return;
+      }
+      try {
+        res.json(synthesizeCommunication(parsed.data));
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Communication synthesis failed.' });
+      }
+    }
+  );
 
   // --- Sıfırdan Decoder-Only GPT Transformer Motoru (/api/transformer/*) ---
   app.get(

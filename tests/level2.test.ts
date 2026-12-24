@@ -5,6 +5,8 @@ import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../server.ts';
+import { resetNextGenDbForTests } from '../server/nextGenBrain.ts';
+import { resetAutonomousCenterForTests } from '../server/autonomousLearningCenter.ts';
 import type { TokenVerifier } from '../server/auth.ts';
 import { runA1StaticDiscovery } from '../server/astAnalyzer.ts';
 import { buildCodeLocally } from '../server/localBuilder.ts';
@@ -2931,6 +2933,225 @@ test('57. İleri öğrenme motorları (LoRA/QLoRA, Distillation, Veri Hattı, In
     await new Promise<void>((resolve) => server.close(() => resolve()));
     if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
     else delete process.env.VERCEL;
+    resetBrainDbForTests(prevBrPath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('58. Yeni nesil birleşik öğrenme döngüsü (çok turlu sohbet, zamir çözümleme, analoji, canlı düzeltme + DPO/LoRA güncellemesi, geri bildirim ve çok alanlı held-out kıyaslama) VERCEL=1 altında doğrulanır', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nextgen-brain-'));
+  const brDbPath = path.join(tmpDir, 'brain_nextgen.db');
+  const prevBrPath = process.env.BRAIN_DB_PATH;
+  const prevVercel = process.env.VERCEL;
+  resetBrainDbForTests(brDbPath);
+  resetNextGenDbForTests(brDbPath);
+  process.env.VERCEL = '1';
+
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const chat = async (message: string) => {
+      const r = await fetch(`${baseUrl}/api/nextgen/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message, sessionId: 't58' }),
+      });
+      assert.equal(r.status, 200);
+      return (await r.json()) as { assistantTurn: Record<string, any>; state: Record<string, any> };
+    };
+
+    // 1. Doğal öğretme
+    const t1 = await chat('Elma kırmızı ve tatlı bir meyvedir. Meyveler vitamin içerir. Vitamin bağışıklığı güçlendirir.');
+    assert.equal(t1.assistantTurn.kind, 'teach');
+    assert.ok(t1.assistantTurn.factsLearnedCount >= 4);
+
+    // 2. Zamirle takip sorusu ("peki o ...") -> çok adımlı çıkarım
+    const t2 = await chat('Peki o bağışıklığı güçlendirir mi?');
+    assert.equal(t2.assistantTurn.kind, 'answer');
+    assert.equal(t2.assistantTurn.reasoningMode, 'inferred');
+    assert.ok(t2.assistantTurn.content.toLocaleLowerCase('tr-TR').includes('evet'));
+    assert.ok(t2.assistantTurn.groundedness >= 0.8);
+
+    // 3. Analoji ile öğrenme ("Armut da elma gibi meyvedir.")
+    const t3 = await chat('Armut da elma gibi meyvedir.');
+    assert.equal(t3.assistantTurn.kind, 'analogy');
+    const armutAsk = await chat('Armut ne içerir?');
+    assert.ok(armutAsk.assistantTurn.content.toLocaleLowerCase('tr-TR').includes('vitamin'));
+
+    // 4. Canlı düzeltme -> eski bağ silinir, DPO/LoRA güncellenir
+    const t4 = await chat('Hayır, elma kırmızı değil yeşildir.');
+    assert.equal(t4.assistantTurn.kind, 'correction');
+    assert.ok(t4.assistantTurn.loraDeltaNorm > 0, 'LoRA adaptör ağırlıkları değişmeli');
+    assert.ok(t4.state.preferencePairsCount >= 1);
+
+    const colorCheck = await chat('Elma ne renk?');
+    assert.ok(
+      colorCheck.assistantTurn.content.toLocaleLowerCase('tr-TR').includes('yeşil'),
+      `Düzeltme sonrası elma yeşil olmalı: ${colorCheck.assistantTurn.content}`
+    );
+
+    // 5. Açık kullanıcı geri bildirimi -> DPO kaybı düşer & LoRA güncellenir
+    const fbRes = await fetch(`${baseUrl}/api/nextgen/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ turnId: colorCheck.assistantTurn.id, verdict: 'positive', sessionId: 't58' }),
+    });
+    assert.equal(fbRes.status, 200);
+    const fbJson = (await fbRes.json()) as { loraDeltaNorm: number; dpoLossBefore: number; dpoLossAfter: number };
+    assert.ok(fbJson.loraDeltaNorm > 0);
+    assert.ok(fbJson.dpoLossAfter < fbJson.dpoLossBefore);
+
+    // 6. Gerçek dünya held-out benchmark (temiz veritabanı ile eğitim öncesi -> sonrası)
+    resetBrainDbForTests(path.join(tmpDir, 'brain_bench.db'));
+    resetNextGenDbForTests(path.join(tmpDir, 'brain_bench.db'));
+    const benchRes = await fetch(`${baseUrl}/api/nextgen/benchmark`, { method: 'POST' });
+    assert.equal(benchRes.status, 200);
+    const benchJson = (await benchRes.json()) as {
+      run: {
+        accuracyBefore: number;
+        accuracyAfter: number;
+        groundednessBefore: number;
+        groundednessAfter: number;
+        hallucinationRiskBefore: number;
+        hallucinationRiskAfter: number;
+      };
+    };
+    assert.ok(
+      benchJson.run.accuracyAfter > benchJson.run.accuracyBefore,
+      `Held-out doğruluk artmalı: ${benchJson.run.accuracyBefore} -> ${benchJson.run.accuracyAfter}`
+    );
+    assert.ok(benchJson.run.accuracyAfter >= 0.8, `Hedef doğruluk >=%80 olmalı (gerçek: ${benchJson.run.accuracyAfter})`);
+    assert.ok(benchJson.run.hallucinationRiskAfter <= benchJson.run.hallucinationRiskBefore);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
+    else delete process.env.VERCEL;
+    resetNextGenDbForTests(prevBrPath);
+    resetBrainDbForTests(prevBrPath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('59. Autonomous Real Learning Center: 50/hr automation, self-discovery, PPMI word graph, deductive logic, 4-register communication, SSRF guard & VERCEL=1', async () => {
+  const prevBrPath = process.env.BRAIN_DB_PATH;
+  const prevVercel = process.env.VERCEL;
+  const prevCron = process.env.CRON_SECRET;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alc-t59-'));
+  const dbPath = path.join(tmpDir, 'brain_t59.db');
+  process.env.BRAIN_DB_PATH = dbPath;
+  process.env.VERCEL = '1';
+  process.env.CRON_SECRET = 'test-cron-token-59';
+  resetBrainDbForTests(dbPath);
+  resetAutonomousCenterForTests(dbPath);
+
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // 1. Default status checks: 50/hr target & Vercel serverless awareness
+    const stRes = await fetch(`${baseUrl}/api/learning-center/status`);
+    assert.equal(stRes.status, 200);
+    const st0 = (await stRes.json()) as Record<string, any>;
+    assert.equal(st0.config.targetPerHour, 50);
+    assert.equal(st0.isVercelRuntime, true);
+    assert.equal(st0.intervalSeconds, 72);
+    assert.ok(st0.pendingTopicsCount >= 10);
+
+    // 2. Run automated cycle (offline mode deterministic test)
+    const cycRes = await fetch(`${baseUrl}/api/learning-center/run-cycle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ count: 6, respectQuota: true, allowLiveWeb: false }),
+    });
+    assert.equal(cycRes.status, 200);
+    const cycJson = (await cycRes.json()) as { cycle: Record<string, any>; status: Record<string, any> };
+    assert.equal(cycJson.cycle.processed, 6);
+    assert.ok(cycJson.cycle.wordConnectionsAdded >= 50, 'PPMI word links must be indexed');
+    assert.ok(cycJson.cycle.logicRulesAdded >= 4, 'Logic rules must be extracted');
+    assert.ok(cycJson.cycle.newTopicsDiscovered >= 1, 'Self-discovery must enqueue new topics');
+    assert.equal(cycJson.status.itemsLearnedLastHour, 6);
+    assert.equal(cycJson.status.hourlyQuotaRemaining, 44);
+
+    // 3. Cron endpoint auth guard + quota-aware run
+    const cronUnauth = await fetch(`${baseUrl}/api/learning-center/cron`);
+    assert.equal(cronUnauth.status, 401);
+    const cronOk = await fetch(`${baseUrl}/api/learning-center/cron`, {
+      headers: { Authorization: 'Bearer test-cron-token-59' },
+    });
+    assert.equal(cronOk.status, 200);
+
+    // 4. Word connections & semantic bridge
+    const wRes = await fetch(`${baseUrl}/api/learning-center/word-connections?word=evidence`);
+    assert.equal(wRes.status, 200);
+    const wJson = (await wRes.json()) as { found: boolean; neighbors: Array<unknown>; graphNodes: Array<unknown> };
+    assert.equal(wJson.found, true);
+    assert.ok(wJson.neighbors.length >= 3);
+    assert.ok(wJson.graphNodes.length >= 4);
+
+    const brRes = await fetch(`${baseUrl}/api/learning-center/word-bridge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: 'logic', to: 'evidence' }),
+    });
+    assert.equal(brRes.status, 200);
+    const brJson = (await brRes.json()) as { connected: boolean; path: Array<{ word: string }> };
+    assert.equal(brJson.connected, true);
+    assert.ok(brJson.path.length >= 2);
+
+    // 5. Logic strengthening & deductive reasoning
+    const strRes = await fetch(`${baseUrl}/api/learning-center/logic/strengthen`, { method: 'POST' });
+    assert.equal(strRes.status, 200);
+    const rsRes = await fetch(`${baseUrl}/api/learning-center/logic/reason`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: 'What does critical thinking reduce?' }),
+    });
+    assert.equal(rsRes.status, 200);
+    const rsJson = (await rsRes.json()) as { resolved: boolean; proofSteps: Array<unknown>; groundedness: number };
+    assert.equal(rsJson.resolved, true);
+    assert.ok(rsJson.proofSteps.length >= 1);
+    assert.ok(rsJson.groundedness >= 0.5);
+
+    // 6. Communication synthesizer across registers
+    for (const register of ['concise', 'explanatory', 'socratic', 'analytical'] as const) {
+      const cRes = await fetch(`${baseUrl}/api/learning-center/communicate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: 'Explain Bayesian inference and evidence', register }),
+      });
+      assert.equal(cRes.status, 200);
+      const cJson = (await cRes.json()) as { response: string; scores: { overall: number; clarity: number }; followUpQuestions: string[] };
+      assert.ok(cJson.response.length >= 40);
+      assert.ok(cJson.scores.overall >= 0.55);
+      if (register === 'socratic') {
+        assert.ok(cJson.followUpQuestions.length >= 1);
+      }
+    }
+
+    // 7. SSRF guard blocks private/localhost URLs
+    const ssrfRes = await fetch(`${baseUrl}/api/learning-center/ingest-url`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://127.0.0.1:8080/secret' }),
+    });
+    assert.equal(ssrfRes.status, 400);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
+    else delete process.env.VERCEL;
+    if (prevCron !== undefined) process.env.CRON_SECRET = prevCron;
+    else delete process.env.CRON_SECRET;
+    resetAutonomousCenterForTests(prevBrPath);
     resetBrainDbForTests(prevBrPath);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
