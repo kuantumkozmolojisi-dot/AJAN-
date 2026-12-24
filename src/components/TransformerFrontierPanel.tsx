@@ -513,7 +513,7 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
       await onStatusUpdated();
       onNotice({
         kind: 'ok',
-        text: `DeepSeek-R1 GRPO (${parsed.groupSize} aday, Schulman KL=${parsed.meanKlDiv.toFixed(4)}) tamamlandı — Ortalama ödül: ${parsed.meanRewardBefore.toFixed(4)} → ${parsed.meanRewardAfter.toFixed(4)}.`,
+        text: `DeepSeek-R1 GRPO (${parsed.groupSize} aday, tam kategorik KL=${parsed.meanKlDiv.toFixed(4)}) tamamlandı — Ortalama ödül: ${parsed.meanRewardBefore.toFixed(4)} → ${parsed.meanRewardAfter.toFixed(4)}.`,
       });
     } catch (err) {
       onNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Hata oluştu.' });
@@ -989,7 +989,7 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
             </div>
             <p className="mt-0.5 text-xs text-[#64748B]">
               Grup içi G adet aday yanıt üretir, doğrulanabilir + BT ödülüyle grup avantajını{' '}
-              <code>Âᵢ = (rᵢ − μ)/σ</code> hesaplar ve kırpılmış GRPO + Schulman KL geri yayılımıyla politikayı günceller.
+              <code>Âᵢ = (rᵢ − μ)/σ</code> hesaplar ve kırpılmış GRPO + tam kategorik KL geri yayılımıyla politikayı günceller.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
