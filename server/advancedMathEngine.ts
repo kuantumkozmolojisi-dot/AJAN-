@@ -4,7 +4,7 @@
  *     45× Bağlam = 11.520 Token FlashAttention-2 O(T), Top-2 Yönlendirme + Aux Loss)
  *  2. Adafactor Rank-1 O(m+n) + Muon (5-Adımlı Newton-Schulz Matris Ortogonalizasyonu)
  *  3. Gerçek Ring All-Reduce + ZeRO-Stage-2 Koordinatörü & 3D GPU Küme Roofline Planlayıcısı
- *  4. DeepSeek-R1 Tarzı GRPO (Group Relative Policy Optimization + Schulman KL)
+ *  4. DeepSeek-R1 Tarzı GRPO (Group Relative Policy Optimization + exact categorical forward KL)
  *     & Öğrenilebilir Bradley-Terry Ödül Modeli
  */
 
