@@ -1618,8 +1618,8 @@ async function runTypeScriptTypeCheck(
       const e = err as { stdout?: string; stderr?: string };
       const output = `${e.stdout ?? ''}\n${e.stderr ?? ''}`.trim();
       let count = 0;
-      // tsc 5.x can format locations as input.ts(4,12) or input.ts:4:12.
-      // Parse line-by-line instead of relying on one brittle combined regex.
+      // TypeScript 5.x can report locations as input.ts(4,12) or input.ts:4:12.
+      // Parse each diagnostic line independently to avoid format-sensitive matching.
       for (const diagnosticLine of output.split(/\r?\n/)) {
         if (count >= 15) break;
         const diagnostic = diagnosticLine.match(/\berror\s+(TS\d+):\s*(.*)$/i);
@@ -1631,10 +1631,10 @@ async function runTypeScriptTypeCheck(
         const codeId = diagnostic[1];
         const msg = diagnostic[2].trim();
         findings.push({
-          id: \`a1-tsc-\${codeId}-\${line}-\${count}\`,
+          id: 'a1-tsc-' + codeId + '-' + line + '-' + count,
           ruleId: codeId,
           analyzer: 'tsc_typecheck',
-          title: \`TypeScript tip hatası (\${codeId})\`,
+          title: 'TypeScript tip hatası (' + codeId + ')',
           severity: 'high',
           category: 'type',
           line,
@@ -1647,8 +1647,7 @@ async function runTypeScriptTypeCheck(
         count += 1;
       }
 
-      // If tsc failed but did not report a diagnostic for the isolated input file,
-      // do not report a successful type-check run.
+      // A compiler failure without an input-file diagnostic is not a successful type check.
       return { hasTypeError: count > 0, ran: count > 0 || !/\berror\s+TS\d+:/i.test(output) };
     }
   } catch {
