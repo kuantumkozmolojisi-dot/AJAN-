@@ -2166,7 +2166,7 @@ export function runGrpoAlignmentStep(params: {
     let sum = 0;
     for (let v = 0; v < V; v++) {
       if (v === PAD_ID || v === BOS_ID || (!allowEos && v === EOS_ID)) continue;
-      const p = Math.exp(Math.max(-40, Math.min(40, logits[v] - maxLogit)));
+      const p = Math.exp(logits[v] - maxLogit);
       probs[v] = p;
       sum += p;
     }
@@ -2196,7 +2196,7 @@ export function runGrpoAlignmentStep(params: {
       let chosen = V - 1;
       for (let v = 0; v < V; v++) {
         acc += probs[v];
-        if (u <= acc) {
+        if (probs[v] > 0 && u < acc) {
           chosen = v;
           break;
         }
