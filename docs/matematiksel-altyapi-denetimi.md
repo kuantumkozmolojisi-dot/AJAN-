@@ -57,7 +57,7 @@ Bu değer yalnızca ağırlık belleğidir. Çalışma tamponları, aktivasyonla
 Forward geçici bellek modeli:
 
 [
-M_{flash}=8(TD + HT + 2B_rB_c)\text{ bayt}
+M_{flash}=8(TD + HT + 2B_rB_c + 2B_r)\text{ bayt}
 ]
 
 Burada (T=11.520), (D=384), (H=8), (B_r=32), (B_c=64).
@@ -66,7 +66,7 @@ Burada (T=11.520), (D=384), (H=8), (B_r=32), (B_c=64).
 - LogSumExp: (H\times T\times8)
 - İki tile tamponu: (2\times32\times64\times8)
 
-Toplam: **36.159.488 bayt ≈ 34,48 MiB**.
+Toplam: **36.160.000 bayt ≈ 34,48 MiB**.
 
 Karşılaştırma tarafı aynı çıktı tensörünü ve tek bir yoğun Float64 skor/olasılık matrisini sayar:
 
