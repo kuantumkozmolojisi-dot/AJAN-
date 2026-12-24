@@ -11,7 +11,10 @@ export function createSnapshotEtag(body:string):string {
 }
 export function requestMatchesEtag(header:string|undefined,etag:string):boolean {
   if(!header)return false;
-  const canonical=(value:string)=>value.trim().replace(/^W\\//,'');
+  const canonical=(value:string)=>{
+    const trimmed=value.trim();
+    return trimmed.startsWith('W/') ? trimmed.slice(2) : trimmed;
+  };
   return header.split(',').some((candidate)=>{
     const value=candidate.trim();
     return value==='*'||canonical(value)===canonical(etag);
