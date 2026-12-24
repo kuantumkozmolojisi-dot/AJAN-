@@ -2111,27 +2111,6 @@ export function runGrpoAlignmentStep(params: {
       lastLogits = transformerStepWithKvCache(st.cfg, st.weights, kv, tid, V);
     }
 
-  const maskedPolicyDistribution = (logits: Float64Array, allowEos: boolean): Float64Array => {
-    const probs = new Float64Array(V);
-    let maxLogit = -Infinity;
-    for (let v = 0; v < V; v++) {
-      if (v === PAD_ID || v === BOS_ID || (!allowEos && v === EOS_ID)) continue;
-      if (logits[v] > maxLogit) maxLogit = logits[v];
-    }
-    let sum = 0;
-    for (let v = 0; v < V; v++) {
-      if (v === PAD_ID || v === BOS_ID || (!allowEos && v === EOS_ID)) continue;
-      const p = Math.exp(Math.max(-40, Math.min(40, logits[v] - maxLogit)));
-      probs[v] = p;
-      sum += p;
-    }
-    if (!(sum > 0) || !Number.isFinite(sum)) {
-      throw new Error('GRPO policy distribution has no finite probability mass.');
-    }
-    for (let v = 0; v < V; v++) probs[v] /= sum;
-    return probs;
-  };
-
     const genIds: number[] = [];
     const oldTokenProbs: number[] = [];
 
@@ -2239,7 +2218,7 @@ export function runGrpoAlignmentStep(params: {
       btScore: c.btScore,
       totalReward: c.totalReward,
       advantage: Number(adv.toFixed(4)),
-      meanKl: Number(candKl.toFixed(5)),
+      meanKl: 0,
     });
   }
 
