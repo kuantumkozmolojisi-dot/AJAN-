@@ -117,6 +117,7 @@ interface RingZero2Response {
   bandwidthSavingPct: number;
   zero2OptimizerBytesPerWorker: number;
   fullAdamOptimizerBytes: number;
+  gradientScratchBytesPerWorker: number;
   optimizerMemorySavingPct: number;
   lossBefore: number;
   lossAfter: number;
@@ -777,6 +778,9 @@ export function TransformerFrontierPanel({ onStatusUpdated, onNotice }: Props) {
               <div>
                 ZeRO-2 Optimizatör / İşçi: <b className="text-[#15803D]">{formatBytes(ringRes.zero2OptimizerBytesPerWorker)}</b> vs Tam AdamW{' '}
                 {formatBytes(ringRes.fullAdamOptimizerBytes)} (<b>%{ringRes.optimizerMemorySavingPct} tasarruf</b>)
+              </div>
+              <div>
+                Worker gradyan çalışma belleği: <b>{formatBytes(ringRes.gradientScratchBytesPerWorker)}</b> / worker (iki tam boyutlu Float64 gradyan tamponu; optimizer tasarrufundan ayrı)
               </div>
               <div>
                 Ring İletimi: <b>{formatBytes(ringRes.ringBytesSentTotal)}</b> (Ring iletişim süresi: {ringRes.ringCommMs} ms)
