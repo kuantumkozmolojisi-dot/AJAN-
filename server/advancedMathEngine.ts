@@ -1589,7 +1589,7 @@ export function testMoeLongContextFlashPass(seqLen = 11520): {
   };
 }
 
-// --- 3. Gerçek Ring All-Reduce + ZeRO-Stage-2 & 3D GPU Küme Planlayıcısı ---
+// --- 3. Ring All-Reduce + ZeRO-2-style optimizer-state sharding & 3D GPU cluster planner ---
 
 function buildSafeWorkerExecArgv(): string[] {
   const src = process.execArgv;
