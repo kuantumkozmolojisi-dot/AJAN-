@@ -208,7 +208,7 @@ export function flashAttentionForward(
     logSumExp,
     tileCount,
     bytesAllocated: out.byteLength + logSumExp.byteLength + scoresTile.byteLength * 2,
-    denseEquivalentBytes: H * T * T * Float64Array.BYTES_PER_ELEMENT, // one reusable dense score/probability matrix
+    denseEquivalentBytes: out.byteLength + H * T * T * Float64Array.BYTES_PER_ELEMENT, // output + one dense score/probability matrix
   };
 }
 
