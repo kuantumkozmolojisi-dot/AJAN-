@@ -2315,6 +2315,7 @@ test('51. 45Ã—+ Sparse MoE (211.7M+ param, 11.520 ctx) Float32/Adafactor/Muon eÄ
     assert.equal(moeInit.initialized, true);
     const exactMoeCounts = estimateMoeParameters(MOE_PRESETS['moe-205m-45x'], moeInit.vocabSize);
     assert.equal(moeInit.totalParameters, exactMoeCounts.total);
+    assert.equal(moeInit.allocatedParameterCount, moeInit.totalParameters);
     assert.equal(moeInit.activeParametersPerToken, exactMoeCounts.activePerToken);
     assert.ok(exactMoeCounts.activePerToken / exactMoeCounts.total < 0.11);
     assert.equal(
