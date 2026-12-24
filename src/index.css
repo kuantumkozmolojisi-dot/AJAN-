@@ -73,3 +73,294 @@
     animation: none;
   }
 }
+
+
+/* AJAN LAB — cohesive dark developer-workbench design */
+:root {
+  color-scheme: dark;
+  --lab-bg: #080d18;
+  --lab-surface: #101827;
+  --lab-surface-raised: #151f30;
+  --lab-surface-soft: #0d1523;
+  --lab-border: #263449;
+  --lab-border-soft: #1d2a3d;
+  --lab-text: #e7edf7;
+  --lab-muted: #9aa9bd;
+  --lab-subtle: #708198;
+  --lab-blue: #60a5fa;
+  --lab-cyan: #67e8f9;
+  --lab-gold: #f5c76a;
+}
+
+html, body, #root {
+  min-height: 100%;
+  background: var(--lab-bg);
+}
+
+body {
+  color: var(--lab-text);
+  background:
+    radial-gradient(ellipse at 12% -18%, rgba(37, 99, 235, .16), transparent 38rem),
+    radial-gradient(ellipse at 92% 2%, rgba(8, 145, 178, .09), transparent 30rem),
+    var(--lab-bg);
+}
+
+.app-shell {
+  min-height: 100vh;
+  color: var(--lab-text);
+  background: transparent !important;
+}
+
+.app-shell > header {
+  border-color: var(--lab-border) !important;
+  background: rgba(8, 13, 24, .88) !important;
+  box-shadow: 0 1px 0 rgba(148, 163, 184, .035);
+  backdrop-filter: blur(18px);
+}
+
+.app-shell > header > div {
+  max-width: 1560px;
+  min-height: 72px;
+}
+
+.app-shell > header nav[aria-label="Ana gezinme"] {
+  gap: clamp(.65rem, 1.4vw, 1.35rem);
+}
+
+.app-shell > header nav[aria-label="Ana gezinme"] button {
+  color: var(--lab-muted) !important;
+  font-size: .78rem;
+  letter-spacing: .01em;
+}
+
+.app-shell > header nav[aria-label="Ana gezinme"] button:hover,
+.app-shell > header nav[aria-label="Ana gezinme"] button.text-\[\#1D4ED8\] {
+  color: var(--lab-cyan) !important;
+}
+
+.app-shell > header nav[aria-label="Ana gezinme"] button span[aria-hidden="true"] {
+  background: var(--lab-cyan) !important;
+  height: 2px;
+  box-shadow: 0 0 12px rgba(103, 232, 249, .45);
+}
+
+.app-shell > header nav[aria-label="Mobil gezinme"] {
+  border-color: var(--lab-border) !important;
+  background: rgba(13, 21, 35, .96);
+  scrollbar-width: none;
+}
+.app-shell > header nav[aria-label="Mobil gezinme"]::-webkit-scrollbar { display: none; }
+.app-shell > header nav[aria-label="Mobil gezinme"] button {
+  color: var(--lab-muted) !important;
+}
+.app-shell > header nav[aria-label="Mobil gezinme"] button[class*="bg-[#EFF6FF]"] {
+  background: rgba(34, 211, 238, .12) !important;
+  color: var(--lab-cyan) !important;
+}
+
+.brand-mark {
+  display: grid;
+  width: 2.45rem;
+  height: 2.45rem;
+  flex: 0 0 auto;
+  place-items: center;
+  border: 1px solid rgba(103, 232, 249, .28);
+  border-radius: .8rem;
+  color: var(--lab-cyan);
+  background: linear-gradient(145deg, rgba(8, 145, 178, .22), rgba(37, 99, 235, .16));
+  box-shadow: inset 0 1px rgba(255,255,255,.07), 0 0 24px rgba(8,145,178,.1);
+}
+.brand-copy { display: flex; flex-direction: column; gap: .12rem; }
+.brand-title {
+  color: #f3f7ff;
+  font-family: var(--font-display);
+  font-size: 1.02rem;
+  font-weight: 700;
+  letter-spacing: .11em;
+  line-height: 1;
+}
+.brand-subtitle {
+  color: #71839b;
+  font-family: var(--font-mono);
+  font-size: .53rem;
+  font-weight: 500;
+  letter-spacing: .105em;
+  line-height: 1.4;
+}
+
+.app-shell > main {
+  max-width: 1560px;
+  padding-top: clamp(1.25rem, 2.5vw, 2.25rem);
+  padding-bottom: 3rem;
+}
+.app-shell > footer {
+  border-color: var(--lab-border) !important;
+  background: rgba(8, 13, 24, .82) !important;
+}
+.app-shell > footer > div { max-width: 1560px; }
+
+.lab-intro {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 1.5rem;
+  overflow: hidden;
+  padding: clamp(1.25rem, 3vw, 2rem);
+  border: 1px solid rgba(96, 165, 250, .19);
+  border-radius: 1.15rem;
+  background:
+    radial-gradient(ellipse at 86% 0%, rgba(8, 145, 178, .16), transparent 24rem),
+    linear-gradient(115deg, rgba(20, 35, 57, .96), rgba(13, 24, 40, .96));
+  box-shadow: inset 0 1px rgba(255,255,255,.035), 0 18px 55px rgba(0,0,0,.12);
+}
+.lab-intro::after {
+  position: absolute;
+  right: -3rem;
+  bottom: -6rem;
+  width: 17rem;
+  height: 17rem;
+  border: 1px solid rgba(103, 232, 249, .09);
+  border-radius: 50%;
+  box-shadow: 0 0 0 2rem rgba(103,232,249,.018), 0 0 0 4rem rgba(103,232,249,.012);
+  content: "";
+  pointer-events: none;
+}
+.lab-intro-copy { position: relative; z-index: 1; min-width: 0; }
+.lab-eyebrow {
+  margin: 0 0 .7rem;
+  color: var(--lab-cyan);
+  font-family: var(--font-mono);
+  font-size: .64rem;
+  font-weight: 600;
+  letter-spacing: .14em;
+}
+.lab-eyebrow span { padding: 0 .35rem; color: var(--lab-gold); }
+.lab-intro h1 {
+  margin: 0;
+  color: #f3f7ff;
+  font-family: var(--font-display);
+  font-size: clamp(1.55rem, 3vw, 2.35rem);
+  font-weight: 700;
+  letter-spacing: -.045em;
+  line-height: 1.12;
+}
+.lab-intro h1 span { color: #83dce9; }
+.lab-intro-copy > p:last-child {
+  max-width: 42rem;
+  margin: .7rem 0 0;
+  color: #a8b8cc;
+  font-size: .84rem;
+  line-height: 1.65;
+}
+.lab-intro-stats {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: .55rem;
+}
+.lab-intro-stats span {
+  display: flex;
+  align-items: center;
+  gap: .42rem;
+  padding: .58rem .72rem;
+  border: 1px solid rgba(148, 163, 184, .16);
+  border-radius: .65rem;
+  color: #a9b8ca;
+  background: rgba(5, 12, 23, .38);
+  font-size: .66rem;
+  white-space: nowrap;
+}
+.lab-intro-stats strong {
+  color: var(--lab-gold);
+  font-family: var(--font-mono);
+  font-size: .72rem;
+}
+
+/* Neutral surfaces and borders are unified without touching the embedded code editor. */
+.app-shell [class*="bg-white"] {
+  background-color: var(--lab-surface) !important;
+}
+.app-shell [class*="bg-[#F8FAFC]"],
+.app-shell [class*="bg-[#F1F5F9]"],
+.app-shell [class*="bg-[#F5F6F8]"] {
+  background-color: var(--lab-surface-soft) !important;
+}
+.app-shell [class*="border-[#E2E5EA]"],
+.app-shell [class*="border-[#CBD5E1]"],
+.app-shell [class*="border-[#F1F5F9]"] {
+  border-color: var(--lab-border) !important;
+}
+.app-shell [class*="text-[#111827]"],
+.app-shell [class*="text-[#1F2937]"],
+.app-shell [class*="text-[#334155]"],
+.app-shell [class*="text-[#374151]"] {
+  color: #dce6f4 !important;
+}
+.app-shell [class*="text-[#64748B]"],
+.app-shell [class*="text-[#475569]"],
+.app-shell [class*="text-[#4B5563]"] {
+  color: var(--lab-muted) !important;
+}
+.app-shell [class*="hover:bg-[#F8FAFC]"]:hover,
+.app-shell [class*="hover:bg-[#F1F5F9]"]:hover {
+  background-color: var(--lab-surface-raised) !important;
+}
+.app-shell select,
+.app-shell input:not([type="checkbox"]),
+.app-shell textarea {
+  border-color: var(--lab-border) !important;
+  color: var(--lab-text) !important;
+  background-color: #0b1422 !important;
+}
+.app-shell select option { color: var(--lab-text); background: #101827; }
+.app-shell input[type="checkbox"] { accent-color: #67e8f9; }
+.app-shell button:focus-visible,
+.app-shell a:focus-visible,
+.app-shell select:focus-visible,
+.app-shell input:focus-visible,
+.app-shell textarea:focus-visible {
+  outline-color: var(--lab-cyan);
+  outline-offset: 3px;
+}
+.app-shell button[class*="bg-[#1D4ED8]"] {
+  background: linear-gradient(135deg, #167b9d, #2563eb) !important;
+  box-shadow: 0 5px 18px rgba(37, 99, 235, .2);
+}
+.app-shell button[class*="bg-[#1D4ED8]"]:hover {
+  filter: brightness(1.12);
+}
+.app-shell section[class*="rounded-xl"],
+.app-shell div[class*="rounded-xl"][class*="border"] {
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .09);
+}
+.app-shell table tr { border-color: var(--lab-border) !important; }
+.app-shell table tr:hover { background-color: rgba(96, 165, 250, .055) !important; }
+.app-shell ::selection { color: #06121d; background: #67e8f9; }
+
+@media (max-width: 900px) {
+  .lab-intro { align-items: flex-start; flex-direction: column; }
+  .lab-intro-stats { justify-content: flex-start; }
+}
+@media (max-width: 640px) {
+  .app-shell > header > div { min-height: 62px; gap: .65rem; padding-inline: 1rem; }
+  .brand-mark { width: 2.15rem; height: 2.15rem; border-radius: .7rem; }
+  .brand-title { font-size: .9rem; }
+  .brand-subtitle { font-size: .45rem; letter-spacing: .08em; }
+  .app-shell > main { padding-inline: .85rem; padding-top: 1rem; }
+  .lab-intro { padding: 1.1rem; border-radius: .9rem; }
+  .lab-intro h1 { font-size: 1.55rem; }
+  .lab-intro-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; gap: .4rem; }
+  .lab-intro-stats span { justify-content: center; flex-direction: column; gap: .18rem; padding: .55rem .25rem; font-size: .57rem; }
+  .app-shell > footer > div { padding-inline: 1rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .app-shell *, .app-shell *::before, .app-shell *::after {
+    scroll-behavior: auto !important;
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+  }
+}
