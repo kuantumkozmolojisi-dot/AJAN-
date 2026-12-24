@@ -1266,6 +1266,14 @@ test('39. Terminal API kimlik doğrulaması (401) ve oturum sahipliği (403) ba�
     const unauthList = await fetch(`${baseUrl}/api/terminal/sessions`);
     assert.equal(unauthList.status, 401);
 
+    // Genel kod çalıştırma API'si de geçerli Firebase Bearer token olmadan açılmamalı
+    const unauthExecute = await fetch(`${baseUrl}/api/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'console.log("AUTH_REQUIRED")', language: 'JavaScript' }),
+    });
+    assert.equal(unauthExecute.status, 401);
+
     // E-posta doğrulaması olmayan kullanıcı Firestore kurallarıyla paralel olarak 401 almalı
     const unverifiedSession = await fetch(`${baseUrl}/api/terminal/session`, {
       method: 'POST',
@@ -1292,6 +1300,24 @@ test('39. Terminal API kimlik doğrulaması (401) ve oturum sahipliği (403) ba�
       body: JSON.stringify({ sessionId: 'ws-owned-1' }),
     });
     assert.equal(aliceCreate.status, 200);
+
+    // Doğrulanmış kullanıcı izole kod çalıştırma API'sine erişebilmeli
+    const aliceExecute = await fetch(`${baseUrl}/api/execute`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-alice',
+      },
+      body: JSON.stringify({
+        code: 'console.log("AJAN_EXEC_AUTH_OK")',
+        language: 'JavaScript',
+        timeoutMs: 2000,
+      }),
+    });
+    assert.equal(aliceExecute.status, 200);
+    const aliceExecuteResult = (await aliceExecute.json()) as { ok: boolean; stdout: string };
+    assert.equal(aliceExecuteResult.ok, true);
+    assert.ok(aliceExecuteResult.stdout.includes('AJAN_EXEC_AUTH_OK'));
 
     const aliceWrite = await fetch(`${baseUrl}/api/terminal/file`, {
       method: 'POST',
