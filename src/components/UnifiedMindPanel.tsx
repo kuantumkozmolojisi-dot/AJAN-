@@ -439,24 +439,7 @@ export function UnifiedMindPanel({ onKnowledgeChanged }: { onKnowledgeChanged?: 
     }
   };
 
-  const handleLogicCheck = async () => {
-    const q = logicQuery.trim();
-    if (q.length < 3) return;
-    setLogicBusy(true);
-    setError(null);
-    try {
-      const { data } = await fetchJsonSafe<DeepLogicPreview>('/api/unified/logic-check', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: q }),
-      });
-      setLogicCheck(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Mantık analizi çalıştırılamadı.');
-    } finally {
-      setLogicBusy(false);
-    }
-  };
+
 
   const handleClear = async () => {
     try {

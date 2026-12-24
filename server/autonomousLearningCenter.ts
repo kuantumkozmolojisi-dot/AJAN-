@@ -48,13 +48,7 @@ import {
   runDeepLogicalReasoning,
   type DeepReasoningSummary,
 } from './deepLogicEngine.ts';
-import {
-  combineLogicPredicates,
-  detectDeepFallacies,
-  extractDeepLogicRules,
-  runDeepLogicalReasoning,
-  type DeepReasoningSummary,
-} from './deepLogicEngine.ts';
+
 
 // --- Types ---
 

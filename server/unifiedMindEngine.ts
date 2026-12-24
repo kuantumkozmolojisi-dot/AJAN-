@@ -545,6 +545,4 @@ export function analyzeUnifiedLogic(query: string): LogicalReasoningResult {
   return reasonLogically(query);
 }
 
-export function analyzeUnifiedLogic(query: string): LogicalReasoningResult {
-  return reasonLogically(query);
-}
+
