@@ -2221,7 +2221,11 @@ test('50. FlashAttention-2 O(T) matematiksel eşdeğerliği, 11.520 token (45× 
   assert.ok(eq.maxDkDiff < 1e-10, `Flash dK farkı yüksek: ${eq.maxDkDiff}`);
   assert.ok(eq.maxDvDiff < 1e-10, `Flash dV farkı yüksek: ${eq.maxDvDiff}`);
   assert.ok(eq.flashBytes < eq.denseBytes);
-  assert.equal(eq.denseBytes, 4 * 48 * 48 * Float64Array.BYTES_PER_ELEMENT);
+  assert.equal(
+    eq.denseBytes,
+    48 * 32 * Float64Array.BYTES_PER_ELEMENT +
+      4 * 48 * 48 * Float64Array.BYTES_PER_ELEMENT
+  );
   assert.throws(
     () => flashAttentionForward(new Float64Array(1), new Float64Array(1), new Float64Array(1), {
       seqLen: 4, nHeads: 4, nKvHeads: 3, headDim: 8,
@@ -2233,7 +2237,12 @@ test('50. FlashAttention-2 O(T) matematiksel eşdeğerliği, 11.520 token (45× 
   const longCtx = testMoeLongContextFlashPass(11520);
   assert.equal(longCtx.seqLen, 11520);
   assert.equal(longCtx.contextMultiplierVs256, 45);
-  assert.equal(longCtx.denseEquivalentBytes, 8 * 11520 * 11520 * Float64Array.BYTES_PER_ELEMENT);
+  assert.equal(longCtx.attentionWindowSize, 256);
+  assert.equal(
+    longCtx.denseEquivalentBytes,
+    11520 * 384 * Float64Array.BYTES_PER_ELEMENT +
+      8 * 11520 * 11520 * Float64Array.BYTES_PER_ELEMENT
+  );
   assert.equal(
     longCtx.flashBytesAllocated,
     11520 * 384 * Float64Array.BYTES_PER_ELEMENT +
