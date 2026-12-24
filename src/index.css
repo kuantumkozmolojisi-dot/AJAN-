@@ -283,6 +283,18 @@ body {
 .app-shell [class*="bg-white"] {
   background-color: var(--lab-surface) !important;
 }
+.app-shell [class*="bg-[#F8FAFF]"] {
+  background-color: rgba(37, 99, 235, .13) !important;
+}
+.app-shell [class*="bg-[#FEF2F2]"] {
+  background-color: rgba(127, 29, 29, .2) !important;
+}
+.app-shell [class*="border-[#FECACA]"] {
+  border-color: rgba(248, 113, 113, .42) !important;
+}
+.app-shell [class*="text-[#991B1B]"] {
+  color: #fca5a5 !important;
+}
 .app-shell [class*="bg-[#F8FAFC]"],
 .app-shell [class*="bg-[#F1F5F9]"],
 .app-shell [class*="bg-[#F5F6F8]"] {
