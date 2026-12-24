@@ -452,6 +452,7 @@ export interface MoeStatusSnapshot {
   cfg: MoeConfig | null;
   vocabSize: number;
   totalParameters: number;
+  allocatedParameterCount: number;
   activeParametersPerToken: number;
   paramMultiplierVsFrontier256: number;
   contextMultiplierVsFrontier256: number;
@@ -493,6 +494,19 @@ function makeAdafactorState(rows: number, cols: number): AdafactorMatrixState {
   const rowV = new Float64Array(rows);
   const colV = new Float64Array(cols);
   return { rowV, colV, step: 0 };
+}
+
+function countAllocatedMoeParameters(moe: MoeModelRuntime): number {
+  let count = moe.tokenEmb.length + moe.rmsFGamma.length + moe.lmHeadW.length + moe.lmHeadB.length;
+  for (const layer of moe.layers) {
+    count += layer.rms1Gamma.length + layer.rms2Gamma.length +
+      layer.wq.length + layer.wk.length + layer.wv.length + layer.wo.length + layer.wRouter.length +
+      layer.shared.wGate.length + layer.shared.wUp.length + layer.shared.wDown.length;
+    for (const expert of layer.experts) {
+      count += expert.wGate.length + expert.wUp.length + expert.wDown.length;
+    }
+  }
+  return count;
 }
 
 export function estimateMoeParameters(cfg: MoeConfig, vocabSize = 118): { total: number; activePerToken: number } {
@@ -656,6 +670,12 @@ export function initMoeModel(presetId: MoePresetId = 'moe-205m-45x'): MoeStatusS
     createdAt: new Date().toISOString(),
   };
 
+  const allocatedParameterCount = countAllocatedMoeParameters(activeMoe);
+  if (allocatedParameterCount !== activeMoe.totalParameters) {
+    activeMoe = null;
+    throw new Error(`MoE parameter estimate mismatch: estimated ${counts.total}, allocated ${allocatedParameterCount}.`);
+  }
+
   return getMoeStatus();
 }
 
@@ -686,6 +706,7 @@ export function getMoeStatus(): MoeStatusSnapshot {
       cfg: null,
       vocabSize: 0,
       totalParameters: 0,
+      allocatedParameterCount: 0,
       activeParametersPerToken: 0,
       paramMultiplierVsFrontier256: 0,
       contextMultiplierVsFrontier256: 0,
@@ -704,7 +725,8 @@ export function getMoeStatus(): MoeStatusSnapshot {
   }
 
   const m = activeMoe;
-  const weightBytes = m.totalParameters * 4; // Float32Array
+  const allocatedParameterCount = countAllocatedMoeParameters(m);
+  const weightBytes = allocatedParameterCount * Float32Array.BYTES_PER_ELEMENT;
   let optBytes = (m.adafactor.tokenEmb.rowV.byteLength + m.adafactor.tokenEmb.colV.byteLength) +
     (m.adafactor.lmHeadW.rowV.byteLength + m.adafactor.lmHeadW.colV.byteLength);
   for (const l of m.adafactor.layers) {
@@ -722,6 +744,7 @@ export function getMoeStatus(): MoeStatusSnapshot {
     cfg: m.cfg,
     vocabSize: m.vocabSize,
     totalParameters: m.totalParameters,
+    allocatedParameterCount,
     activeParametersPerToken: m.activeParametersPerToken,
     paramMultiplierVsFrontier256: Number((m.totalParameters / frontierBaseParams).toFixed(2)),
     contextMultiplierVsFrontier256: Number((m.cfg.maxSeqLen / frontierBaseCtx).toFixed(2)),
