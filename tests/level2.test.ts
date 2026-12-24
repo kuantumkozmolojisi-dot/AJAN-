@@ -2369,7 +2369,8 @@ test('51. 45×+ Sparse MoE (211.7M+ param, 11.520 ctx) Float32/Adafactor/Muon e�
       Math.abs(ringRes.naiveAllReduceBytesEquivalent - ringRes.ringBytesSentTotal) < 1e-6,
       '2 worker için Ring ve all-to-all aynı toplam gönderim hacmine sahip olmalı'
     );
-    assert.ok(ringRes.optimizerMemorySavingPct >= 49, `ZeRO-2 >=%49 tasarruf sağlamalı: ${ringRes.optimizerMemorySavingPct}`);
+    assert.ok(ringRes.optimizerMemorySavingPct >= 49, `ZeRO-2 optimizer state >=%49 tasarruf sağlamalı: ${ringRes.optimizerMemorySavingPct}`);
+    assert.equal(ringRes.gradientScratchBytesPerWorker, ringRes.fullAdamOptimizerBytes);
     assert.ok(
       ringRes.lossAfter < ringRes.lossBefore,
       `Ring + ZeRO-2 kaybı düşmeli: ${ringRes.lossBefore} -> ${ringRes.lossAfter}`
