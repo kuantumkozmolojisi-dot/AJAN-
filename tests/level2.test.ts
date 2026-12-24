@@ -2360,12 +2360,12 @@ test('51. 45×+ Sparse MoE (211.7M+ param, 11.520 ctx) Float32/Adafactor/Muon e�
     assert.equal(ringRes.ringRoundsPerStep, 2);
     assert.ok(ringRes.ringBytesSentTotal > 0);
     assert.ok(
-      Math.abs(ringRes.bandwidthSavingPct - 50) < 0.1,
-      `2 worker full-vector baseline karşısında Ring tasarrufu %50 olmalı: ${ringRes.bandwidthSavingPct}`
+      Math.abs(ringRes.bandwidthSavingPct) < 0.1,
+      `2 worker all-to-all baseline karşısında toplam gönderilen baytlar eşit olmalı: ${ringRes.bandwidthSavingPct}`
     );
     assert.ok(
-      Math.abs(ringRes.naiveAllReduceBytesEquivalent - ringRes.ringBytesSentTotal * 2) < 1e-6,
-      '2 worker için tam-vektör gönder/al baseline trafiği Ring toplam trafiğinin 2 katı olmalı'
+      Math.abs(ringRes.naiveAllReduceBytesEquivalent - ringRes.ringBytesSentTotal) < 1e-6,
+      '2 worker için Ring ve all-to-all aynı toplam gönderim hacmine sahip olmalı'
     );
     assert.ok(ringRes.optimizerMemorySavingPct >= 49, `ZeRO-2 >=%49 tasarruf sağlamalı: ${ringRes.optimizerMemorySavingPct}`);
     assert.ok(
