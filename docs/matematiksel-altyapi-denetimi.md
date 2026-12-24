@@ -153,7 +153,7 @@ Aktivasyon rezervi sabit bir planlama girdisidir; gerçek model, batch, sequence
 
 H100 süre tahmini `6ND` FLOP, 989 TFLOP/s tepe ve varsayımsal MFU/pipeline bubble katsayılarına dayanır. Bu dense-model hesabında MoE aktif-parametre FLOP'u ayrıca kullanılmaz; gerçek benchmark değildir. Ring gecikme hesabı DP grubunu kapsar; TP/PP kolektif iletişimi, ağ tıkanıklığı ve eşzamanlı trafik modellenmez. Üretilen PyTorch FSDP2 dosyası bir **başlangıç iskeletidir**; model, optimizer, veri yükleyici ve gerçek `fully_shard` sarmalama adımları tamamlanmış bir eğitim uygulaması değildir.
 
-MoE Chinchilla önerisi (20\times\) token/aktif-parametre sezgisel kuralını kullanır. Bu, yoğun modeller için yayımlanan ölçekleme kuralının MoE aktif-parametrelerine uyarlanmış bir tahminidir; bu kod tabanında ampirik olarak optimize edilmiş MoE ölçekleme yasası değildir.
+MoE Chinchilla önerisi `20×` token/aktif-parametre sezgisel kuralını kullanır. Bu, yoğun modeller için yayımlanan ölçekleme kuralının MoE aktif-parametrelerine uyarlanmış bir tahminidir; bu kod tabanında ampirik olarak optimize edilmiş MoE ölçekleme yasası değildir.
 
 ## 5. GRPO oran ve KL doğruluğu
 
