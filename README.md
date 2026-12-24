@@ -29,13 +29,19 @@ Birbirinden farklı görevlere sahip **7 aşamalı gerçek bir çoklu ajan kod d
 
 Yerel Motor deterministik ayrıştırıcı, AST, tip kontrolü, kural tabanlı kök neden, otomatik yama ve izole testlerle çalışır; **açık uçlu insan iş mantığı niyetini** (ör. "burada vergi %18 değil %20 olmalıydı") çıkaramaz. Bu tür semantik değerlendirmeler için isteğe bağlı Hibrit mod kullanılabilir.
 
+## Matematiksel Altyapı
+
+Transformer/MoE tarafındaki parametre sayımı, FlashAttention bellek modeli, Muon/Adafactor, WSD öğrenme oranı, Ring All-Reduce, ZeRO-1/2/3 küme belleği ve GRPO formüllerinin denetimi için [Matematiksel Altyapı Denetimi](docs/matematiksel-altyapi-denetimi.md) belgesine bakın.
+
+Önemli sınır: 11.520 token stres testi 256-token kayan pencereli FlashAttention çekirdek testidir; tam MoE modelinin bu bağlamda uçtan uca eğitildiği anlamına gelmez. GPU küme tahminleri analitiktir; yerel eğitim motoru CPU `worker_threads` kullanır.
+
 ## Komutlar
 
 ```bash
 npm install
 npm run dev      # Express sunucu + Vite geliştirme ortamı (port 3000)
 npm run lint     # TypeScript tür denetimi (tsc --noEmit)
-npm test         # 16 Seviye 2 ve sıfır-API yerel motor testi
+npm test         # Seviye 2 ve matematiksel regresyon testleri
 npm run build    # Üretim derlemesi
 ```
 
