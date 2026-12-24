@@ -1,5 +1,5 @@
 /**
- * Gerçek Ring All-Reduce (Scatter-Reduce + All-Gather) & ZeRO-Stage-2 Optimizasyon İşçisi
+ * Ring All-Reduce (Scatter-Reduce + All-Gather) & ZeRO-2-style optimizer-state sharding worker
  *
  * Her işçi Node.js MessagePort halkası üzerinden yalnızca komşu işçiye parçalı
  * tampon gönderir. Scatter-Reduce sonunda her işçi yalnızca kendi 1/W diliminin
