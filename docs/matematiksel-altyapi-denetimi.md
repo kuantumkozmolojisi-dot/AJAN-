@@ -166,6 +166,7 @@ Düzeltme:
 - KL cezası tam kategorik ileri KL kullanır: `KL(π || π_ref) = Σ_v π_v log(π_v / π_ref,v)`.
 - Logit türevi `π_v × (log(π_v / π_ref,v) − KL)` biçimindedir.
 - KL ölçümü optimizer adımından sonra yeniden hesaplanır; ödül metriğine keyfi bir olasılık çarpanı uygulanmaz.
+- Gerçek kırpılmış GRPO objective loss hem adım öncesi hem sonrası hesaplanır. Bu değerler ayrı `gpt_grpo_history` tablosuna yazılır; GRPO metriği sahte dil-modeli perplexity değerine dönüştürülmez.
 
 Referans politika bu uygulamada her GRPO çağrısının başlangıcında kopyalanır; kalıcı, eğitim boyunca sabit bir ayrı referans model değildir. Ödülün doğrulanabilir kısmı da genel semantik doğrulayıcı değil, basit metin/anahtar ifade sezgisidir. Bu sınırlar nedeniyle sonuçlar tam ölçekli RLHF kanıtı olarak yorumlanmamalıdır.
 
